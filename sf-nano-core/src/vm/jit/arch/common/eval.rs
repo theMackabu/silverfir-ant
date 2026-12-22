@@ -137,8 +137,7 @@ pub(crate) fn eval(
         #[cfg(sf_has_guard_pages)]
         {
             use crate::vm::jit::runtime::context::ctx_offset;
-            trap_signal::install_signal_handler();
-            trap_signal::set_context_offsets(
+            trap_signal::install_signal_handler(
                 ctx_offset::TRAP_KIND as usize,
                 ctx_offset::STACK_END as usize,
                 ctx_offset::STACK_GUARD_END as usize,

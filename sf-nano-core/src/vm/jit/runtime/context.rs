@@ -152,6 +152,7 @@ pub(crate) struct NativeContext {
     type_canon: Option<Rc<[u32]>>,
     synced_table_revisions: collections::Vec<Option<u64>>,
     synced_module_revision: Option<u64>,
+    synced_epoch: Option<usize>,
     dispatch_gp_unit_bytes: u8,
     stack: Option<NativeStack>,
     stack_top: *mut u64,
@@ -201,6 +202,13 @@ impl NativeContext {
             self.clear_views();
             return;
         };
+        let epoch = crate::vm::entities::view_epoch();
+        if self.synced_epoch == Some(epoch)
+            && self.current_module == store.module() as *const ModuleInst
+        {
+            return;
+        }
+        self.synced_epoch = Some(epoch);
         if self.current_module != store.module() as *const ModuleInst
             || self.synced_module_revision != Some(store.module_revision())
         {
@@ -224,6 +232,7 @@ impl NativeContext {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn enter_activation(
         &mut self,
         compiled: &CompiledNativeModule,
@@ -247,6 +256,7 @@ impl NativeContext {
         Ok((self.stack_top, state))
     }
 
+    #[inline(always)]
     pub(crate) fn leave_activation(&mut self, state: ActivationState) {
         self.activations -= 1;
         self.error = state.error;
@@ -339,6 +349,7 @@ impl NativeContext {
             self.dispatch_gp_unit_bytes = gp_unit_bytes;
             self.seed_dispatch_metadata(metadata);
             self.synced_table_revisions.fill(None);
+            self.synced_epoch = None;
         }
     }
 
@@ -351,6 +362,7 @@ impl NativeContext {
     fn clear_views(&mut self) {
         self.current_module = core::ptr::null();
         self.synced_module_revision = None;
+        self.synced_epoch = None;
         self.globals_ptrs_mut().fill(core::ptr::null_mut());
         self.mem0_base = core::ptr::null_mut();
         self.mem0_size = 0;
@@ -806,6 +818,7 @@ impl NativeContextBox {
                 type_canon: None,
                 synced_table_revisions: collections::Vec::new(),
                 synced_module_revision: None,
+                synced_epoch: None,
                 dispatch_gp_unit_bytes: core::mem::size_of::<usize>() as u8,
                 stack: None,
                 stack_top: core::ptr::null_mut(),

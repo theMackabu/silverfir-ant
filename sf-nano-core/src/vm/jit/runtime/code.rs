@@ -72,6 +72,7 @@ fn max_frame_bytes(abi: &MachineModuleAbi) -> usize {
 #[derive(Debug)]
 pub(crate) struct CompiledNativeModule {
     backend: BackendConfig,
+    targets_active_backend: bool,
     module: Option<MachineModule>,
     abi: Option<MachineModuleAbi>,
     aligned_consts: collections::Vec<AlignedConstData>,
@@ -98,6 +99,7 @@ impl CompiledNativeModule {
         let max_frame_bytes = max_frame_bytes(&abi);
         Ok(Self {
             backend,
+            targets_active_backend: backend == crate::vm::jit::arch::backend_config(),
             module: Some(module),
             abi: Some(abi),
             aligned_consts,
@@ -117,6 +119,7 @@ impl CompiledNativeModule {
         let max_frame_bytes = max_frame_bytes(&abi);
         Self {
             backend,
+            targets_active_backend: backend == crate::vm::jit::arch::backend_config(),
             module: None,
             abi: Some(abi),
             aligned_consts,
@@ -129,6 +132,13 @@ impl CompiledNativeModule {
     #[inline]
     pub(crate) const fn backend(&self) -> BackendConfig {
         self.backend
+    }
+
+    /// Whether this code was compiled for the backend the process runs.
+    /// The active configuration is fixed per build, so this is decided once.
+    #[inline]
+    pub(crate) const fn targets_active_backend(&self) -> bool {
+        self.targets_active_backend
     }
 
     #[inline]

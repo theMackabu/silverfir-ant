@@ -171,7 +171,7 @@ impl MemInstJit for MemInst {
     /// is unallocated exactly when its data is shorter than the declared
     /// minimum (guard-page backings reserve through the guard instead).
     fn ensure_allocated(&self) -> Result<(), WasmError> {
-        let mut backing = self.backing.borrow_mut();
+        let mut backing = self.backing_mut();
         #[cfg(sf_has_guard_pages)]
         if backing.guard.is_some() {
             return Ok(());

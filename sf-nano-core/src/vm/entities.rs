@@ -32,6 +32,30 @@ type DynHostCallback =
 /// shared ownership when they are installed into a module. Silverfir-nano's
 /// runtime is single-threaded; captured mutable state can use interior
 /// mutability such as [`core::cell::Cell`] or [`core::cell::RefCell`].
+static VIEW_EPOCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Advances whenever something a native context caches a view of may have
+/// changed: a memory's backing, a table's elements, or an instance's entity
+/// records. A context whose last sync saw the current value has nothing to
+/// re-check. The counter is process-wide, so unrelated worlds only cost each
+/// other a redundant sync.
+#[inline]
+pub(crate) fn view_epoch() -> usize {
+    VIEW_EPOCH.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn bump_view_epoch() {
+    use core::sync::atomic::Ordering;
+    #[cfg(target_has_atomic = "ptr")]
+    VIEW_EPOCH.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_has_atomic = "ptr"))]
+    VIEW_EPOCH.store(
+        VIEW_EPOCH.load(Ordering::Relaxed).wrapping_add(1),
+        Ordering::Relaxed,
+    );
+}
+
 type DynSlotCallback = dyn Fn(&[u64], &mut [u64]) -> Result<(), WasmError>;
 
 /// Whether a value travels as one plain 64-bit slot at the embedding
@@ -377,6 +401,7 @@ impl TableInst {
     #[inline]
     pub(crate) fn elements_mut(&self) -> RefMut<'_, collections::Vec<RefValue>> {
         self.revision.set(self.revision.get().wrapping_add(1));
+        bump_view_epoch();
         self.elements.borrow_mut()
     }
 
@@ -439,6 +464,7 @@ impl MemInst {
 
     #[inline]
     pub(crate) fn backing_mut(&self) -> RefMut<'_, MemBacking> {
+        bump_view_epoch();
         self.backing.borrow_mut()
     }
 

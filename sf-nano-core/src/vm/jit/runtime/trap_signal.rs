@@ -203,11 +203,18 @@ pub(in crate::vm::jit::runtime) unsafe fn classify_trap_kind(
     }
 }
 
-/// Install the signal handler (idempotent).
-pub(crate) fn install_signal_handler() {
+/// Install the signal handler (idempotent). The context offsets are fixed
+/// by the context layout, so they are published once, before the handler.
+#[inline]
+pub(crate) fn install_signal_handler(
+    trap_kind_offset: usize,
+    stack_end_offset: usize,
+    stack_guard_end_offset: usize,
+) {
     if HANDLER_INSTALLED.load(Ordering::Relaxed) {
         return;
     }
+    set_context_offsets(trap_kind_offset, stack_end_offset, stack_guard_end_offset);
     if HANDLER_INSTALLED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
         .is_err()

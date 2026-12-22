@@ -258,3 +258,85 @@ fn explicit_memory_checks_preserve_live_integer_results_under_pressure() {
         }
     }
 }
+
+#[test]
+fn growth_by_another_instance_reaches_an_importer_between_its_calls() {
+    use sf_nano_core::{Import, Module, RuntimeWorld, Tier};
+
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut world = RuntimeWorld::new();
+        let source = world
+            .instantiate(
+                &engine,
+                Module::new(
+                    "source",
+                    &wat::parse_str(
+                        r#"(module
+                        (memory (export "memory") 1 4)
+                        (func (export "grow") (result i32) (memory.grow (i32.const 1))))"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                &[],
+            )
+            .unwrap();
+        let memory = Import::new(
+            "source",
+            "memory",
+            world
+                .instance(source)
+                .unwrap()
+                .get_export("memory")
+                .unwrap()
+                .unwrap(),
+        );
+        let peer = world
+            .instantiate(
+                &engine,
+                Module::new(
+                    "peer",
+                    &wat::parse_str(
+                        r#"(module
+                        (import "source" "memory" (memory 1 4))
+                        (func (export "pages") (result i32) (memory.size))
+                        (func (export "poke") (param i32) (result i32)
+                            (i32.store8 (local.get 0) (i32.const 77))
+                            (i32.load8_u (local.get 0))))"#,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                &[memory],
+            )
+            .unwrap();
+
+        for pages in 1..4 {
+            assert_eq!(
+                world.invoke(peer, "pages", &[]).unwrap().as_slice(),
+                &[Value::I32(pages)],
+                "{tier:?}"
+            );
+            assert!(
+                world
+                    .invoke(peer, "poke", &[Value::I32(pages * 65536)])
+                    .is_err(),
+                "{tier:?}"
+            );
+            assert_eq!(
+                world.invoke(source, "grow", &[]).unwrap().as_slice(),
+                &[Value::I32(pages)],
+                "{tier:?}"
+            );
+            assert_eq!(
+                world
+                    .invoke(peer, "poke", &[Value::I32(pages * 65536)])
+                    .unwrap()
+                    .as_slice(),
+                &[Value::I32(77)],
+                "{tier:?}"
+            );
+        }
+    }
+}

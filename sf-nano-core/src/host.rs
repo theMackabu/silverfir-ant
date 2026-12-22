@@ -193,3 +193,10 @@ impl RefValue {
         r.is_host().then(|| r.payload())
     }
 }
+
+/// A counter that advances whenever a memory's backing, a table's elements
+/// or an instance's entity records may have changed. An embedder that caches
+/// a memory's base and length can skip re-reading them while it is unchanged.
+pub fn view_epoch() -> usize {
+    crate::vm::entities::view_epoch()
+}

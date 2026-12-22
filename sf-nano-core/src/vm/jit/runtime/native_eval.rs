@@ -58,7 +58,6 @@ pub(super) fn eval_slots(
 ) -> Result<(), WasmError> {
     ensure_memory_is_free(access)?;
 
-    let active_config = arch::backend_config();
     let (func_type, code) = access.with_store(|store| {
         let func = store
             .module()
@@ -82,7 +81,7 @@ pub(super) fn eval_slots(
         let code = match func {
             FunctionInst::Local { spec, .. } => spec
                 .get_native_code()
-                .filter(|code| code.compiled().backend() == active_config)
+                .filter(|code| code.compiled().targets_active_backend())
                 .cloned(),
             FunctionInst::Host { .. } | FunctionInst::Linked { .. } => None,
         };
@@ -120,7 +119,6 @@ pub(super) fn eval(
 ) -> Result<(), WasmError> {
     ensure_memory_is_free(access)?;
 
-    let active_config = arch::backend_config();
     let needs_compile = access.with_store(|store| {
         let func = store
             .module()
@@ -144,7 +142,7 @@ pub(super) fn eval(
         Ok::<_, WasmError>(match func {
             FunctionInst::Local { spec, .. } => spec
                 .get_native_code()
-                .map(|code| code.compiled().backend() != active_config)
+                .map(|code| !code.compiled().targets_active_backend())
                 .unwrap_or(true),
             FunctionInst::Host { .. } | FunctionInst::Linked { .. } => false,
         })

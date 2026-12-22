@@ -97,6 +97,7 @@ impl JitInstance {
     #[inline]
     pub(crate) fn module_mut(&mut self) -> &mut ModuleInst {
         self.module_revision = self.module_revision.wrapping_add(1);
+        crate::vm::entities::bump_view_epoch();
         &mut self.module
     }
 
@@ -123,6 +124,7 @@ impl JitInstance {
     #[inline]
     pub(crate) fn table_mut(&mut self, idx: usize) -> &mut TableInst {
         self.module_revision = self.module_revision.wrapping_add(1);
+        crate::vm::entities::bump_view_epoch();
         &mut self.module.tables[idx]
     }
 
@@ -134,6 +136,7 @@ impl JitInstance {
     #[inline]
     pub(crate) fn memory_mut(&mut self, idx: usize) -> &mut MemInst {
         self.module_revision = self.module_revision.wrapping_add(1);
+        crate::vm::entities::bump_view_epoch();
         &mut self.module.memories[idx]
     }
 
@@ -145,6 +148,7 @@ impl JitInstance {
     #[inline]
     pub(crate) fn global_mut(&mut self, idx: usize) -> &mut GlobalInst {
         self.module_revision = self.module_revision.wrapping_add(1);
+        crate::vm::entities::bump_view_epoch();
         &mut self.module.globals[idx]
     }
 

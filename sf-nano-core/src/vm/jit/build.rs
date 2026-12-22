@@ -649,7 +649,7 @@ fn emit_function_info_bytes(
 fn parallel_eager_worker_count(module: &ModuleInst) -> usize {
     const MIN_PARALLEL_FUNCTIONS: usize = 128;
     #[cfg(not(target_pointer_width = "32"))]
-    const MAX_MACHINE_WORKERS: usize = 8;
+    const MAX_MACHINE_WORKERS: usize = 16;
 
     // Read the explicit policy before inspecting the module or probing the
     // host. Besides forcing the serial pipeline, this keeps benchmark runs
