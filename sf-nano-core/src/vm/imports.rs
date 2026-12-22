@@ -183,6 +183,39 @@ impl Import {
         }
     }
 
+    /// Bind a host callback for a numeric-only signature that exchanges plain
+    /// 64-bit slots instead of [`Value`]s: an `i32` or `f32` occupies the low
+    /// 32 bits of its slot, an `i64` or `f64` the whole slot. The bits above
+    /// a 32-bit argument are unspecified and must be ignored.
+    ///
+    /// The JIT hands the callback its frame slots directly, with no per-value
+    /// conversion or validation, so the callback must write every result
+    /// slot. It receives no [`Caller`]; a callback that needs the caller's
+    /// memory or throws a Wasm exception should use [`Self::func_typed`].
+    /// The signature is checked during linking and must contain only
+    /// numeric types.
+    pub fn func_slots<F>(
+        module: &str,
+        name: &str,
+        f: F,
+        func_type: FunctionType,
+    ) -> Result<Self, WasmError>
+    where
+        F: Fn(&[u64], &mut [u64]) -> Result<(), WasmError> + 'static,
+    {
+        Ok(Import {
+            source: None,
+            module: module.to_string(),
+            name: name.to_string(),
+            value: ImportValue::Func(ImportedFunction::Host {
+                callback: HostCallback::from_slots(f, &func_type)?,
+                func_type: Some(func_type),
+                type_index: u32::MAX,
+                type_ctx: None,
+            }),
+        })
+    }
+
     pub fn global(module: &str, name: &str, value: Value, mutable: bool) -> Self {
         Import {
             source: None,

@@ -2,46 +2,57 @@
 use crate::value_type::{RefType, ValueType};
 use crate::vm::value::{RefValue as RawRef, Value as RawValue};
 
-/// Temporary embedding conversions. Keep common small signatures off the
-/// allocator without changing the engine's slot layout or limiting arities.
-pub(crate) enum ValueBuffer<T: Copy> {
-    Empty,
-    Inline { values: [T; 4], len: usize },
-    Heap(alloc::vec::Vec<T>),
+const INLINE_VALUES: usize = 8;
+
+/// Temporary invocation storage. Keeps common signatures off the allocator
+/// without changing the engine's slot layout or limiting arities.
+pub(crate) struct ValueBuffer<T: Copy> {
+    len: usize,
+    heap: Option<alloc::vec::Vec<T>>,
+    inline: core::mem::MaybeUninit<[T; INLINE_VALUES]>,
 }
 
 impl<T: Copy> ValueBuffer<T> {
+    #[inline(always)]
     pub(crate) fn new(len: usize, initial: T) -> Self {
-        if len == 0 {
-            Self::Empty
-        } else if len <= 4 {
-            Self::Inline {
-                values: [initial; 4],
-                len,
+        let mut buffer = Self {
+            len,
+            heap: None,
+            inline: core::mem::MaybeUninit::uninit(),
+        };
+        if len <= INLINE_VALUES {
+            let slots = buffer.inline.as_mut_ptr().cast::<T>();
+            for index in 0..len {
+                unsafe { slots.add(index).write(initial) };
             }
         } else {
-            Self::Heap(alloc::vec![initial; len])
+            buffer.heap = Some(alloc::vec![initial; len]);
         }
+        buffer
     }
 }
 
 impl<T: Copy> core::ops::Deref for ValueBuffer<T> {
     type Target = [T];
+    #[inline(always)]
     fn deref(&self) -> &[T] {
-        match self {
-            Self::Empty => &[],
-            Self::Inline { values, len } => &values[..*len],
-            Self::Heap(values) => values,
+        match &self.heap {
+            Some(values) => values,
+            None => unsafe {
+                core::slice::from_raw_parts(self.inline.as_ptr().cast::<T>(), self.len)
+            },
         }
     }
 }
 
 impl<T: Copy> core::ops::DerefMut for ValueBuffer<T> {
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut [T] {
-        match self {
-            Self::Empty => &mut [],
-            Self::Inline { values, len } => &mut values[..*len],
-            Self::Heap(values) => values,
+        match &mut self.heap {
+            Some(values) => values,
+            None => unsafe {
+                core::slice::from_raw_parts_mut(self.inline.as_mut_ptr().cast::<T>(), self.len)
+            },
         }
     }
 }

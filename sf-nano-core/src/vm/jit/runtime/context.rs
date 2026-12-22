@@ -420,12 +420,12 @@ impl NativeContext {
 
     fn sync_memory_views_from(&mut self, store: &JitInstance) {
         for (view, memory) in self.memory_views.iter_mut().zip(&store.module().memories) {
-            let len = memory.memory_len();
+            let (base, len) = memory.memory_span();
             *view = NativeMemoryView {
                 base: if len == 0 {
                     core::ptr::null_mut()
                 } else {
-                    memory.memory_ptr()
+                    base
                 },
                 len,
             };
@@ -445,6 +445,9 @@ impl NativeContext {
         for table_idx in 0..table_count {
             let table = &module.tables[table_idx];
             let revision = table.revision();
+            if self.synced_table_revisions[table_idx] == Some(revision) {
+                continue;
+            }
             let view = {
                 let elements = table.elements();
                 NativeTableView {
@@ -456,11 +459,6 @@ impl NativeContext {
                     elements_len: elements.len(),
                 }
             };
-            if self.synced_table_revisions[table_idx] == Some(revision)
-                && self.table_views[table_idx] == view
-            {
-                continue;
-            }
             self.table_views[table_idx] = view;
             self.rebuild_fixed_call_table(store, table_idx);
             self.synced_table_revisions[table_idx] = Some(revision);
@@ -624,19 +622,19 @@ impl NativeContext {
             let elements = module.tables[table_idx].elements();
             entry_table.reserve(elements.len());
             for handle in elements.iter().copied() {
-                let entry = match self.function_view_for_dispatch_handle(handle, self_absolute_range)
-                {
-                    Some(view) => NativeFixedCallTableEntry {
-                        type_canon: view.type_canon,
-                        local_target: view.local_target,
-                        entry: self.local_call_entry_word(view.local_target) as u64,
-                    },
-                    None => NativeFixedCallTableEntry {
-                        type_canon: u32::MAX,
-                        local_target: u32::MAX,
-                        entry: 0,
-                    },
-                };
+                let entry =
+                    match self.function_view_for_dispatch_handle(handle, self_absolute_range) {
+                        Some(view) => NativeFixedCallTableEntry {
+                            type_canon: view.type_canon,
+                            local_target: view.local_target,
+                            entry: self.local_call_entry_word(view.local_target) as u64,
+                        },
+                        None => NativeFixedCallTableEntry {
+                            type_canon: u32::MAX,
+                            local_target: u32::MAX,
+                            entry: 0,
+                        },
+                    };
                 entry_table.push(entry);
             }
         }

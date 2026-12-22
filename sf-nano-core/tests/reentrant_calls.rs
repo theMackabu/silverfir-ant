@@ -128,7 +128,11 @@ fn guest(config: Config) -> Guest {
     Guest { world, id, probes }
 }
 
-fn invoke(guest: &Guest, name: &str, args: &[Value]) -> Result<Vec<Value>, sf_nano_core::WasmError> {
+fn invoke(
+    guest: &Guest,
+    name: &str,
+    args: &[Value],
+) -> Result<Vec<Value>, sf_nano_core::WasmError> {
     let handle = guest.world.borrow().handle();
     let index = match name {
         "spin" => SPIN,
@@ -136,7 +140,9 @@ fn invoke(guest: &Guest, name: &str, args: &[Value]) -> Result<Vec<Value>, sf_na
         "touch_grown" => 8,
         _ => unreachable!(),
     };
-    handle.invoke(guest.id, index, args).map(|values| values.to_vec())
+    handle
+        .invoke(guest.id, index, args)
+        .map(|values| values.to_vec())
 }
 
 fn jit_tiers() -> impl Iterator<Item = &'static Tier> {

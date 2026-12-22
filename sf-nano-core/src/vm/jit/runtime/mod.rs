@@ -131,53 +131,45 @@ impl<'a> StoreAccess<'a> {
 
 /// Recover the capability for the store named by a live native context.
 ///
-/// An occupied instance can be checked out again while its outer evaluation
-/// token remains live. A start function instead names the unpublished store
-/// whose reserved slot is still vacant, so that case retains the initializing
-/// raw capability rather than requiring checkout to succeed.
+/// A native context is only live inside an evaluation of its store. An
+/// occupied store is held by that evaluation's checkout token, and a start
+/// function runs against the unpublished boxed store, so in both cases the
+/// store outlives this capability and no second checkout is needed.
 pub(crate) fn current_store_access(
     ctx: &context::NativeContext,
 ) -> Result<StoreAccess<'static>, WasmError> {
-    let store_ptr = ctx.store;
-    let (handle, id) = {
-        let store = ctx
-            .store()
-            .ok_or_else(|| WasmError::internal("native context is missing its store"))?;
-        (
-            store.instance_backref().clone(),
-            store.instance_backref().self_id(),
-        )
-    };
-    if let Some(token) = handle.checkout(id) {
-        return Ok(StoreAccess::checked_out(token));
-    }
-
-    if let Some(table) = handle.table() {
-        if table.in_use(id) != Some(0) {
-            return Err(WasmError::internal(
-                "native context current instance checkout failed",
-            ));
-        }
-    }
-
-    // A live native context keeps the current store alive. An occupied store
-    // has an outer checkout for the active evaluation, so a failed self
-    // checkout with the reserved generation still unused means this is the
-    // unpublished, vacant-slot initialization path. Tests may use a standalone
-    // store whose weak table handle has already expired; their owning Box
-    // provides the same liveness guarantee for this call.
-    Ok(unsafe { StoreAccess::<'static>::initializing_raw(store_ptr, id) })
+    let id = ctx
+        .store()
+        .ok_or_else(|| WasmError::internal("native context is missing its store"))?
+        .instance_backref()
+        .self_id();
+    Ok(unsafe { StoreAccess::<'static>::initializing_raw(ctx.store, id) })
 }
 
 /// Run one function in an occupied instance through the native engine.
+///
+/// `results` must hold exactly one slot per function result.
 #[inline]
 pub(crate) fn eval(
     token: InstanceToken,
     local_index: u32,
     args: &[Value],
-) -> Result<crate::collections::Vec<Value>, WasmError> {
+    results: &mut [Value],
+) -> Result<(), WasmError> {
     let mut access = StoreAccess::checked_out(token);
-    eval_access(&mut access, local_index, args)
+    eval_access(&mut access, local_index, args, results)
+}
+
+/// Run one numeric-only function in an occupied instance over plain slots.
+#[inline]
+pub(crate) fn eval_slots(
+    token: InstanceToken,
+    local_index: u32,
+    args: &[u64],
+    results: &mut [u64],
+) -> Result<(), WasmError> {
+    let mut access = StoreAccess::checked_out(token);
+    native_eval::eval_slots(&mut access, local_index, args, results)
 }
 
 /// Run a start function while its store remains unpublished in a vacant slot.
@@ -193,9 +185,10 @@ pub(crate) unsafe fn eval_initializing(
     id: InstanceId,
     local_index: u32,
     args: &[Value],
-) -> Result<crate::collections::Vec<Value>, WasmError> {
+    results: &mut [Value],
+) -> Result<(), WasmError> {
     let mut access = unsafe { StoreAccess::initializing_raw(store, id) };
-    eval_access(&mut access, local_index, args)
+    eval_access(&mut access, local_index, args, results)
 }
 
 #[inline]
@@ -203,8 +196,9 @@ pub(crate) fn eval_access(
     access: &mut StoreAccess<'_>,
     local_index: u32,
     args: &[Value],
-) -> Result<crate::collections::Vec<Value>, WasmError> {
-    native_eval::eval(access, local_index, args)
+    results: &mut [Value],
+) -> Result<(), WasmError> {
+    native_eval::eval(access, local_index, args, results)
 }
 
 #[inline]
@@ -213,18 +207,17 @@ pub(crate) unsafe fn collect_native_results_from_stack(
     result_types: &[ValueType],
     gp_unit_bytes: u8,
     store: &mut JitInstance,
-) -> Result<crate::collections::Vec<Value>, WasmError> {
-    let mut out = crate::collections::Vec::with_capacity(result_types.len());
-    for (index, ty) in result_types.iter().enumerate() {
-        let value = try_machine_raw_to_value_in_store(
+    results: &mut [Value],
+) -> Result<(), WasmError> {
+    for (index, (slot, ty)) in results.iter_mut().zip(result_types).enumerate() {
+        *slot = try_machine_raw_to_value_in_store(
             unsafe { *stack_base.add(index) },
             *ty,
             gp_unit_bytes,
             store,
         )?;
-        out.push(value);
     }
-    Ok(out)
+    Ok(())
 }
 
 impl crate::vm::entities::HostValueContext for StoreAccess<'_> {

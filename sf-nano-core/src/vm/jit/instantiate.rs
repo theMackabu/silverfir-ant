@@ -1000,7 +1000,7 @@ impl JitInstanceLease {
                 // remains stable and the reserved slot stays vacant until
                 // this evaluation returns.
                 unsafe {
-                    runtime::eval_initializing(store_ptr, instance_id, start_idx, &[])?;
+                    runtime::eval_initializing(store_ptr, instance_id, start_idx, &[], &mut [])?;
                 }
             }
 
@@ -1038,7 +1038,22 @@ impl JitInstanceLease {
                 .ok_or_else(|| WasmError::invalid("exported function not found"))?;
             u32::try_from(*idx).map_err(|_| WasmError::internal("function index exceeds u32"))?
         };
-        runtime::eval(token, idx, args)
+        Self::eval_collected(token, idx, args)
+    }
+
+    fn eval_collected(
+        token: InstanceToken,
+        idx: u32,
+        args: &[Value],
+    ) -> Result<collections::Vec<Value>, WasmError> {
+        let result_count = token
+            .jit()
+            .and_then(|store| store.module().functions.get(idx as usize))
+            .map(|func| func.func_type().results().len())
+            .ok_or_else(|| WasmError::invalid("function index out of range"))?;
+        let mut results = collections::vec![Value::default(); result_count];
+        runtime::eval(token, idx, args, &mut results)?;
+        Ok(results)
     }
 
     /// The function index behind an exported name, resolved once.
@@ -1059,14 +1074,27 @@ impl JitInstanceLease {
     ) -> Result<(), WasmError> {
         let idx =
             u32::try_from(idx).map_err(|_| WasmError::invalid("function index out of range"))?;
-        let token = self.checkout_for_invocation()?;
+        Self::call_function_index_token(self.checkout_for_invocation()?, idx, args, results)
+    }
+
+    pub(crate) fn call_function_index_token(
+        token: InstanceToken,
+        idx: u32,
+        args: &[Value],
+        results: &mut [Value],
+    ) -> Result<(), WasmError> {
         Self::validate_invocation_index(&token, idx)?;
-        let returned = runtime::eval(token, idx, args)?;
-        if returned.len() != results.len() {
-            return Err(WasmError::invalid("argument/result arity mismatch"));
-        }
-        results.copy_from_slice(&returned);
-        Ok(())
+        runtime::eval(token, idx, args, results)
+    }
+
+    pub(crate) fn call_slots_token(
+        token: InstanceToken,
+        idx: u32,
+        args: &[u64],
+        results: &mut [u64],
+    ) -> Result<(), WasmError> {
+        Self::validate_invocation_index(&token, idx)?;
+        runtime::eval_slots(token, idx, args, results)
     }
 
     pub(crate) fn invoke_function_index(
@@ -1084,8 +1112,7 @@ impl JitInstanceLease {
     ) -> Result<collections::Vec<Value>, WasmError> {
         let idx =
             u32::try_from(idx).map_err(|_| WasmError::invalid("function index out of range"))?;
-        Self::validate_invocation_index(&token, idx)?;
-        runtime::eval(token, idx, args)
+        Self::eval_collected(token, idx, args)
     }
 
     pub(crate) fn has_function_export(&self, name: &str) -> bool {

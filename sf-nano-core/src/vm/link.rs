@@ -417,12 +417,6 @@ impl InstanceBackref {
         let table = self.table.upgrade()?;
         InstanceTable(table.into()).checkout(id)
     }
-
-    #[cfg(sf_jit)]
-    pub(crate) fn table(&self) -> Option<InstanceTable> {
-        let table = self.table.upgrade()?;
-        Some(InstanceTable(table.into()))
-    }
 }
 
 impl InstanceToken {
@@ -903,6 +897,7 @@ impl<'a> RefTypeOwner<'a> {
 
 /// Check a host value before erasing its Rust variant into a Wasm slot.
 /// Non-null reference annotations are not evidence of an object's type.
+#[inline]
 pub(crate) fn value_matches_type(
     value: &Value,
     expected: ValueType,
@@ -916,17 +911,27 @@ pub(crate) fn value_matches_type(
         #[cfg(sf_has_simd)]
         (Value::V128(_), ValueType::V128) => true,
         (Value::Ref(handle, actual), ValueType::Ref(expected)) => {
-            if handle.is_null() {
-                actual.nullable
-                    && expected.nullable
-                    && actual
-                        .heap_type
-                        .is_subtype_of(&expected.heap_type, current.types())
-            } else {
-                ref_type_matches(*handle, &expected.heap_type, current).unwrap_or(false)
-            }
+            reference_matches_type(*handle, actual, &expected, current)
         }
         _ => false,
+    }
+}
+
+#[inline(never)]
+fn reference_matches_type(
+    handle: RefValue,
+    actual: &crate::value_type::RefType,
+    expected: &crate::value_type::RefType,
+    current: RefTypeOwner<'_>,
+) -> bool {
+    if handle.is_null() {
+        actual.nullable
+            && expected.nullable
+            && actual
+                .heap_type
+                .is_subtype_of(&expected.heap_type, current.types())
+    } else {
+        ref_type_matches(handle, &expected.heap_type, current).unwrap_or(false)
     }
 }
 

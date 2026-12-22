@@ -1,11 +1,11 @@
-use crate::collections;
 use crate::vm::jit::entities::FunctionInst;
 use crate::{
     error::WasmError,
     module::type_defs::FunctionType,
     vm::{
-        entities::{Caller, HostCallback, MemInst},
+        entities::{is_slot_type, slot_to_value, value_to_slot, Caller, HostCallback, MemInst},
         jit::arch,
+        jit::arch::common::eval::EvalIo,
         jit::build,
         jit::runtime::{code::NativeCode, StoreAccess},
         jit::value_encoding::absolutize,
@@ -31,11 +31,7 @@ enum EvalTarget {
     },
 }
 
-pub(super) fn eval(
-    access: &mut StoreAccess<'_>,
-    local_index: u32,
-    args: &[Value],
-) -> Result<collections::Vec<Value>, WasmError> {
+fn ensure_memory_is_free(access: &StoreAccess<'_>) -> Result<(), WasmError> {
     let memory_is_borrowed = access.with_store(|store| {
         store
             .module()
@@ -48,6 +44,81 @@ pub(super) fn eval(
             "linear memory is borrowed by a host callback",
         ));
     }
+    Ok(())
+}
+
+/// Run a numeric-only function over plain slots. A local function with
+/// current native code runs without building values; anything else goes
+/// through [`eval`] and converts at the edge.
+pub(super) fn eval_slots(
+    access: &mut StoreAccess<'_>,
+    local_index: u32,
+    args: &[u64],
+    results: &mut [u64],
+) -> Result<(), WasmError> {
+    ensure_memory_is_free(access)?;
+
+    let active_config = arch::backend_config();
+    let (func_type, code) = access.with_store(|store| {
+        let func = store
+            .module()
+            .functions
+            .get(local_index as usize)
+            .ok_or_else(|| WasmError::internal("function index out of range"))?;
+        let func_type = func.func_type();
+        if args.len() != func_type.params().len() || results.len() != func_type.results().len() {
+            return Err(WasmError::invalid("argument/result arity mismatch"));
+        }
+        if !func_type
+            .params()
+            .iter()
+            .chain(func_type.results())
+            .all(|ty| is_slot_type(*ty))
+        {
+            return Err(WasmError::invalid(
+                "slot calls require a numeric-only signature",
+            ));
+        }
+        let code = match func {
+            FunctionInst::Local { spec, .. } => spec
+                .get_native_code()
+                .filter(|code| code.compiled().backend() == active_config)
+                .cloned(),
+            FunctionInst::Host { .. } | FunctionInst::Linked { .. } => None,
+        };
+        Ok::<_, WasmError>((func.func_type_rc(), code))
+    })??;
+
+    if let Some(code) = code {
+        return arch::dispatch_eval(
+            access,
+            local_index,
+            &func_type,
+            &code,
+            EvalIo::Slots { args, results },
+        );
+    }
+
+    let mut values = crate::value::ValueBuffer::new(args.len(), Value::default());
+    for ((value, slot), ty) in values.iter_mut().zip(args).zip(func_type.params()) {
+        *value = slot_to_value(*slot, *ty).unwrap_or_default();
+    }
+    let mut returned = crate::value::ValueBuffer::new(results.len(), Value::default());
+    eval(access, local_index, &values, &mut returned)?;
+    for (slot, value) in results.iter_mut().zip(returned.iter().copied()) {
+        *slot = value_to_slot(value)
+            .ok_or_else(|| WasmError::internal("numeric function returned a non-numeric value"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn eval(
+    access: &mut StoreAccess<'_>,
+    local_index: u32,
+    args: &[Value],
+    results: &mut [Value],
+) -> Result<(), WasmError> {
+    ensure_memory_is_free(access)?;
 
     let active_config = arch::backend_config();
     let needs_compile = access.with_store(|store| {
@@ -59,6 +130,9 @@ pub(super) fn eval(
         let params = func.func_type().params();
         if args.len() != params.len() {
             return Err(WasmError::invalid("invalid argument count"));
+        }
+        if results.len() != func.func_type().results().len() {
+            return Err(WasmError::invalid("argument/result arity mismatch"));
         }
         if !args
             .iter()
@@ -126,27 +200,30 @@ pub(super) fn eval(
             callback,
             memory,
         } => {
-            let mut returns = collections::vec![Value::default(); func_type.results().len()];
+            results.fill(Value::default());
             let mut caller = Caller::from_shared_memory(memory, access);
-            callback.call(&mut caller, args, &mut returns)?;
-            caller.validate_results(&returns, func_type.results())?;
-            Ok(returns)
+            callback.call(&mut caller, args, results)?;
+            caller.validate_results(results, func_type.results())
         }
         EvalTarget::Linked {
             entry,
             instance_backref,
         } => {
             if entry.owner == access.id() {
-                return eval(access, entry.local_index, args);
+                return eval(access, entry.local_index, args, results);
             }
             let owner = instance_backref
                 .checkout(entry.owner)
                 .ok_or_else(|| WasmError::internal("linked function owner no longer available"))?;
             let mut owner_access = StoreAccess::checked_out(owner);
-            eval(&mut owner_access, entry.local_index, args)
+            eval(&mut owner_access, entry.local_index, args, results)
         }
-        EvalTarget::Local { func_type, code } => {
-            arch::dispatch_eval(access, local_index, &func_type, &code, args)
-        }
+        EvalTarget::Local { func_type, code } => arch::dispatch_eval(
+            access,
+            local_index,
+            &func_type,
+            &code,
+            EvalIo::Values { args, results },
+        ),
     }
 }

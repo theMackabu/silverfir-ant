@@ -53,6 +53,15 @@ impl FunctionInst {
     }
 
     #[inline]
+    pub(crate) fn func_type_rc(&self) -> Rc<FunctionType> {
+        match self {
+            FunctionInst::Local { spec, .. } => spec.func_type_rc(),
+            FunctionInst::Host { func_type, .. } => Rc::clone(func_type),
+            FunctionInst::Linked { func_type, .. } => Rc::clone(func_type),
+        }
+    }
+
+    #[inline]
     pub(crate) fn type_index(&self) -> u32 {
         match self {
             FunctionInst::Local { type_index, .. } => *type_index,

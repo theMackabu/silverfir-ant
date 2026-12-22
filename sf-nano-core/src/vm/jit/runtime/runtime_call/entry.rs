@@ -1,12 +1,12 @@
 use tracked_alloc::rc::Rc;
 
-use crate::collections;
-
 use crate::{
     error::WasmError,
     module::type_context::{check_function_types_equivalent, concrete_type_matches_cross_context},
+    value_type::ValueType,
     vm::{
         jit::arch::backend_config,
+        jit::entities::FunctionInst,
         jit::instance::JitInstance,
         jit::runtime::{
             self,
@@ -158,6 +158,11 @@ fn call_runtime_by_local_index(
     args_region: RuntimeCallFrameRegion,
     results_region: RuntimeCallFrameRegion,
 ) -> Result<NativeCallStatus, WasmError> {
+    if let Some(status) =
+        call_host_slots(ctx, frame, frame_end, func_idx, args_region, results_region)?
+    {
+        return Ok(status);
+    }
     let mut target = runtime::current_store_access(unsafe { &*ctx })?;
     invoke_runtime_target(
         ctx,
@@ -168,6 +173,84 @@ fn call_runtime_by_local_index(
         args_region,
         results_region,
     )
+}
+
+/// Call a host import that takes plain slots, handing it the frame's
+/// argument slots directly. Returns `None` when the target is anything else.
+fn call_host_slots(
+    ctx: *mut NativeContext,
+    frame: *mut u64,
+    frame_end: *mut u64,
+    func_idx: u32,
+    args_region: RuntimeCallFrameRegion,
+    results_region: RuntimeCallFrameRegion,
+) -> Result<Option<NativeCallStatus>, WasmError> {
+    let (callback, func_type) = {
+        let store = unsafe { &*ctx }
+            .store()
+            .ok_or_else(|| internal_error("runtime-call context is missing store"))?;
+        match store.module().functions.get(func_idx as usize) {
+            Some(FunctionInst::Host {
+                callback,
+                func_type,
+                ..
+            }) => match callback.slots() {
+                Some(slots) => (Rc::clone(slots), Rc::clone(func_type)),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        }
+    };
+
+    require_region_slots(
+        args_region,
+        func_type.params().len() as u16,
+        "runtime-call args span does not match function arity",
+    )?;
+    require_region_slots(
+        results_region,
+        func_type.results().len() as u16,
+        "runtime-call result span does not match function arity",
+    )?;
+
+    let args = unsafe {
+        core::slice::from_raw_parts(
+            frame.add(args_region.base_slot as usize),
+            args_region.slots as usize,
+        )
+    };
+    let mut returned = crate::value::ValueBuffer::new(func_type.results().len(), 0u64);
+    let stack_top = unsafe { (*ctx).suspend_for_call(frame_end) };
+    let outcome = callback(args, &mut returned);
+    let ctx = unsafe { &mut *ctx };
+    ctx.resume_from_call(stack_top);
+    match outcome {
+        Ok(()) => {}
+        Err(WasmError {
+            repr:
+                crate::error::ErrorRepr::HostThrow { .. }
+                | crate::error::ErrorRepr::HostThrowValues { .. },
+        }) => return Err(trap_error("slot callbacks cannot throw Wasm exceptions")),
+        Err(other) => return Err(other),
+    }
+    ctx.sync_views();
+
+    for (index, (slot, ty)) in returned.iter().zip(func_type.results()).enumerate() {
+        let raw = match ty {
+            ValueType::I32 | ValueType::F32 => *slot as u32 as u64,
+            _ => *slot,
+        };
+        unsafe {
+            region_write(
+                frame,
+                results_region,
+                index as u16,
+                raw,
+                "runtime-call result slot is out of bounds",
+            )?;
+        }
+    }
+    Ok(Some(NativeCallStatus::Ok))
 }
 
 fn call_runtime_by_handle(
@@ -324,7 +407,7 @@ fn invoke_runtime_target(
             .functions
             .get(local_index as usize)
             .ok_or_else(|| internal_error("runtime-call referenced invalid function index"))?;
-        Ok::<_, WasmError>(Rc::new(callee.func_type().clone()))
+        Ok::<_, WasmError>(callee.func_type_rc())
     })??;
 
     require_region_slots(
@@ -338,33 +421,31 @@ fn invoke_runtime_target(
         "runtime-call result span does not match function arity",
     )?;
 
-    let args: collections::Vec<Value> = {
+    let mut args = crate::value::ValueBuffer::new(func_type.params().len(), Value::default());
+    {
         let frame_owner = unsafe { &*ctx }
             .store()
             .ok_or_else(|| internal_error("runtime-call context is missing frame owner"))?;
-        func_type
-            .params()
-            .iter()
-            .enumerate()
-            .map(|(index, ty)| unsafe {
+        let gp_unit_bytes = active_gp_unit_bytes();
+        for (index, (slot, ty)) in args.iter_mut().zip(func_type.params()).enumerate() {
+            let raw = unsafe {
                 region_read(
                     frame,
                     args_region,
                     index as u16,
                     "runtime-call arg slot is out of bounds",
-                )
-                .and_then(|raw| {
-                    try_machine_raw_to_value_in_store(raw, *ty, active_gp_unit_bytes(), frame_owner)
-                })
-            })
-            .collect::<Result<_, _>>()?
-    };
+                )?
+            };
+            *slot = try_machine_raw_to_value_in_store(raw, *ty, gp_unit_bytes, frame_owner)?;
+        }
+    }
+    let mut ret_vals = crate::value::ValueBuffer::new(func_type.results().len(), Value::default());
     let stack_top = unsafe { (*ctx).suspend_for_call(frame_end) };
-    let outcome = runtime::eval_access(target, local_index, &args);
+    let outcome = runtime::eval_access(target, local_index, &args, &mut ret_vals);
     let ctx = unsafe { &mut *ctx };
     ctx.resume_from_call(stack_top);
-    let ret_vals = match outcome {
-        Ok(values) => values,
+    match outcome {
+        Ok(()) => {}
         Err(WasmError {
             repr:
                 crate::error::ErrorRepr::HostThrow {
@@ -382,19 +463,13 @@ fn invoke_runtime_target(
         Err(other) => return Err(other),
     };
 
-    if ret_vals.len() != func_type.results().len() {
-        return Err(internal_error(
-            "runtime-call target returned an unexpected result count",
-        ));
-    }
-
     ctx.sync_views();
 
     {
         let frame_owner = ctx
             .store_mut()
             .ok_or_else(|| internal_error("runtime-call context is missing frame owner"))?;
-        for (index, value) in ret_vals.into_iter().enumerate() {
+        for (index, value) in ret_vals.iter().copied().enumerate() {
             let raw = value_to_machine_raw_in_store(value, active_gp_unit_bytes(), frame_owner);
             unsafe {
                 region_write(
@@ -437,6 +512,7 @@ fn validate_host_throw_payload(tag: TagIdentity, payload: &[Value], ctx: &Native
 
 #[cfg(test)]
 mod tests {
+    use crate::collections;
     use crate::vm::jit::entities::FunctionInst;
     #[cfg(any(sf_ir_dump, sf_jitdump))]
     use tracked_alloc::string::String;

@@ -694,12 +694,19 @@ impl RuntimeWorld {
         }
     }
 
-    pub fn instantiate_owned(&self, engine: &Engine, module: Module, imports: &[Import])
-        -> Result<(InstanceId, Instance), WasmError>
-    {
+    pub fn instantiate_owned(
+        &self,
+        engine: &Engine,
+        module: Module,
+        imports: &[Import],
+    ) -> Result<(InstanceId, Instance), WasmError> {
         let mut local = Self::from_registry(self.registry.clone());
-        let id = local.instantiate(engine, module, imports).map_err(|e| e.into_parts().1)?;
-        let instance = local.take(id).ok_or(WasmError::invalid("missing instance"))?;
+        let id = local
+            .instantiate(engine, module, imports)
+            .map_err(|e| e.into_parts().1)?;
+        let instance = local
+            .take(id)
+            .ok_or(WasmError::invalid("missing instance"))?;
         Ok((id, instance))
     }
 
@@ -896,6 +903,116 @@ impl WorldAccess {
         let result = self.invoke_inner(id, function_index, args);
         drop(execution);
         result
+    }
+
+    /// Invoke a numeric-only function by index over plain 64-bit slots: an
+    /// `i32` or `f32` occupies the low 32 bits of its slot, an `i64` or
+    /// `f64` the whole slot.
+    ///
+    /// This skips per-value conversion and type validation, which a slot
+    /// cannot fail: every bit pattern is a valid numeric value. A function
+    /// whose signature holds a reference or vector type is rejected, as is
+    /// an instance that does not run on the JIT.
+    pub fn call_slots(
+        &self,
+        id: InstanceId,
+        function_index: usize,
+        args: &[u64],
+        results: &mut [u64],
+    ) -> Result<(), WasmError> {
+        let execution = self.begin_execution()?;
+        let result = self.call_slots_inner(id, function_index, args, results);
+        drop(execution);
+        result
+    }
+
+    fn call_slots_inner(
+        &self,
+        id: InstanceId,
+        function_index: usize,
+        args: &[u64],
+        results: &mut [u64],
+    ) -> Result<(), WasmError> {
+        let token = self
+            .checkout(id)
+            .ok_or_else(|| WasmError::invalid("unknown runtime-world instance"))?;
+        #[cfg(sf_jit)]
+        if token.jit().is_some() {
+            let index = u32::try_from(function_index)
+                .map_err(|_| WasmError::invalid("function index out of range"))?;
+            return JitInstanceLease::call_slots_token(token, index, args, results);
+        }
+        let _ = (token, function_index, args, results);
+        Err(WasmError::invalid("slot calls require the JIT tier"))
+    }
+
+    /// Invoke a function by index, writing its results into `results`.
+    ///
+    /// Behaves like [`Self::invoke`] without allocating for the argument and
+    /// result lists of common signatures. `results` must have exactly one
+    /// slot per function result.
+    pub fn call(
+        &self,
+        id: InstanceId,
+        function_index: usize,
+        args: &[Value],
+        results: &mut [Value],
+    ) -> Result<(), WasmError> {
+        let execution = self.begin_execution()?;
+        let result = self.call_inner(id, function_index, args, results);
+        drop(execution);
+        result
+    }
+
+    fn call_inner(
+        &self,
+        id: InstanceId,
+        function_index: usize,
+        args: &[Value],
+        results: &mut [Value],
+    ) -> Result<(), WasmError> {
+        let token = self
+            .checkout(id)
+            .ok_or_else(|| WasmError::invalid("unknown runtime-world instance"))?;
+        let owner = RefTypeOwner::from_token(&token)
+            .ok_or_else(|| WasmError::invalid("instance has no engine"))?;
+        let mut raw_args = crate::value::ValueBuffer::new(args.len(), RawValue::Unknown);
+        for (slot, value) in raw_args.iter_mut().zip(args.iter().copied()) {
+            *slot = owner.import_value(value)?;
+        }
+        let args: &[RawValue] = &raw_args;
+        let mut raw_results = crate::value::ValueBuffer::new(results.len(), RawValue::Unknown);
+        #[cfg(sf_jit)]
+        let ran = if token.jit().is_some() {
+            let index = u32::try_from(function_index)
+                .map_err(|_| WasmError::invalid("function index out of range"))?;
+            JitInstanceLease::call_function_index_token(token, index, args, &mut raw_results)?;
+            true
+        } else {
+            #[cfg(sf_interp)]
+            {
+                interp_imports::call_by_index(token, function_index, args, &mut raw_results)?;
+                true
+            }
+            #[cfg(not(sf_interp))]
+            {
+                false
+            }
+        };
+        #[cfg(not(sf_jit))]
+        let ran = {
+            interp_imports::call_by_index(token, function_index, args, &mut raw_results)?;
+            true
+        };
+        if !ran {
+            return Err(WasmError::invalid(
+                "runtime-world instance has no enabled engine",
+            ));
+        }
+        for (result, raw) in results.iter_mut().zip(raw_results.iter().copied()) {
+            *result = Value::from_vm(raw, id.world());
+        }
+        Ok(())
     }
 
     fn invoke_inner(

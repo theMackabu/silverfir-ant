@@ -13,7 +13,6 @@ use crate::{
             code_buf::CodeBuffer,
             StoreAccess,
         },
-        value::Value,
     },
 };
 
@@ -395,31 +394,31 @@ pub(crate) fn dispatch_eval(
     local_index: u32,
     func_type: &FunctionType,
     code: &NativeCode,
-    args: &[Value],
-) -> Result<collections::Vec<Value>, WasmError> {
+    io: common::eval::EvalIo<'_>,
+) -> Result<(), WasmError> {
     let backend_name = active_native_backend_name();
     #[cfg(sf_backend_arm64)]
     {
-        common::eval::eval(access, local_index, func_type, code, args, backend_name)
+        common::eval::eval(access, local_index, func_type, code, io, backend_name)
     }
     #[cfg(sf_backend_armv7a)]
     {
-        common::eval::eval(access, local_index, func_type, code, args, backend_name)
+        common::eval::eval(access, local_index, func_type, code, io, backend_name)
     }
     #[cfg(sf_backend_thumbm)]
     {
-        common::eval::eval(access, local_index, func_type, code, args, backend_name)
+        common::eval::eval(access, local_index, func_type, code, io, backend_name)
     }
     #[cfg(sf_backend_x64)]
     {
-        common::eval::eval(access, local_index, func_type, code, args, backend_name)
+        common::eval::eval(access, local_index, func_type, code, io, backend_name)
     }
     #[cfg(sf_backend_riscv32)]
     {
-        common::eval::eval(access, local_index, func_type, code, args, backend_name)
+        common::eval::eval(access, local_index, func_type, code, io, backend_name)
     }
     #[cfg(sf_backend_riscv64)]
     {
-        common::eval::eval(access, local_index, func_type, code, args, backend_name)
+        common::eval::eval(access, local_index, func_type, code, io, backend_name)
     }
 }

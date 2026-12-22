@@ -32,9 +32,44 @@ type DynHostCallback =
 /// shared ownership when they are installed into a module. Silverfir-nano's
 /// runtime is single-threaded; captured mutable state can use interior
 /// mutability such as [`core::cell::Cell`] or [`core::cell::RefCell`].
+type DynSlotCallback = dyn Fn(&[u64], &mut [u64]) -> Result<(), WasmError>;
+
+/// Whether a value travels as one plain 64-bit slot at the embedding
+/// boundary: an `i32` or `f32` in the low 32 bits, an `i64` or `f64` whole.
+#[inline]
+pub(crate) fn is_slot_type(ty: ValueType) -> bool {
+    matches!(
+        ty,
+        ValueType::I32 | ValueType::I64 | ValueType::F32 | ValueType::F64
+    )
+}
+
+#[inline]
+pub(crate) fn value_to_slot(value: Value) -> Option<u64> {
+    Some(match value {
+        Value::I32(x) => x as u32 as u64,
+        Value::I64(x) => x as u64,
+        Value::F32(x) => x.to_bits() as u64,
+        Value::F64(x) => x.to_bits(),
+        _ => return None,
+    })
+}
+
+#[inline]
+pub(crate) fn slot_to_value(slot: u64, ty: ValueType) -> Option<Value> {
+    Some(match ty {
+        ValueType::I32 => Value::I32(slot as u32 as i32),
+        ValueType::I64 => Value::I64(slot as i64),
+        ValueType::F32 => Value::F32(f32::from_bits(slot as u32)),
+        ValueType::F64 => Value::F64(f64::from_bits(slot)),
+        _ => return None,
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct HostCallback {
     callback: Rc<DynHostCallback>,
+    slots: Option<Rc<DynSlotCallback>>,
 }
 
 impl HostCallback {
@@ -98,7 +133,57 @@ impl HostCallback {
     {
         let callback: AllocRc<DynHostCallback> = AllocRc::new(callback);
         let callback: Rc<DynHostCallback> = callback.into();
-        Self { callback }
+        Self {
+            callback,
+            slots: None,
+        }
+    }
+
+    /// A callback over plain slots for a numeric-only signature. Engines
+    /// that can pass frame slots directly call it without building values;
+    /// every other path reaches the same callback through the value form.
+    pub(crate) fn from_slots<F>(
+        callback: F,
+        func_type: &crate::module::type_defs::FunctionType,
+    ) -> Result<Self, WasmError>
+    where
+        F: Fn(&[u64], &mut [u64]) -> Result<(), WasmError> + 'static,
+    {
+        if !func_type
+            .params()
+            .iter()
+            .chain(func_type.results())
+            .all(|ty| is_slot_type(*ty))
+        {
+            return Err(WasmError::invalid(
+                "slot callbacks require a numeric-only signature",
+            ));
+        }
+        let slots: AllocRc<DynSlotCallback> = AllocRc::new(callback);
+        let slots: Rc<DynSlotCallback> = slots.into();
+        let result_types: collections::Vec<ValueType> = func_type.results().to_vec().into();
+        let by_value = Rc::clone(&slots);
+        let mut this = Self::new(move |_caller, params, results| {
+            let mut input = crate::value::ValueBuffer::new(params.len(), 0u64);
+            for (slot, value) in input.iter_mut().zip(params.iter().copied()) {
+                *slot = value_to_slot(value)
+                    .ok_or_else(|| WasmError::trap("slot callback received a non-numeric value"))?;
+            }
+            let mut output = crate::value::ValueBuffer::new(result_types.len(), 0u64);
+            by_value(&input, &mut output)?;
+            for ((result, slot), ty) in results.iter_mut().zip(output.iter()).zip(&result_types) {
+                *result = slot_to_value(*slot, *ty)
+                    .ok_or_else(|| WasmError::trap("slot callback has a non-numeric result"))?;
+            }
+            Ok(())
+        });
+        this.slots = Some(slots);
+        Ok(this)
+    }
+
+    #[inline]
+    pub(crate) fn slots(&self) -> Option<&Rc<DynSlotCallback>> {
+        self.slots.as_ref()
     }
 
     #[inline]
@@ -391,6 +476,17 @@ impl MemInst {
             return g.base();
         }
         backing.data.as_ptr() as *mut u8
+    }
+
+    /// Base pointer and committed size, read under one borrow.
+    #[inline]
+    pub(crate) fn memory_span(&self) -> (*mut u8, usize) {
+        let backing = self.backing.borrow();
+        #[cfg(sf_has_guard_pages)]
+        if let Some(ref g) = backing.guard {
+            return (g.base(), g.len());
+        }
+        (backing.data.as_ptr() as *mut u8, backing.data.len())
     }
 
     /// Current committed size in bytes.

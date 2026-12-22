@@ -6,6 +6,7 @@
 use crate::{
     error::WasmError,
     module::type_defs::FunctionType,
+    value_type::ValueType,
     vm::{
         jit::runtime::{
             code::NativeCode, collect_native_results_from_stack, context::NativeContext,
@@ -26,17 +27,48 @@ use crate::vm::jit::runtime::trap_signal;
 #[cfg(sf_call_trace)]
 use crate::vm::jit::debug::function_trace;
 
+/// Where one evaluation takes its arguments from and leaves its results.
+/// Slots carry numeric values as plain 64-bit words and need no store.
+pub(crate) enum EvalIo<'a> {
+    Values {
+        args: &'a [Value],
+        results: &'a mut [Value],
+    },
+    Slots {
+        args: &'a [u64],
+        results: &'a mut [u64],
+    },
+}
+
+impl EvalIo<'_> {
+    #[inline]
+    fn arity(&self) -> (usize, usize) {
+        match self {
+            Self::Values { args, results } => (args.len(), results.len()),
+            Self::Slots { args, results } => (args.len(), results.len()),
+        }
+    }
+}
+
+#[inline]
+fn narrow_slot(slot: u64, ty: ValueType) -> u64 {
+    match ty {
+        ValueType::I32 | ValueType::F32 => slot as u32 as u64,
+        _ => slot,
+    }
+}
+
 pub(crate) fn eval(
     access: &mut StoreAccess<'_>,
     local_index: u32,
     func_type: &FunctionType,
     code: &NativeCode,
-    args: &[Value],
+    mut io: EvalIo<'_>,
     backend: &'static str,
-) -> Result<crate::collections::Vec<Value>, WasmError> {
+) -> Result<(), WasmError> {
     let _ = backend;
-    if args.len() != func_type.params().len() {
-        return Err(WasmError::invalid("invalid argument count"));
+    if io.arity() != (func_type.params().len(), func_type.results().len()) {
+        return Err(WasmError::invalid("argument/result arity mismatch"));
     }
 
     let compiled = code.compiled();
@@ -71,8 +103,7 @@ pub(crate) fn eval(
         }
     };
 
-    let (stack_base, activation) =
-        unsafe { (*ctx).enter_activation(compiled, stack_bytes) }?;
+    let (stack_base, activation) = unsafe { (*ctx).enter_activation(compiled, stack_bytes) }?;
 
     let result = (|| {
         ensure_stack_capacity(
@@ -80,12 +111,22 @@ pub(crate) fn eval(
             unsafe { (*ctx).stack_end },
             runtime.total_frame_slots,
         )?;
-        access.with_store_mut(|store| unsafe {
-            for (index, arg) in args.iter().enumerate() {
-                *stack_base.add(index) =
-                    value_to_machine_raw_in_store(*arg, compiled.backend().gp_unit_bytes, store);
+        match &io {
+            EvalIo::Values { args, .. } => access.with_store_mut(|store| unsafe {
+                for (index, arg) in args.iter().enumerate() {
+                    *stack_base.add(index) = value_to_machine_raw_in_store(
+                        *arg,
+                        compiled.backend().gp_unit_bytes,
+                        store,
+                    );
+                }
+            })?,
+            EvalIo::Slots { args, .. } => {
+                for (index, (arg, ty)) in args.iter().zip(func_type.params()).enumerate() {
+                    unsafe { *stack_base.add(index) = narrow_slot(*arg, *ty) };
+                }
             }
-        })?;
+        }
 
         #[cfg(sf_call_trace)]
         {
@@ -134,23 +175,32 @@ pub(crate) fn eval(
             return Err(error);
         }
 
-        let out = unsafe {
-            access.with_store_mut(|store| {
-                collect_native_results_from_stack(
-                    stack_base,
-                    func_type.results(),
-                    compiled.backend().gp_unit_bytes,
-                    store,
-                )
-            })??
-        };
+        match &mut io {
+            EvalIo::Values { results, .. } => unsafe {
+                access.with_store_mut(|store| {
+                    collect_native_results_from_stack(
+                        stack_base,
+                        func_type.results(),
+                        compiled.backend().gp_unit_bytes,
+                        store,
+                        results,
+                    )
+                })??
+            },
+            EvalIo::Slots { results, .. } => {
+                for (index, (result, ty)) in results.iter_mut().zip(func_type.results()).enumerate()
+                {
+                    *result = narrow_slot(unsafe { *stack_base.add(index) }, *ty);
+                }
+            }
+        }
         #[cfg(sf_call_trace)]
         {
             let results_len = func_type.results().len();
             let results = unsafe { core::slice::from_raw_parts(stack_base, results_len) };
             function_trace::native_root_exit(ctx, local_index, results);
         }
-        Ok(out)
+        Ok(())
     })();
     unsafe { (*ctx).leave_activation(activation) };
     result
