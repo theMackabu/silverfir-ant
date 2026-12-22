@@ -1,4 +1,5 @@
 use crate::collections;
+use crate::vm::jit::code_cache;
 use tracked_alloc::rc::Rc;
 use tracked_alloc::{phase_span, phase_span_with_function};
 
@@ -295,6 +296,7 @@ impl CodegenModuleView for StreamingCompiledModule {
 // before crossing the result channel.
 struct OwnedFunctionArtifact {
     text: collections::Vec<u8>,
+    addr_sites: collections::Vec<u32>,
     local_ptr_patches: collections::Vec<LocalPtrPatch>,
     direct_call_patches: collections::Vec<DirectCallPatch>,
     #[cfg(sf_has_guard_pages)]
@@ -306,8 +308,9 @@ struct OwnedFunctionArtifact {
 
 #[cfg(sf_has_std)]
 impl OwnedFunctionArtifact {
-    fn from_artifact(artifact: FunctionArtifact) -> Self {
+    fn from_artifact(mut artifact: FunctionArtifact) -> Self {
         Self {
+            addr_sites: artifact.text.take_addr_sites(),
             text: artifact.text.finish(),
             local_ptr_patches: artifact.local_ptr_patches,
             direct_call_patches: artifact.direct_call_patches,
@@ -320,8 +323,11 @@ impl OwnedFunctionArtifact {
     }
 
     fn into_artifact(self) -> FunctionArtifact {
+        let mut text =
+            crate::vm::jit::arch::common::text_emitter::TextEmitter::from_owned(self.text);
+        text.set_addr_sites(self.addr_sites);
         FunctionArtifact {
-            text: crate::vm::jit::arch::common::text_emitter::TextEmitter::from_owned(self.text),
+            text,
             local_ptr_patches: self.local_ptr_patches,
             direct_call_patches: self.direct_call_patches,
             #[cfg(sf_has_guard_pages)]
@@ -1006,9 +1012,10 @@ fn link_streaming_artifact(
     artifact: FunctionArtifact,
     emitted: &mut [Option<FunctionEmitSummary>],
     pending_direct_patches: &mut [collections::Vec<PendingPatch>],
+    sites: &mut collections::Vec<(usize, u8)>,
 ) -> Result<(), WasmError> {
     let FunctionArtifact {
-        text,
+        mut text,
         local_ptr_patches,
         direct_call_patches,
         #[cfg(sf_has_guard_pages)]
@@ -1020,6 +1027,7 @@ fn link_streaming_artifact(
     #[cfg(all(sf_has_debug_regions, not(sf_jitdump)))]
     let _ = debug_regions;
     let text_len = text.len();
+    let addr_sites = text.take_addr_sites();
     let function_base = if let Some(text) = text.into_owned() {
         let function_base = page_align_function(stream_base, text_len);
         let extra_padding = function_base.saturating_sub(executable.len());
@@ -1046,6 +1054,31 @@ fn link_streaming_artifact(
     if executable.exhausted() {
         return Err(crate::vm::jit::code_arena_exhausted());
     }
+
+    sites.extend(
+        addr_sites
+            .iter()
+            .map(|&offset| (function_base + offset as usize, code_cache::SITE_MOV64)),
+    );
+    sites.extend(
+        local_ptr_patches
+            .iter()
+            .map(|patch| (function_base + patch.literal_offset, code_cache::SITE_LIT64)),
+    );
+    #[cfg(sf_backend_arm64)]
+    sites.extend(direct_call_patches.iter().map(|patch| match patch.site {
+        DirectCallPatchSite::Arm64Bl {
+            fallback_literal_offset,
+            ..
+        }
+        | DirectCallPatchSite::Arm64B {
+            fallback_literal_offset,
+            ..
+        } => (
+            function_base + fallback_literal_offset,
+            code_cache::SITE_LIT64,
+        ),
+    }));
 
     for patch in &local_ptr_patches {
         let target_addr = unsafe { base_ptr.add(function_base + patch.target_offset) } as usize;
@@ -1124,6 +1157,20 @@ fn finish_native_compile_streaming(
     module: &ModuleInst,
     store: &JitInstance,
 ) -> Result<(), WasmError> {
+    let cache_fingerprint = (code_cache::SUPPORTED
+        && (module.config().get_code_cache() || module.code_cache_input.borrow().is_some()))
+    .then(|| code_cache::fingerprint(module, store, backend));
+    if let Some(fingerprint) = cache_fingerprint {
+        let offered = module.code_cache_input.borrow_mut().take();
+        if let Some(blob) = offered {
+            if load_code_cache(backend, module, &blob, &fingerprint)? {
+                module.code_cache_loaded.set(true);
+                return Ok(());
+            }
+        }
+    }
+    let mut sites: collections::Vec<(usize, u8)> = collections::Vec::new();
+
     let self_absolute_range = store.self_absolute_range();
     let (abi, is_local_func) = build_static_summaries(module, store, backend)?;
     let mut compiled_view = StreamingCompiledModule::new(backend, abi);
@@ -1275,6 +1322,7 @@ fn finish_native_compile_streaming(
             artifact,
             &mut emitted,
             &mut pending_direct_patches,
+            &mut sites,
         )?;
     }
 
@@ -1296,6 +1344,36 @@ fn finish_native_compile_streaming(
     let written_len = executable.len();
     executable.finish_write(0, written_len);
     let function_info_base = unsafe { executable.as_ptr().add(function_info_table_offset) };
+    if let Some(fingerprint) = cache_fingerprint.filter(|_| module.config().get_code_cache()) {
+        let base = executable.as_ptr() as usize;
+        let functions = emitted
+            .iter()
+            .zip(&compiled_view.abi.functions)
+            .map(|(slot, abi)| {
+                slot.as_ref().map(|summary| {
+                    let function_base = summary.entry as usize - base;
+                    code_cache::CachedFunction {
+                        base: function_base,
+                        internal_entry: summary.internal_entry_addr - base,
+                        text_len: summary.text_len,
+                        #[cfg(sf_has_guard_pages)]
+                        error_offset: summary.body_local_error_addr - base,
+                        #[cfg(not(sf_has_guard_pages))]
+                        error_offset: function_base,
+                        total_frame_slots: abi.total_frame_slots,
+                        frame_prefix_slots: abi.frame_prefix_slots,
+                    }
+                })
+            })
+            .collect();
+        *module.code_cache_image.borrow_mut() = Some(code_cache::CacheImage {
+            fingerprint,
+            text_len: written_len,
+            info_table_offset: function_info_table_offset,
+            functions,
+            sites: core::mem::take(&mut sites),
+        });
+    }
     drop(arch_lower_phase);
 
     #[cfg(sf_jitdump)]
@@ -1375,6 +1453,148 @@ fn finish_native_compile_streaming(
     }
 
     Ok(())
+}
+
+/// Install a code image in place of compiling. Returns `false`, leaving the
+/// module untouched, when the image does not describe this instantiation.
+fn load_code_cache(
+    backend: BackendConfig,
+    module: &ModuleInst,
+    blob: &[u8],
+    fingerprint: &code_cache::Fingerprint,
+) -> Result<bool, WasmError> {
+    let Some(image) = code_cache::ParsedImage::parse(blob, fingerprint) else {
+        return Ok(false);
+    };
+    if image.functions.len() != module.functions.len()
+        || image
+            .functions
+            .iter()
+            .zip(&module.functions)
+            .any(|(cached, function)| cached.is_some() != function.spec().is_some())
+    {
+        return Ok(false);
+    }
+
+    let mut executable = CodeBuffer::new(module.config()).map_err(WasmError::internal)?;
+    if image.text.len() > executable.capacity() {
+        return Ok(false);
+    }
+    executable.begin_write();
+    executable.reset();
+    executable.emit_bytes(image.text);
+    if executable.exhausted() {
+        return Ok(false);
+    }
+    let base = executable.as_ptr() as usize;
+
+    let aligned_consts: collections::Vec<AlignedConstData> = image
+        .consts
+        .iter()
+        .map(|bytes| AlignedConstData::from_le_words(bytes))
+        .collect();
+    for (offset, kind, target) in image.relocs() {
+        let value = match target {
+            Some(code_cache::RelocTarget::Code(target)) => base + target,
+            Some(code_cache::RelocTarget::Const { index, offset }) => {
+                aligned_consts[index].as_ptr() as usize + offset
+            }
+            Some(code_cache::RelocTarget::Host(index)) => {
+                match code_cache::ParsedImage::host_address(index) {
+                    Some(address) => address,
+                    None => return Ok(false),
+                }
+            }
+            None => return Ok(false),
+        };
+        let Some(bytes) = code_cache::encode_site(image.text, offset, kind, value as u64) else {
+            return Ok(false);
+        };
+        for (index, chunk) in bytes[..code_cache::site_len(kind)]
+            .chunks_exact(4)
+            .enumerate()
+        {
+            executable.patch_u32(
+                offset + index * 4,
+                u32::from_le_bytes(chunk.try_into().unwrap()),
+            );
+        }
+    }
+
+    let mut abi = MachineModuleAbi {
+        #[cfg(any(sf_backend_arm64, sf_backend_x64))]
+        memory0_is64: module.memories.first().map(|memory| memory.limits.is64),
+        functions: (0..module.functions.len())
+            .map(|index| MachineFunctionAbi {
+                id: MachineFuncId(index as u32),
+                ..MachineFunctionAbi::default()
+            })
+            .collect(),
+    };
+    let mut emitted: collections::Vec<Option<FunctionEmitSummary>> =
+        collections::vec![None; module.functions.len()];
+    for (index, cached) in image.functions.iter().enumerate() {
+        let Some(cached) = cached else {
+            continue;
+        };
+        abi.functions[index].total_frame_slots = cached.total_frame_slots;
+        abi.functions[index].frame_prefix_slots = cached.frame_prefix_slots;
+        emitted[index] = Some(FunctionEmitSummary {
+            entry: unsafe { executable.fn_ptr::<NativeRootEntry>(cached.base) },
+            internal_entry_addr: base + cached.internal_entry,
+            text_len: cached.text_len,
+            #[cfg(sf_has_guard_pages)]
+            body_local_error_addr: base + cached.error_offset,
+            #[cfg(sf_jitdump)]
+            debug_regions: collections::Vec::new(),
+        });
+    }
+
+    let written_len = executable.len();
+    executable.set_len(image.info_table_offset);
+    executable.emit_bytes(&emit_function_info_bytes(backend, &abi, &emitted));
+    executable.set_len(written_len);
+    executable.finish_write(0, written_len);
+    let function_info_base = unsafe { executable.as_ptr().add(image.info_table_offset) };
+
+    #[cfg(sf_has_guard_pages)]
+    {
+        let ranges: collections::Vec<_> = emitted
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .map(|entry| {
+                (
+                    entry.entry as usize,
+                    entry.entry as usize + entry.text_len,
+                    entry.body_local_error_addr,
+                )
+            })
+            .collect();
+        crate::vm::jit::runtime::trap_signal::register_jit_ranges(&ranges);
+    }
+
+    module
+        .install_native_code_buffer(executable)
+        .map_err(WasmError::internal)?;
+    let compiled = Rc::new(CompiledNativeModule::from_streamed(
+        backend,
+        abi,
+        aligned_consts,
+    ));
+    compiled.publish_local_call_infos(function_info_base);
+    for (func_idx, func) in module.functions.iter().enumerate() {
+        let Some(spec) = func.spec() else {
+            continue;
+        };
+        let code = NativeCode::new(Rc::clone(&compiled), MachineFuncId(func_idx as u32))
+            .with_entry(
+                emitted
+                    .get(func_idx)
+                    .and_then(|slot| slot.as_ref().map(|entry| entry.entry)),
+            );
+        spec.set_native_code(code, NativeCodeCache::compiled());
+    }
+    Ok(true)
 }
 
 fn finish_native_compile(

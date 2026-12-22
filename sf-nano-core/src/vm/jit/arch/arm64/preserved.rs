@@ -234,7 +234,7 @@ impl<'a> Arm64Backend<'a> {
                 .reg(call_scratch_idx.expect("uncached helper target scratch"))
         });
         if cached_target.is_none() {
-            materialize_u64_into(&mut self.core.text, call_scratch, entry as u64);
+            super::inst::materialize_addr_into(&mut self.core.text, call_scratch, entry as u64);
         }
         self.emit_body_returning_blr(call_scratch)?;
         if compact_frame {
@@ -297,7 +297,7 @@ impl<'a> Arm64Backend<'a> {
                 .text
                 .emit_u32(enc::add_reg_64(io_arg, abi::stack_reg(), io_arg));
         }
-        materialize_u64_into(&mut self.core.text, call_scratch, entry as u64);
+        super::inst::materialize_addr_into(&mut self.core.text, call_scratch, entry as u64);
         self.emit_body_returning_blr(call_scratch)?;
 
         // Errors exit the current function via `body_local_error_label`, so

@@ -942,14 +942,14 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
             .emit_u32(enc::stp_64_pre_index(x29, x30, abi::stack_reg(), -16));
         self.lower_preserved_dynamic_body_save();
         if let Some(target) = self.bulk_memset_target {
-            super::inst::materialize_u64_into(
+            super::inst::materialize_addr_into(
                 &mut self.core.text,
                 target,
                 memset as *const () as usize as u64,
             );
         }
         if let Some(target) = self.bulk_memmove_target {
-            super::inst::materialize_u64_into(
+            super::inst::materialize_addr_into(
                 &mut self.core.text,
                 target,
                 memmove as *const () as usize as u64,

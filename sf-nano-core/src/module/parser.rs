@@ -306,6 +306,7 @@ pub(crate) fn parse_module(name: &str, bin: &[u8]) -> Result<Module, WasmError> 
         data: data_segments,
         start_func_index,
         data_count,
+        code_cache: Default::default(),
     })
 }
 

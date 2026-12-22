@@ -268,6 +268,9 @@ pub(crate) struct ModuleInst {
     pub(crate) table_reachable: collections::Vec<bool>,
     pub(crate) global_reachable: collections::Vec<bool>,
     native_buf: RefCell<Option<CodeBuffer>>,
+    pub(crate) code_cache_input: RefCell<Option<alloc::vec::Vec<u8>>>,
+    pub(crate) code_cache_image: RefCell<Option<crate::vm::jit::code_cache::CacheImage>>,
+    pub(crate) code_cache_loaded: Cell<bool>,
 }
 
 impl ModuleInst {
@@ -293,6 +296,9 @@ impl ModuleInst {
             table_reachable: collections::Vec::new(),
             global_reachable: collections::Vec::new(),
             native_buf: RefCell::new(None),
+            code_cache_input: RefCell::new(None),
+            code_cache_image: RefCell::new(None),
+            code_cache_loaded: Cell::new(false),
         }
     }
 
@@ -352,6 +358,14 @@ impl ModuleInst {
         &self.config
     }
 
+    /// The emitted code of the installed native buffer.
+    pub(crate) fn with_native_text<R>(&self, read: impl FnOnce(&[u8], usize) -> R) -> Option<R> {
+        let native_buf = self.native_buf.try_borrow().ok()?;
+        let buffer = native_buf.as_ref()?;
+        let text = unsafe { core::slice::from_raw_parts(buffer.as_ptr(), buffer.len()) };
+        Some(read(text, buffer.as_ptr() as usize))
+    }
+
     pub(crate) fn native_code_buffer(
         &self,
     ) -> Result<core::cell::RefMut<'_, CodeBuffer>, &'static str> {
@@ -407,6 +421,9 @@ impl Default for ModuleInst {
             table_reachable: collections::Vec::new(),
             global_reachable: collections::Vec::new(),
             native_buf: RefCell::new(None),
+            code_cache_input: RefCell::new(None),
+            code_cache_image: RefCell::new(None),
+            code_cache_loaded: Cell::new(false),
         }
     }
 }

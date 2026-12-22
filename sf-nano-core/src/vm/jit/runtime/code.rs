@@ -55,6 +55,26 @@ impl AlignedConstData {
     pub(crate) fn as_ptr(&self) -> *const u8 {
         self.storage.as_ptr().cast::<u8>()
     }
+
+    #[inline]
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.storage
+    }
+
+    /// Rebuild a constant from the words an earlier allocation held.
+    pub(crate) fn from_le_words(bytes: &[u8]) -> Self {
+        let storage: collections::Vec<u64> = bytes
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        Self {
+            storage: if storage.is_empty() {
+                collections::vec![0u64; 1].into_boxed_slice()
+            } else {
+                storage.into_boxed_slice()
+            },
+        }
+    }
 }
 
 /// Sizes the guard region under the wasm stack; only the guard-page runtime
@@ -178,6 +198,11 @@ impl CompiledNativeModule {
     #[inline]
     pub(crate) const fn dispatch_metadata(&self) -> &NativeDispatchMetadata {
         &self.dispatch_metadata
+    }
+
+    #[inline]
+    pub(crate) fn aligned_consts(&self) -> &[AlignedConstData] {
+        &self.aligned_consts
     }
 
     #[inline]

@@ -36,6 +36,7 @@
 pub(crate) mod arch;
 pub(crate) mod backend;
 pub(crate) mod build;
+pub(crate) mod code_cache;
 pub(crate) mod debug;
 pub(crate) mod entities;
 mod exports;
@@ -46,6 +47,7 @@ pub(crate) mod instantiate;
 pub(crate) mod machine;
 pub(crate) mod middle;
 pub(crate) mod runtime;
+pub(crate) mod sha256;
 
 pub(crate) mod template;
 pub(crate) mod value_encoding;

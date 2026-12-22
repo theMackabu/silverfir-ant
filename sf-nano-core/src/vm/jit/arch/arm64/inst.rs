@@ -208,6 +208,10 @@ impl<'a> super::backend::Arm64Backend<'a> {
         materialize_u64_into(&mut self.core.text, dst, value);
     }
 
+    pub(super) fn materialize_addr(&mut self, dst: Arm64Reg, value: u64) {
+        materialize_addr_into(&mut self.core.text, dst, value);
+    }
+
     // ── Branch emission ──────────────────────────────────────────────────
 
     pub(super) fn lower_b(&mut self, label: usize) {
@@ -4552,6 +4556,16 @@ fn trunc_spec(op: MachineConvertOp) -> TruncSpec {
 
 #[inline]
 // ── Free helper (not a method — operates on TextEmitter directly) ────────────
+/// Materialize an absolute address with a fixed four-instruction sequence
+/// and record where it is, so a cached copy of the code can be rebased.
+pub(super) fn materialize_addr_into(text: &mut TextEmitter, dst: Arm64Reg, value: u64) {
+    text.mark_addr_site();
+    text.emit_u32(enc::movz_64(dst, value as u16, 0));
+    text.emit_u32(enc::movk_64(dst, (value >> 16) as u16, 16));
+    text.emit_u32(enc::movk_64(dst, (value >> 32) as u16, 32));
+    text.emit_u32(enc::movk_64(dst, (value >> 48) as u16, 48));
+}
+
 pub(super) fn materialize_u64_into(text: &mut TextEmitter, dst: Arm64Reg, value: u64) {
     if value == 0 {
         text.emit_u32(enc::mov_zero_64(dst));

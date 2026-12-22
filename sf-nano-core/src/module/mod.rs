@@ -40,6 +40,7 @@ pub struct Module {
     pub(crate) data: collections::Vec<Data>,
     start_func_index: Option<usize>,
     data_count: Option<usize>,
+    code_cache: core::cell::RefCell<Option<alloc::vec::Vec<u8>>>,
 }
 
 impl Module {
@@ -160,6 +161,21 @@ impl Module {
 
     pub(crate) fn start_function_index(&self) -> Option<usize> {
         self.start_func_index
+    }
+
+    /// Offer a code image exported by `Instance::code_cache` from an earlier
+    /// instantiation of this module. The JIT uses it instead of compiling
+    /// when its fingerprint matches this instantiation exactly, and compiles
+    /// as usual otherwise.
+    ///
+    /// The image is machine code and is executed as given. Only pass bytes
+    /// from storage that untrusted parties cannot write.
+    pub fn set_code_cache(&mut self, image: alloc::vec::Vec<u8>) {
+        self.code_cache = core::cell::RefCell::new(Some(image));
+    }
+
+    pub(crate) fn take_code_cache(&self) -> Option<alloc::vec::Vec<u8>> {
+        self.code_cache.borrow_mut().take()
     }
 
     pub(crate) fn data_count(&self) -> Option<usize> {

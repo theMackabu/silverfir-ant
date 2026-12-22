@@ -23,6 +23,8 @@ pub struct Config {
     wasm_stack_bytes: usize,
     compiler_ram_budget_bytes: u32,
     parallel_compilation: bool,
+    code_cache: bool,
+    code_cache_stamp: u64,
 }
 
 impl Default for Config {
@@ -42,7 +44,27 @@ impl Config {
             wasm_stack_bytes: DEFAULT_WASM_STACK_BYTES,
             compiler_ram_budget_bytes: DEFAULT_COMPILER_RAM_BUDGET_BYTES,
             parallel_compilation: DEFAULT_PARALLEL_COMPILATION,
+            code_cache: false,
+            code_cache_stamp: 0,
         }
+    }
+
+    /// Record what an instance needs to export its compiled code with
+    /// `Instance::code_cache`. Off by default: the record costs memory for
+    /// every baked address and nothing reads it unless an image is exported.
+    #[must_use]
+    pub const fn code_cache(mut self, on: bool) -> Self {
+        self.code_cache = on;
+        self
+    }
+
+    /// An embedder-chosen value mixed into every code cache fingerprint.
+    /// It must change whenever the embedding binary does, because an image
+    /// holds machine code that calls into that binary's runtime.
+    #[must_use]
+    pub const fn code_cache_stamp(mut self, stamp: u64) -> Self {
+        self.code_cache_stamp = stamp;
+        self
     }
 
     /// Which engine runs modules instantiated in this configuration.
@@ -123,6 +145,14 @@ impl Config {
     #[inline]
     pub const fn get_parallel_compilation(&self) -> bool {
         self.parallel_compilation
+    }
+    #[inline]
+    pub const fn get_code_cache(&self) -> bool {
+        self.code_cache
+    }
+    #[inline]
+    pub const fn get_code_cache_stamp(&self) -> u64 {
+        self.code_cache_stamp
     }
 
     /// The budgets that must be set to run anything, checked once by

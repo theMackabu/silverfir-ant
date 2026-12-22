@@ -494,6 +494,34 @@ impl Instance {
         Ok(())
     }
 
+    /// Serialize this instance's compiled code so a later instantiation of
+    /// the same module can skip compiling. Requires an engine configured
+    /// with `Config::code_cache(true)`; returns `None` otherwise, on an
+    /// interpreter instance, or on a backend that cannot rebase its code.
+    /// The record behind the image is released by the first call, so later
+    /// calls return `None`.
+    ///
+    /// Pass the bytes to `Module::set_code_cache` before instantiating.
+    pub fn code_cache(&self) -> Option<alloc::vec::Vec<u8>> {
+        match &self.inner {
+            #[cfg(sf_jit)]
+            Inner::Jit(inst) => inst.export_code_cache(),
+            #[cfg(sf_interp)]
+            Inner::Interp(_) => None,
+        }
+    }
+
+    /// Whether this instance runs code loaded from an offered image rather
+    /// than code it compiled.
+    pub fn code_cache_loaded(&self) -> bool {
+        match &self.inner {
+            #[cfg(sf_jit)]
+            Inner::Jit(inst) => inst.code_cache_loaded(),
+            #[cfg(sf_interp)]
+            Inner::Interp(_) => false,
+        }
+    }
+
     pub fn has_function_export(&self, name: &str) -> bool {
         match &self.inner {
             #[cfg(sf_jit)]

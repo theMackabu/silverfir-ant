@@ -1455,10 +1455,10 @@ impl<'a> super::backend::Arm64Backend<'a> {
         self.core
             .text
             .emit_u32(enc::mov_reg_64(abi::C_ARG1, map_fixed_reg(MACHINE_FP_REG)));
-        self.materialize_u64(abi::C_ARG2, metadata as u64);
+        self.materialize_addr(abi::C_ARG2, metadata as u64);
         let call_scratch_idx = self.gp_scratch.alloc();
         let call_scratch = self.gp_scratch.reg(call_scratch_idx);
-        self.materialize_u64(call_scratch, call_runtime_entry_ptr() as usize as u64);
+        self.materialize_addr(call_scratch, call_runtime_entry_ptr() as usize as u64);
         self.emit_body_returning_blr(call_scratch)?;
         self.gp_scratch.free_index(call_scratch_idx);
 
@@ -1494,7 +1494,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
         let call_scratch_idx = self.gp_scratch.alloc();
         let call_scratch = self.gp_scratch.reg(call_scratch_idx);
         let raise_trap_fn: unsafe extern "C" fn(_, _) -> _ = raise_trap;
-        materialize_u64_into(
+        super::inst::materialize_addr_into(
             &mut self.core.text,
             call_scratch,
             raise_trap_fn as usize as u64,

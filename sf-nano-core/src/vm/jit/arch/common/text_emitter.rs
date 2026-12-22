@@ -7,6 +7,9 @@ use crate::vm::jit::runtime::code_buf::CodeBuffer;
 
 pub(crate) struct TextEmitter {
     storage: TextStorage,
+    /// Offsets of fixed-width sequences that materialize an absolute address.
+    /// A code cache rewrites them when the code is loaded somewhere else.
+    addr_sites: collections::Vec<u32>,
 }
 
 enum TextStorage {
@@ -47,6 +50,7 @@ impl TextEmitter {
     pub(crate) fn new() -> Self {
         Self {
             storage: TextStorage::Owned(collections::Vec::new()),
+            addr_sites: collections::Vec::new(),
         }
     }
 
@@ -56,6 +60,7 @@ impl TextEmitter {
     pub(crate) fn from_owned(text: collections::Vec<u8>) -> Self {
         Self {
             storage: TextStorage::Owned(text),
+            addr_sites: collections::Vec::new(),
         }
     }
 
@@ -67,7 +72,24 @@ impl TextEmitter {
                 start: buf.len(),
                 len: 0,
             },
+            addr_sites: collections::Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn mark_addr_site(&mut self) {
+        self.addr_sites.push(self.len() as u32);
+    }
+
+    #[inline]
+    pub(crate) fn take_addr_sites(&mut self) -> collections::Vec<u32> {
+        core::mem::take(&mut self.addr_sites)
+    }
+
+    #[cfg(sf_has_std)]
+    #[inline]
+    pub(crate) fn set_addr_sites(&mut self, sites: collections::Vec<u32>) {
+        self.addr_sites = sites;
     }
 
     #[inline]

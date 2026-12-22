@@ -315,6 +315,7 @@ impl JitInstanceLease {
         registry: &LinkRegistry,
     ) -> Result<Self, InstanceInstantiationError> {
         let config = *engine.config();
+        let code_cache_input = module.take_code_cache();
         let mut exports = collections::Vec::new();
         for (i, f) in module.functions().iter().enumerate() {
             for name in f.export_names() {
@@ -839,6 +840,7 @@ impl JitInstanceLease {
         }
         module_inst.table_reachable = table_reachable;
         module_inst.global_reachable = global_reachable;
+        *module_inst.code_cache_input.borrow_mut() = code_cache_input;
         let (instance_id, instance_backref) = registry.reserve_instance();
         let lease_handle = instance_backref.clone();
         let mut store = Box::new(JitInstance::new_with_registries(
@@ -1085,6 +1087,30 @@ impl JitInstanceLease {
     ) -> Result<(), WasmError> {
         Self::validate_invocation_index(&token, idx)?;
         runtime::eval(token, idx, args, results)
+    }
+
+    /// Serialize this instance's compiled code, if it recorded an image.
+    pub(crate) fn export_code_cache(&self) -> Option<alloc::vec::Vec<u8>> {
+        let module = self.store().module();
+        let image = module.code_cache_image.borrow_mut().take()?;
+        let image = &image;
+        let code = module
+            .functions
+            .iter()
+            .find_map(|function| function.spec()?.get_native_code().cloned())?;
+        let consts: collections::Vec<&[u64]> = code
+            .compiled()
+            .aligned_consts()
+            .iter()
+            .map(|konst| konst.words())
+            .collect();
+        module.with_native_text(|text, base| {
+            crate::vm::jit::code_cache::export(image, text.get(..image.text_len)?, base, &consts)
+        })?
+    }
+
+    pub(crate) fn code_cache_loaded(&self) -> bool {
+        self.store().module().code_cache_loaded.get()
     }
 
     pub(crate) fn call_slots_token(

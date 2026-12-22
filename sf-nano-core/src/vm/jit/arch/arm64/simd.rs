@@ -286,7 +286,7 @@ impl<'a> Arm64Backend<'a> {
             abi::stack_reg(),
             V128_PREFIX_BYTES,
         ));
-        super::inst::materialize_u64_into(
+        super::inst::materialize_addr_into(
             &mut self.core.text,
             call_scratch,
             preserved_entry as *const () as usize as u64,
