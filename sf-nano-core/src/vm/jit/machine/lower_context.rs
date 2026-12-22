@@ -617,6 +617,11 @@ impl<'a> BlockLowerContext<'a> {
             .ok_or_else(|| WasmError::internal("machine runtime metadata missing for callee"))
     }
 
+    #[inline]
+    pub(super) fn current_frame_slots(&self) -> u16 {
+        self.current_abi.total_frame_slots
+    }
+
     pub(super) fn current_return_abi(
         &self,
     ) -> &crate::vm::jit::machine::machine_ir::MachineReturnAbi {

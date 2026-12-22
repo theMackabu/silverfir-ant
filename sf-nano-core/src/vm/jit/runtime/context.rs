@@ -27,6 +27,7 @@
 //! no way to track the tail).
 
 use crate::collections;
+use tracked_alloc::rc::Rc;
 
 use crate::{
     error::WasmError,
@@ -93,6 +94,19 @@ pub(crate) struct NativeTableView {
 pub(crate) use super::dispatch_view::function_kind;
 pub(crate) use super::dispatch_view::CallDispatchView as NativeFunctionView;
 
+#[cfg(sf_has_guard_pages)]
+type NativeStack = crate::vm::jit::runtime::guard_pages::GuardPageStack;
+#[cfg(not(sf_has_guard_pages))]
+type NativeStack = collections::Vec<u64>;
+
+#[derive(Debug)]
+pub(crate) struct ActivationState {
+    error: Option<WasmError>,
+    pending_escape: PendingEscape,
+    #[cfg(sf_has_guard_pages)]
+    trap_kind: u32,
+}
+
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct NativeContext {
@@ -135,10 +149,14 @@ pub(crate) struct NativeContext {
     function_views: collections::Vec<NativeFunctionView>,
     fixed_call_table_views: collections::Vec<NativeFixedCallTableView>,
     fixed_call_entry_tables: collections::Vec<collections::Vec<NativeFixedCallTableEntry>>,
-    type_canon: collections::Vec<u32>,
-    cached_table_revisions: collections::Vec<u64>,
-    cached_module_revision: u64,
+    type_canon: Option<Rc<[u32]>>,
+    synced_table_revisions: collections::Vec<Option<u64>>,
+    synced_module_revision: Option<u64>,
     dispatch_gp_unit_bytes: u8,
+    stack: Option<NativeStack>,
+    stack_top: *mut u64,
+    activations: u32,
+    suspended_calls: u32,
     #[cfg(sf_call_trace)]
     pub(crate) trace_stack: collections::Vec<u32>,
     /// Zero-sized anchor marking the start of the trailing raw-ptr array.
@@ -162,12 +180,12 @@ impl NativeContext {
     ///
     /// The allocation size is `size_of::<NativeContext>() + n_globals *
     /// size_of::<*mut u64>()`; the trailing raw-ptr slots are zeroed. When
-    /// `store` is non-null the initial `refresh_cached_views` call pulls the
-    /// per-global `raw_ptr` into the tail; otherwise the tail stays nulled.
+    /// `store` is non-null the initial `sync_views` call pulls the per-global
+    /// `raw_ptr` into the tail; otherwise the tail stays nulled.
     ///
     /// Callers pass the wasm module's `globals.len()` as `n_globals`. The
     /// count is fixed for the life of the context: modules cannot change
-    /// their global count at runtime, and `refresh_globals_ptrs` only
+    /// their global count at runtime, and `sync_globals_ptrs` only
     /// overwrites existing slots.
     #[inline]
     pub(crate) fn new(
@@ -178,43 +196,134 @@ impl NativeContext {
         NativeContextBox::new(store, stack_end, n_globals)
     }
 
-    #[inline]
-    pub(crate) fn refresh_cached_views(&mut self) {
-        if let Some(store) = self.store() {
-            self.current_module = store.module() as *const ModuleInst;
-        } else {
-            self.current_module = core::ptr::null();
+    pub(crate) fn sync_views(&mut self) {
+        let Some(store) = (unsafe { self.store.as_ref() }) else {
+            self.clear_views();
+            return;
+        };
+        if self.current_module != store.module() as *const ModuleInst
+            || self.synced_module_revision != Some(store.module_revision())
+        {
+            self.sync_structure(store);
         }
-        self.refresh_globals_ptrs();
-        self.refresh_memory_views();
-        self.refresh_table_views();
-        self.refresh_type_canon();
-        self.refresh_function_views();
-        self.refresh_fixed_call_table_views();
-        self.snapshot_view_revisions();
+        self.sync_memory_views_from(store);
+        self.sync_table_views_from(store);
     }
 
     #[inline]
-    pub(crate) fn prepare_for_invocation(&mut self, store: *mut JitInstance, stack_end: *mut u64) {
-        self.store = store;
-        self.stack_end = stack_end;
-        self.error = None;
-        self.pending_escape = PendingEscape::None;
-        self.refresh_cached_views_if_stale();
+    pub(crate) fn sync_memory_views(&mut self) {
+        if let Some(store) = unsafe { self.store.as_ref() } {
+            self.sync_memory_views_from(store);
+        }
     }
 
-    /// Refresh only when a cached dependency changed.
-    ///
-    /// This check covers every mutation a callee can make visible to its
-    /// caller: module revision covers entity/type/function changes, table
-    /// revisions cover element writes as well as growth, memory base/length
-    /// checks cover shared-memory growth, and global caches contain backing
-    /// pointers rather than the mutable values behind them.
     #[inline]
-    pub(crate) fn refresh_cached_views_if_stale(&mut self) {
-        if !self.cached_views_are_current() {
-            self.refresh_cached_views();
+    pub(crate) fn sync_table_views(&mut self) {
+        if let Some(store) = unsafe { self.store.as_ref() } {
+            self.sync_table_views_from(store);
         }
+    }
+
+    pub(crate) fn enter_activation(
+        &mut self,
+        compiled: &CompiledNativeModule,
+        stack_bytes: usize,
+    ) -> Result<(*mut u64, ActivationState), WasmError> {
+        if self.activations != self.suspended_calls {
+            return Err(WasmError::internal(
+                "native activation re-entered outside a runtime call",
+            ));
+        }
+        self.ensure_stack(compiled, stack_bytes)?;
+        self.seed_local_call_infos(compiled);
+        self.sync_views();
+        let state = ActivationState {
+            error: self.error.take(),
+            pending_escape: core::mem::take(&mut self.pending_escape),
+            #[cfg(sf_has_guard_pages)]
+            trap_kind: core::mem::replace(&mut self.trap_kind, 0),
+        };
+        self.activations += 1;
+        Ok((self.stack_top, state))
+    }
+
+    pub(crate) fn leave_activation(&mut self, state: ActivationState) {
+        self.activations -= 1;
+        self.error = state.error;
+        self.pending_escape = state.pending_escape;
+        #[cfg(sf_has_guard_pages)]
+        {
+            self.trap_kind = state.trap_kind;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn suspend_for_call(&mut self, frame_end: *mut u64) -> *mut u64 {
+        self.suspended_calls += 1;
+        core::mem::replace(&mut self.stack_top, frame_end)
+    }
+
+    #[inline]
+    pub(crate) fn resume_from_call(&mut self, stack_top: *mut u64) {
+        self.suspended_calls -= 1;
+        self.stack_top = stack_top;
+    }
+
+    #[cfg(sf_has_guard_pages)]
+    fn ensure_stack(
+        &mut self,
+        compiled: &CompiledNativeModule,
+        stack_bytes: usize,
+    ) -> Result<(), WasmError> {
+        let max_frame_bytes = compiled.max_frame_bytes();
+        let usable = self
+            .stack
+            .as_ref()
+            .is_some_and(|stack| stack.supports(stack_bytes, max_frame_bytes));
+        if !usable {
+            if self.activations != 0 {
+                return Err(WasmError::internal(
+                    "native stack cannot be replaced during an activation",
+                ));
+            }
+            self.stack = Some(NativeStack::new(stack_bytes, max_frame_bytes)?);
+        }
+        if self.activations == 0 {
+            if let Some(stack) = self.stack.as_ref() {
+                self.stack_top = stack.base();
+                self.stack_end = stack.end();
+                self.stack_guard_end = stack.guard_end();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(sf_has_guard_pages))]
+    fn ensure_stack(
+        &mut self,
+        _compiled: &CompiledNativeModule,
+        stack_bytes: usize,
+    ) -> Result<(), WasmError> {
+        let stack_slots = stack_bytes / core::mem::size_of::<u64>();
+        let usable = self
+            .stack
+            .as_ref()
+            .is_some_and(|stack| stack.len() >= stack_slots);
+        if !usable {
+            if self.activations != 0 {
+                return Err(WasmError::internal(
+                    "native stack cannot be replaced during an activation",
+                ));
+            }
+            self.stack = Some(collections::vec![0u64; stack_slots]);
+        }
+        if self.activations == 0 {
+            if let Some(stack) = self.stack.as_mut() {
+                self.stack_top = stack.as_mut_ptr();
+                self.stack_end = unsafe { stack.as_mut_ptr().add(stack.len()) };
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -229,7 +338,7 @@ impl NativeContext {
         {
             self.dispatch_gp_unit_bytes = gp_unit_bytes;
             self.seed_dispatch_metadata(metadata);
-            self.refresh_fixed_call_table_views();
+            self.synced_table_revisions.fill(None);
         }
     }
 
@@ -239,122 +348,41 @@ impl NativeContext {
         self.local_call_infos_len = metadata.local_call_infos().len();
     }
 
-    #[inline]
-    fn snapshot_view_revisions(&mut self) {
-        let Some(store) = self.store() else {
-            self.cached_table_revisions.clear();
-            self.cached_module_revision = 0;
-            return;
-        };
-        let module_revision = store.module_revision();
-        let table_revisions: collections::Vec<_> = store
-            .module()
-            .tables
-            .iter()
-            .map(TableInstJit::revision)
-            .collect();
-        self.cached_module_revision = module_revision;
-        self.cached_table_revisions = table_revisions;
+    fn clear_views(&mut self) {
+        self.current_module = core::ptr::null();
+        self.synced_module_revision = None;
+        self.globals_ptrs_mut().fill(core::ptr::null_mut());
+        self.mem0_base = core::ptr::null_mut();
+        self.mem0_size = 0;
+        self.memory_views.clear();
+        self.memory_views_base = core::ptr::null();
+        self.memory_views_len = 0;
+        self.table_views.clear();
+        self.table_views_base = core::ptr::null();
+        self.table_views_len = 0;
+        self.synced_table_revisions.clear();
+        self.function_views.clear();
+        self.function_views_base = core::ptr::null();
+        self.function_views_len = 0;
+        self.fixed_call_table_views.clear();
+        self.fixed_call_entry_tables.clear();
+        self.fixed_call_table_views_base = core::ptr::null();
+        self.fixed_call_table_views_len = 0;
+        self.type_canon = None;
+        self.type_canon_base = core::ptr::null();
+        self.type_canon_len = 0;
     }
 
-    #[inline]
-    fn cached_views_are_current(&self) -> bool {
-        let Some(store) = self.store() else {
-            return self.current_module.is_null();
-        };
+    fn sync_structure(&mut self, store: &JitInstance) {
         let module = store.module();
-        if self.current_module != module as *const ModuleInst
-            || self.cached_module_revision != store.module_revision()
-            || self.globals_len != module.globals.len()
-            || self.memory_views.len() != module.memories.len()
-            || self.table_views.len() != module.tables.len()
-            || self.cached_table_revisions.len() != module.tables.len()
-        {
-            return false;
-        }
-        if self
-            .globals_ptrs_base()
-            .is_null()
-            .ne(&module.globals.is_empty())
-        {
-            return false;
-        }
-        if !module.globals.is_empty() {
-            let cached =
-                unsafe { core::slice::from_raw_parts(self.globals_ptrs_base(), self.globals_len) };
-            if cached
-                .iter()
-                .zip(&module.globals)
-                .any(|(&ptr, global)| ptr != global.raw_ptr())
-            {
-                return false;
-            }
-        }
-        if self
-            .memory_views
-            .iter()
-            .zip(&module.memories)
-            .any(|(view, memory)| {
-                let len = memory.memory_len();
-                let base = if len == 0 {
-                    core::ptr::null_mut()
-                } else {
-                    memory.memory_ptr()
-                };
-                view.base != base || view.len != len
-            })
-        {
-            return false;
-        }
-        if self
-            .table_views
-            .iter()
-            .zip(&self.cached_table_revisions)
-            .zip(&module.tables)
-            .any(|((view, &revision), table)| {
-                let elements = table.elements();
-                let base = if elements.is_empty() {
-                    core::ptr::null_mut()
-                } else {
-                    elements.as_ptr() as *mut RefValue
-                };
-                view.elements_base != base
-                    || view.elements_len != elements.len()
-                    || revision != table.revision()
-            })
-        {
-            return false;
-        }
-        true
-    }
+        self.current_module = module as *const ModuleInst;
+        self.sync_globals_ptrs(store);
+        self.bind_type_canon(module);
+        self.rebuild_function_views(store);
 
-    #[inline]
-    pub(crate) fn refresh_memory_views(&mut self) {
-        let Some(store) = self.store() else {
-            self.mem0_base = core::ptr::null_mut();
-            self.mem0_size = 0;
-            self.memory_views.clear();
-            self.memory_views_base = core::ptr::null();
-            self.memory_views_len = 0;
-            return;
-        };
-
-        let memory_views: collections::Vec<_> = store
-            .module()
-            .memories
-            .iter()
-            .map(|memory| {
-                let ptr = memory.memory_ptr();
-                let len = memory.memory_len();
-                NativeMemoryView {
-                    base: if len == 0 { core::ptr::null_mut() } else { ptr },
-                    len,
-                }
-            })
-            .collect();
-
-        self.memory_views = memory_views;
-
+        self.memory_views.clear();
+        self.memory_views
+            .resize(module.memories.len(), NativeMemoryView::default());
         self.memory_views_base = if self.memory_views.is_empty() {
             core::ptr::null()
         } else {
@@ -362,6 +390,46 @@ impl NativeContext {
         };
         self.memory_views_len = self.memory_views.len();
 
+        let table_count = module.tables.len();
+        self.table_views.clear();
+        self.table_views
+            .resize(table_count, NativeTableView::default());
+        self.table_views_base = if self.table_views.is_empty() {
+            core::ptr::null()
+        } else {
+            self.table_views.as_ptr()
+        };
+        self.table_views_len = table_count;
+
+        self.synced_table_revisions.clear();
+        self.synced_table_revisions.resize(table_count, None);
+        self.fixed_call_entry_tables
+            .resize_with(table_count, collections::Vec::new);
+        self.fixed_call_table_views.clear();
+        self.fixed_call_table_views
+            .resize(table_count, NativeFixedCallTableView::default());
+        self.fixed_call_table_views_base = if self.fixed_call_table_views.is_empty() {
+            core::ptr::null()
+        } else {
+            self.fixed_call_table_views.as_ptr()
+        };
+        self.fixed_call_table_views_len = table_count;
+
+        self.synced_module_revision = Some(store.module_revision());
+    }
+
+    fn sync_memory_views_from(&mut self, store: &JitInstance) {
+        for (view, memory) in self.memory_views.iter_mut().zip(&store.module().memories) {
+            let len = memory.memory_len();
+            *view = NativeMemoryView {
+                base: if len == 0 {
+                    core::ptr::null_mut()
+                } else {
+                    memory.memory_ptr()
+                },
+                len,
+            };
+        }
         if let Some(view) = self.memory_views.first().copied() {
             self.mem0_base = view.base;
             self.mem0_size = view.len as u64;
@@ -371,20 +439,13 @@ impl NativeContext {
         }
     }
 
-    #[inline]
-    pub(crate) fn refresh_table_views(&mut self) {
-        let Some(store) = self.store() else {
-            self.table_views.clear();
-            self.table_views_base = core::ptr::null();
-            self.table_views_len = 0;
-            return;
-        };
-
-        let table_views: collections::Vec<_> = store
-            .module()
-            .tables
-            .iter()
-            .map(|table| {
+    fn sync_table_views_from(&mut self, store: &JitInstance) {
+        let module = store.module();
+        let table_count = self.table_views.len().min(module.tables.len());
+        for table_idx in 0..table_count {
+            let table = &module.tables[table_idx];
+            let revision = table.revision();
+            let view = {
                 let elements = table.elements();
                 NativeTableView {
                     elements_base: if elements.is_empty() {
@@ -394,48 +455,31 @@ impl NativeContext {
                     },
                     elements_len: elements.len(),
                 }
-            })
-            .collect();
-
-        self.table_views = table_views;
-
-        self.table_views_base = if self.table_views.is_empty() {
-            core::ptr::null()
-        } else {
-            self.table_views.as_ptr()
-        };
-        self.table_views_len = self.table_views.len();
+            };
+            if self.synced_table_revisions[table_idx] == Some(revision)
+                && self.table_views[table_idx] == view
+            {
+                continue;
+            }
+            self.table_views[table_idx] = view;
+            self.rebuild_fixed_call_table(store, table_idx);
+            self.synced_table_revisions[table_idx] = Some(revision);
+        }
     }
 
     /// Repopulate the inline raw-ptr tail with the current per-global backing
-    /// pointers. Called from [`refresh_cached_views`]; the tail length is
-    /// fixed at allocation time and is never resized here.
+    /// pointers. The tail length is fixed at allocation time and is never
+    /// resized here.
     ///
-    /// When `store` is non-null but reports fewer globals than the tail
-    /// length (should not happen for a well-formed module; instance counts
-    /// are baked at construction), extra tail slots are nulled defensively.
-    /// When `store` is null, every slot is nulled.
-    #[inline]
-    pub(crate) fn refresh_globals_ptrs(&mut self) {
-        // Snapshot the raw JitInstance pointer (Copy) before taking an exclusive
-        // borrow of the tail — otherwise `self.store` and `self.globals_ptrs_mut()`
-        // would alias self concurrently.
-        let store_ptr = self.store;
+    /// When `store` reports fewer globals than the tail length (should not
+    /// happen for a well-formed module; instance counts are baked at
+    /// construction), extra tail slots are nulled defensively.
+    fn sync_globals_ptrs(&mut self, store: &JitInstance) {
         let tail = self.globals_ptrs_mut();
-        if tail.is_empty() {
-            return;
-        }
         let mut written = 0usize;
-        // SAFETY: the pointer's provenance and lifetime are managed by the
-        // owning `Instance` / `JitInstance`; the context only reads through it
-        // between refreshes. Accessing it here while `tail` is borrowed is
-        // sound because the store is an independent allocation.
-        if let Some(store) = unsafe { store_ptr.as_ref() } {
-            let globals = &store.module().globals;
-            for (slot, global) in tail.iter_mut().zip(globals.iter()) {
-                *slot = global.raw_ptr();
-                written += 1;
-            }
+        for (slot, global) in tail.iter_mut().zip(store.module().globals.iter()) {
+            *slot = global.raw_ptr();
+            written += 1;
         }
         for slot in tail.iter_mut().skip(written) {
             *slot = core::ptr::null_mut();
@@ -476,17 +520,9 @@ impl NativeContext {
         unsafe { core::slice::from_raw_parts_mut(base, self.globals_len) }
     }
 
-    #[inline]
-    pub(crate) fn refresh_function_views(&mut self) {
-        let Some(store) = self.store() else {
-            self.function_views.clear();
-            self.function_views_base = core::ptr::null();
-            self.function_views_len = 0;
-            return;
-        };
-
+    fn rebuild_function_views(&mut self, store: &JitInstance) {
         let module = store.module();
-        let type_canon = &self.type_canon;
+        let type_canon: &[u32] = self.type_canon.as_deref().unwrap_or(&[]);
         let local_len = module.functions.len();
         let self_absolute_range = store.self_absolute_range();
         let total_len = local_len
@@ -570,85 +606,46 @@ impl NativeContext {
         self.function_views_len = local_len;
     }
 
-    #[inline]
-    pub(crate) fn refresh_fixed_call_table_views(&mut self) {
-        let Some(store) = self.store() else {
-            self.fixed_call_table_views.clear();
-            self.fixed_call_entry_tables.clear();
-            self.fixed_call_table_views_base = core::ptr::null();
-            self.fixed_call_table_views_len = 0;
-            return;
-        };
-
+    fn rebuild_fixed_call_table(&mut self, store: &JitInstance, table_idx: usize) {
         let module = store.module();
-        let table_count = module.tables.len();
-        if table_count == 0 {
-            self.fixed_call_table_views.clear();
-            self.fixed_call_entry_tables.clear();
-            self.fixed_call_table_views_base = core::ptr::null();
-            self.fixed_call_table_views_len = 0;
-            return;
-        }
+        let mut entry_table = core::mem::take(&mut self.fixed_call_entry_tables[table_idx]);
+        entry_table.clear();
 
-        let mut entry_tables = collections::Vec::with_capacity(table_count);
-        let self_absolute_range = store.self_absolute_range();
-
-        for table_idx in 0..table_count {
-            let mode = module
-                .table_dispatch_modes
-                .get(table_idx)
-                .copied()
-                .unwrap_or(TableDispatchMode::Generic);
-            if !matches!(
-                mode,
-                TableDispatchMode::FixedLocalOnly { .. } | TableDispatchMode::Cached
-            ) {
-                entry_tables.push(collections::Vec::new());
-                continue;
-            }
-
+        let mode = module
+            .table_dispatch_modes
+            .get(table_idx)
+            .copied()
+            .unwrap_or(TableDispatchMode::Generic);
+        if matches!(
+            mode,
+            TableDispatchMode::FixedLocalOnly { .. } | TableDispatchMode::Cached
+        ) {
+            let self_absolute_range = store.self_absolute_range();
             let elements = module.tables[table_idx].elements();
-            let mut entry_table = collections::Vec::with_capacity(elements.len());
-
+            entry_table.reserve(elements.len());
             for handle in elements.iter().copied() {
-                let Some(view) =
-                    self.function_view_for_dispatch_handle(handle, self_absolute_range)
-                else {
-                    entry_table.push(NativeFixedCallTableEntry {
+                let entry = match self.function_view_for_dispatch_handle(handle, self_absolute_range)
+                {
+                    Some(view) => NativeFixedCallTableEntry {
+                        type_canon: view.type_canon,
+                        local_target: view.local_target,
+                        entry: self.local_call_entry_word(view.local_target) as u64,
+                    },
+                    None => NativeFixedCallTableEntry {
                         type_canon: u32::MAX,
                         local_target: u32::MAX,
                         entry: 0,
-                    });
-                    continue;
+                    },
                 };
-                let entry = self.local_call_entry_word(view.local_target);
-                entry_table.push(NativeFixedCallTableEntry {
-                    type_canon: view.type_canon,
-                    local_target: view.local_target,
-                    entry: entry as u64,
-                });
+                entry_table.push(entry);
             }
-            drop(elements);
-
-            entry_tables.push(entry_table);
         }
 
-        let mut views = collections::Vec::with_capacity(table_count);
-        for table_idx in 0..table_count {
-            views.push(NativeFixedCallTableView {
-                entry_base: entry_tables[table_idx].as_ptr(),
-                len: entry_tables[table_idx].len(),
-            });
-        }
-
-        self.fixed_call_entry_tables = entry_tables;
-        self.fixed_call_table_views = views;
-        self.fixed_call_table_views_base = if self.fixed_call_table_views.is_empty() {
-            core::ptr::null()
-        } else {
-            self.fixed_call_table_views.as_ptr()
+        self.fixed_call_table_views[table_idx] = NativeFixedCallTableView {
+            entry_base: entry_table.as_ptr(),
+            len: entry_table.len(),
         };
-        self.fixed_call_table_views_len = self.fixed_call_table_views.len();
+        self.fixed_call_entry_tables[table_idx] = entry_table;
     }
 
     /// The local function a table element names, if any. Private tables hold
@@ -703,37 +700,15 @@ impl NativeContext {
         }
     }
 
-    #[inline]
-    pub(crate) fn refresh_type_canon(&mut self) {
-        let Some(store) = self.store() else {
-            self.type_canon.clear();
-            self.type_canon_base = core::ptr::null();
-            self.type_canon_len = 0;
-            return;
-        };
-
-        let type_ctx = &store.module().types;
-        let mut type_canon = collections::Vec::with_capacity(type_ctx.len());
-        for idx in 0..type_ctx.len() {
-            let idx_u32 = idx as u32;
-            let mut canonical = idx_u32;
-            for prior in 0..idx {
-                let prior_u32 = prior as u32;
-                if type_ctx.types_equivalent(prior_u32, idx_u32) {
-                    canonical = type_canon[prior];
-                    break;
-                }
-            }
-            type_canon.push(canonical);
-        }
-
-        self.type_canon = type_canon;
-        self.type_canon_base = if self.type_canon.is_empty() {
+    fn bind_type_canon(&mut self, module: &ModuleInst) {
+        let type_canon = Rc::clone(module.types.canonical_indices());
+        self.type_canon_base = if type_canon.is_empty() {
             core::ptr::null()
         } else {
-            self.type_canon.as_ptr()
+            type_canon.as_ptr()
         };
-        self.type_canon_len = self.type_canon.len();
+        self.type_canon_len = type_canon.len();
+        self.type_canon = Some(type_canon);
     }
 
     #[inline]
@@ -788,7 +763,7 @@ impl NativeContextBox {
         let backing_units = total_bytes.div_ceil(unit);
         // `vec![0u64; N]` yields a Vec of exact length N with zero-initialised
         // contents, so the tail bytes beyond the header start as null raw_ptrs
-        // before the first `refresh_globals_ptrs` overwrites them.
+        // before the first `sync_globals_ptrs` overwrites them.
         let mut backing: tracked_alloc::vec::Vec<u64> = collections::vec![0u64; backing_units];
         let raw = backing.as_mut_ptr() as *mut NativeContext;
         assert!(
@@ -830,19 +805,21 @@ impl NativeContextBox {
                 function_views: collections::Vec::new(),
                 fixed_call_table_views: collections::Vec::new(),
                 fixed_call_entry_tables: collections::Vec::new(),
-                type_canon: collections::Vec::new(),
-                cached_table_revisions: collections::Vec::new(),
-                cached_module_revision: 0,
+                type_canon: None,
+                synced_table_revisions: collections::Vec::new(),
+                synced_module_revision: None,
                 dispatch_gp_unit_bytes: core::mem::size_of::<usize>() as u8,
+                stack: None,
+                stack_top: core::ptr::null_mut(),
+                activations: 0,
+                suspended_calls: 0,
                 #[cfg(sf_call_trace)]
                 trace_stack: collections::Vec::new(),
                 globals_ptrs_tail: [0u64; 0],
             });
         }
         let mut this = Self { backing };
-        // Seed cached views (globals tail, memory/table/function views) from
-        // the freshly bound store.
-        this.refresh_cached_views();
+        this.sync_views();
         this
     }
 
@@ -850,7 +827,7 @@ impl NativeContextBox {
     /// pointer is stable for the life of `self` because `backing` is never
     /// resized after construction.
     #[inline]
-    fn as_ctx_ptr(&self) -> *mut NativeContext {
+    pub(crate) fn as_ctx_ptr(&self) -> *mut NativeContext {
         self.backing.as_ptr() as *mut NativeContext
     }
 }

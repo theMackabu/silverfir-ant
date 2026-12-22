@@ -116,20 +116,27 @@ unsafe fn region_write(
 }
 
 fn invoke_runtime_call(
-    ctx: &mut NativeContext,
+    ctx: *mut NativeContext,
     frame: *mut u64,
     meta: &RuntimeCallMeta,
 ) -> Result<NativeCallStatus, WasmError> {
+    let frame_end = frame.wrapping_add(meta.frame_slots as usize);
     match meta.target_kind()? {
-        RuntimeCallTargetKind::Immediate => {
-            call_runtime_by_local_index(ctx, frame, meta.func_idx_source, meta.args, meta.results)
-        }
+        RuntimeCallTargetKind::Immediate => call_runtime_by_local_index(
+            ctx,
+            frame,
+            frame_end,
+            meta.func_idx_source,
+            meta.args,
+            meta.results,
+        ),
         RuntimeCallTargetKind::FrameSlot => {
             let func_idx_slot = u16::try_from(meta.func_idx_source)
                 .map_err(|_| internal_error("runtime-call func_idx source slot exceeds u16"))?;
             call_runtime_by_handle(
                 ctx,
                 frame,
+                frame_end,
                 machine_raw_to_ref(
                     unsafe { frame_read(frame, func_idx_slot) },
                     active_gp_unit_bytes(),
@@ -144,16 +151,18 @@ fn invoke_runtime_call(
 }
 
 fn call_runtime_by_local_index(
-    ctx: &mut NativeContext,
+    ctx: *mut NativeContext,
     frame: *mut u64,
+    frame_end: *mut u64,
     func_idx: u32,
     args_region: RuntimeCallFrameRegion,
     results_region: RuntimeCallFrameRegion,
 ) -> Result<NativeCallStatus, WasmError> {
-    let mut target = runtime::current_store_access(ctx)?;
+    let mut target = runtime::current_store_access(unsafe { &*ctx })?;
     invoke_runtime_target(
         ctx,
         frame,
+        frame_end,
         &mut target,
         func_idx,
         args_region,
@@ -162,8 +171,9 @@ fn call_runtime_by_local_index(
 }
 
 fn call_runtime_by_handle(
-    ctx: &mut NativeContext,
+    ctx: *mut NativeContext,
     frame: *mut u64,
+    frame_end: *mut u64,
     handle: RefValue,
     expected_type_idx: u32,
     type_check_kind: RuntimeCallTypeCheckKind,
@@ -181,7 +191,7 @@ fn call_runtime_by_handle(
         }));
     }
     let (caller_handle, caller_id, owner_id, local_index) = {
-        let caller_store = ctx
+        let caller_store = unsafe { &*ctx }
             .store()
             .ok_or_else(|| internal_error("runtime-call context is missing store"))?;
         let caller_id = caller_store.instance_backref().self_id();
@@ -209,7 +219,7 @@ fn call_runtime_by_handle(
     };
 
     let mut target = if owner_id == caller_id {
-        runtime::current_store_access(ctx)?
+        runtime::current_store_access(unsafe { &*ctx })?
     } else {
         let token = caller_handle
             .checkout(owner_id)
@@ -229,7 +239,7 @@ fn call_runtime_by_handle(
         })??;
     } else {
         target.with_store(|owner_store| {
-            let caller_store = ctx
+            let caller_store = unsafe { &*ctx }
                 .store()
                 .ok_or_else(|| internal_error("runtime-call context is missing store"))?;
             validate_runtime_target_type(
@@ -245,6 +255,7 @@ fn call_runtime_by_handle(
     invoke_runtime_target(
         ctx,
         frame,
+        frame_end,
         &mut target,
         local_index,
         args_region,
@@ -299,8 +310,9 @@ fn validate_runtime_target_type(
 }
 
 fn invoke_runtime_target(
-    ctx: &mut NativeContext,
+    ctx: *mut NativeContext,
     frame: *mut u64,
+    frame_end: *mut u64,
     target: &mut StoreAccess<'_>,
     local_index: u32,
     args_region: RuntimeCallFrameRegion,
@@ -327,7 +339,7 @@ fn invoke_runtime_target(
     )?;
 
     let args: collections::Vec<Value> = {
-        let frame_owner = ctx
+        let frame_owner = unsafe { &*ctx }
             .store()
             .ok_or_else(|| internal_error("runtime-call context is missing frame owner"))?;
         func_type
@@ -347,7 +359,11 @@ fn invoke_runtime_target(
             })
             .collect::<Result<_, _>>()?
     };
-    let ret_vals = match runtime::eval_access(target, local_index, &args) {
+    let stack_top = unsafe { (*ctx).suspend_for_call(frame_end) };
+    let outcome = runtime::eval_access(target, local_index, &args);
+    let ctx = unsafe { &mut *ctx };
+    ctx.resume_from_call(stack_top);
+    let ret_vals = match outcome {
         Ok(values) => values,
         Err(WasmError {
             repr:
@@ -372,7 +388,7 @@ fn invoke_runtime_target(
         ));
     }
 
-    ctx.refresh_cached_views_if_stale();
+    ctx.sync_views();
 
     {
         let frame_owner = ctx
@@ -521,6 +537,7 @@ mod tests {
                 base_slot: 0,
                 slots: 1,
             },
+            frame_slots: 3,
         };
         let mut frame = [7, 5, 99];
 
@@ -587,6 +604,7 @@ mod tests {
                 base_slot: 0,
                 slots: 1,
             },
+            frame_slots: 3,
         };
         let mut frame = [7, 5, 0];
 

@@ -55,18 +55,23 @@ pub(crate) unsafe fn decode_metadata<'a, T>(metadata: *const u8) -> Result<&'a T
 /// `Err(WasmError::HostThrow { .. })` is treated as a programmer bug (the
 /// entry must consume and convert it before returning) and collapsed into
 /// `Error` with a debug_assert.
+///
+/// The body receives the context as a raw pointer because the call it makes
+/// may re-enter this instance, and the nested activation uses the same
+/// context. The body must not hold a reference to it across that call.
 #[inline]
 pub(crate) fn run_frame_call_with_status<T>(
     ctx: *mut NativeContext,
     frame: *mut u64,
     metadata: *const u8,
-    body: impl FnOnce(&mut NativeContext, *mut u64, &T) -> Result<NativeCallStatus, WasmError>,
+    body: impl FnOnce(*mut NativeContext, *mut u64, &T) -> Result<NativeCallStatus, WasmError>,
 ) -> u32 {
-    let Some(ctx) = (unsafe { ctx.as_mut() }) else {
+    if ctx.is_null() {
         return NativeCallStatus::Error as u32;
-    };
-
-    ctx.error = None;
+    }
+    unsafe {
+        (*ctx).error = None;
+    }
 
     let result = if frame.is_null() {
         Err(internal_error(
@@ -76,6 +81,7 @@ pub(crate) fn run_frame_call_with_status<T>(
         unsafe { decode_metadata::<T>(metadata) }.and_then(|meta| body(ctx, frame, meta))
     };
 
+    let ctx = unsafe { &mut *ctx };
     match result {
         Ok(status) => status as u32,
         Err(WasmError {

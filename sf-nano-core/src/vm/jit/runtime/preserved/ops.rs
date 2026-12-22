@@ -245,23 +245,20 @@ fn raise_exception(
 }
 
 #[inline]
-pub(super) fn memory_mut(ctx: &mut NativeContext, mem_idx: u32) -> Result<&mut MemInst, WasmError> {
-    current_store_mut(ctx)?
-        .module_mut()
+pub(super) fn memory(ctx: &NativeContext, mem_idx: u32) -> Result<&MemInst, WasmError> {
+    current_store(ctx)?
+        .module()
         .memories
-        .get_mut(mem_idx as usize)
+        .get(mem_idx as usize)
         .ok_or_else(|| internal_error("preserved helper referenced invalid memory index"))
 }
 
 #[inline]
-pub(super) fn table_mut(
-    ctx: &mut NativeContext,
-    table_idx: u32,
-) -> Result<&mut TableInst, WasmError> {
-    current_store_mut(ctx)?
-        .module_mut()
+pub(super) fn table(ctx: &NativeContext, table_idx: u32) -> Result<&TableInst, WasmError> {
+    current_store(ctx)?
+        .module()
         .tables
-        .get_mut(table_idx as usize)
+        .get(table_idx as usize)
         .ok_or_else(|| internal_error("preserved helper referenced invalid table index"))
 }
 
@@ -1240,7 +1237,7 @@ pub(super) fn do_memory_grow(
         .store()
         .map(|store| store.config().get_wasm_memory_max_pages() as usize)
         .unwrap_or(0);
-    let mem = memory_mut(ctx, mem_idx)?;
+    let mem = memory(ctx, mem_idx)?;
     let is_64 = mem.limits.is64;
     let error_value = memory_grow_error_value(is_64);
     let delta_pages = decode_memory_grow_delta(delta_raw, is_64);
@@ -1279,12 +1276,12 @@ pub(super) fn do_memory_grow(
     };
 
     if memory_grow_succeeded(result, error_value) {
-        ctx.refresh_memory_views();
+        ctx.sync_memory_views();
     }
     Ok(result)
 }
 
-fn grow_heap(mem: &mut MemInst, new_pages: usize, old_pages: usize, error_value: u64) -> u64 {
+fn grow_heap(mem: &MemInst, new_pages: usize, old_pages: usize, error_value: u64) -> u64 {
     if let Some(new_len) = new_pages.checked_mul(WASM_PAGE_SIZE) {
         let mut backing = mem.backing_mut();
         let additional = new_len.saturating_sub(backing.data.len());
@@ -1357,7 +1354,7 @@ pub(super) fn do_memory_copy(
     let src = normalize_index(src, src64);
     let len = normalize_index(len, dst64 && src64);
     if di == si {
-        let mem = store.memory_mut(di);
+        let mem = store.memory(di);
         let mem_len = mem.memory_len();
         if src.saturating_add(len) > mem_len || dest.saturating_add(len) > mem_len {
             return Err(trap_error("out of bounds memory access"));
@@ -1365,14 +1362,8 @@ pub(super) fn do_memory_copy(
         let data = unsafe { core::slice::from_raw_parts_mut(mem.memory_ptr(), mem_len) };
         data.copy_within(src..src + len, dest);
     } else {
-        let module = store.module_mut();
-        let (src_mem, dst_mem) = if si < di {
-            let (left, right) = module.memories.split_at_mut(di);
-            (&left[si], &mut right[0])
-        } else {
-            let (left, right) = module.memories.split_at_mut(si);
-            (&right[0] as &MemInst, &mut left[di])
-        };
+        let src_mem = store.memory(si);
+        let dst_mem = store.memory(di);
         let sl = src_mem.memory_len();
         let dl = dst_mem.memory_len();
         if src.saturating_add(len) > sl || dest.saturating_add(len) > dl {
@@ -1396,7 +1387,7 @@ pub(super) fn do_memory_init(
     let store = ctx
         .store_mut()
         .ok_or_else(|| internal_error("preserved helper context is missing store"))?;
-    let module = store.module_mut();
+    let module = store.module();
     let mi = mem_idx as usize;
     let di = data_idx as usize;
     if mi >= module.memories.len() {
@@ -1449,7 +1440,7 @@ pub(super) fn do_table_grow(
         let reachable = store.module().table_is_reachable(table_idx as usize);
         retag_for_container(store, ref_from_machine(init_val_raw), reachable)
     };
-    let table = table_mut(ctx, table_idx)?;
+    let table = table(ctx, table_idx)?;
     let is_64 = table.limits.is64;
     let error_value = if is_64 { u64::MAX } else { u32::MAX as u64 };
     let delta = if is_64 {
@@ -1478,7 +1469,7 @@ pub(super) fn do_table_grow(
     };
     drop(elements);
     if result != error_value {
-        ctx.refresh_table_views();
+        ctx.sync_table_views();
     }
     Ok(result)
 }
@@ -1495,7 +1486,7 @@ pub(super) fn do_table_fill(
         let reachable = store.module().table_is_reachable(table_idx as usize);
         retag_for_container(store, ref_from_machine(val_raw), reachable)
     };
-    let table = table_mut(ctx, table_idx)?;
+    let table = table(ctx, table_idx)?;
     let start = normalize_index(start, table.limits.is64);
     let len = normalize_index(len, table.limits.is64);
     let mut elements = table.elements_mut();
@@ -1517,13 +1508,13 @@ pub(super) fn do_table_copy(
     let di = dst_tbl as usize;
     let si = src_tbl as usize;
     if di == si {
-        let store = current_store_mut(ctx)?;
+        let store = current_store(ctx)?;
         if di >= store.module().tables.len() {
             return Err(internal_error(
                 "preserved helper referenced invalid table index",
             ));
         }
-        let table = store.table_mut(di);
+        let table = store.table(di);
         let dest = normalize_index(dest, table.limits.is64);
         let src = normalize_index(src, table.limits.is64);
         let len = normalize_index(len, table.limits.is64);
@@ -1570,8 +1561,8 @@ pub(super) fn do_table_copy(
             }
             (copied, dest)
         };
-        let store = current_store_mut(ctx)?;
-        let mut dst_elements = store.module_mut().tables[di].elements_mut();
+        let store = current_store(ctx)?;
+        let mut dst_elements = store.module().tables[di].elements_mut();
         dst_elements[dest..dest + copied.len()].copy_from_slice(&copied);
     }
     Ok(())
@@ -1631,8 +1622,8 @@ pub(super) fn do_table_init(
         }
         (copied, dest)
     };
-    let store = current_store_mut(ctx)?;
-    let mut table_elements = store.module_mut().tables[ti].elements_mut();
+    let store = current_store(ctx)?;
+    let mut table_elements = store.module().tables[ti].elements_mut();
     table_elements[dest..dest + copied.len()].copy_from_slice(&copied);
     Ok(())
 }

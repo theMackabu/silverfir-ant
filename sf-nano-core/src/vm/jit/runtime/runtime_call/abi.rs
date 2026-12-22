@@ -71,6 +71,9 @@ pub(crate) struct RuntimeCallMeta {
     pub type_check_kind: u32,
     pub args: RuntimeCallFrameRegion,
     pub results: RuntimeCallFrameRegion,
+    /// Slot count of the calling function's frame. A wasm activation entered
+    /// while this call is in progress starts its frames past that extent.
+    pub frame_slots: u32,
 }
 
 impl RuntimeCallMeta {

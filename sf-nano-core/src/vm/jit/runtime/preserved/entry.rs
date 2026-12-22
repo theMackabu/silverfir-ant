@@ -163,7 +163,7 @@ unsafe fn dispatch_preserved(
             let dest = unsafe { *io_ptr.add(io::ARG0) } as usize;
             let val = unsafe { *io_ptr.add(io::ARG1) } as u8;
             let len = unsafe { *io_ptr.add(io::ARG2) } as usize;
-            let mem = super::ops::memory_mut(ctx, mem_idx)?;
+            let mem = super::ops::memory(ctx, mem_idx)?;
             let dest = super::ops::normalize_index(dest, mem.limits.is64);
             let len = super::ops::normalize_index(len, mem.limits.is64);
             let mem_len = mem.memory_len();
@@ -197,7 +197,7 @@ unsafe fn dispatch_preserved(
             let store = ctx
                 .store_mut()
                 .ok_or_else(|| internal_error("preserved helper context is missing store"))?;
-            if let Some(data) = store.module_mut().data.get_mut(data_idx as usize) {
+            if let Some(data) = store.data_segment_mut(data_idx as usize) {
                 data.drop_segment();
             }
             Ok(())
@@ -240,7 +240,7 @@ unsafe fn dispatch_preserved(
             let store = ctx
                 .store_mut()
                 .ok_or_else(|| internal_error("preserved helper context is missing store"))?;
-            if let Some(elem) = store.module_mut().elements.get_mut(elem_idx as usize) {
+            if let Some(elem) = store.element_segment_mut(elem_idx as usize) {
                 elem.drop_segment();
             }
             Ok(())

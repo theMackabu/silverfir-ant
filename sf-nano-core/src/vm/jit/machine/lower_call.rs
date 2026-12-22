@@ -458,6 +458,7 @@ impl<'a> BlockLowerContext<'a> {
             type_check_kind: RuntimeCallTypeCheckKind::None as u32,
             args: runtime_call_region(args),
             results: runtime_call_region(results),
+            frame_slots: u32::from(self.current_frame_slots()),
         })
     }
 
@@ -479,6 +480,7 @@ impl<'a> BlockLowerContext<'a> {
             type_check_kind: RuntimeCallTypeCheckKind::IndirectCall as u32,
             args: runtime_call_region(args),
             results: runtime_call_region(results),
+            frame_slots: u32::from(self.current_frame_slots()),
         })
     }
 
@@ -497,6 +499,7 @@ impl<'a> BlockLowerContext<'a> {
             type_check_kind: RuntimeCallTypeCheckKind::CallRef as u32,
             args: runtime_call_region(args),
             results: runtime_call_region(results),
+            frame_slots: u32::from(self.current_frame_slots()),
         })
     }
     pub(super) fn build_runtime_call_ops(

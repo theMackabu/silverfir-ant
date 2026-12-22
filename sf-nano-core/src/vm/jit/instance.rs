@@ -5,10 +5,11 @@
 //! keeps its own flat runtime state and only ever *reads* a foreign `JitInstance`
 //! through a registry entry when both engines are compiled in.
 //!
-//! The revision counters exist for exactly one consumer: the native
-//! context's cached raw views (`vm::jit::runtime::context`), which must be
-//! refreshed whenever an entity the generated code points into may have
-//! moved.
+//! The instance owns its native context for its whole life: every activation,
+//! nested or not, runs against that one context and its one wasm stack. The
+//! module revision counts record-level changes (functions, globals, the
+//! table and memory lists); element and byte writes go through the shared
+//! entities' own cells and are tracked there.
 
 use crate::collections;
 use crate::config::Config;
@@ -17,7 +18,7 @@ use tracked_alloc::rc::Rc;
 use tracked_alloc::string::String;
 
 use crate::vm::entities::{GlobalInst, MemInst, TableInst};
-use crate::vm::jit::entities::ModuleInst;
+use crate::vm::jit::entities::{DataInst, ElementInst, ModuleInst};
 use crate::vm::jit::gc_heap::{GcHeap, GcRef};
 use crate::vm::jit::instantiate::ExportKind;
 use crate::vm::jit::runtime::dispatch_view::SelfAbsoluteFunctionRange;
@@ -47,11 +48,7 @@ pub(crate) struct JitInstance {
     simd_registry: SharedSimdRegistry,
     gc_heap: Rc<RefCell<GcHeap>>,
     module_revision: u64,
-    native_context_cache: Option<crate::vm::jit::runtime::context::NativeContextBox>,
-    #[cfg(sf_has_guard_pages)]
-    native_stack_cache: Option<crate::vm::jit::runtime::guard_pages::GuardPageStack>,
-    #[cfg(not(sf_has_guard_pages))]
-    native_stack_cache: Option<collections::Vec<u64>>,
+    native_context: Option<crate::vm::jit::runtime::context::NativeContextBox>,
 }
 
 impl JitInstance {
@@ -77,8 +74,7 @@ impl JitInstance {
             simd_registry,
             gc_heap: Rc::new(RefCell::new(GcHeap::new())),
             module_revision: 0,
-            native_context_cache: None,
-            native_stack_cache: None,
+            native_context: None,
         }
     }
 
@@ -153,58 +149,35 @@ impl JitInstance {
     }
 
     #[inline]
+    pub(crate) fn data_segment_mut(&mut self, idx: usize) -> Option<&mut DataInst> {
+        self.module.data.get_mut(idx)
+    }
+
+    #[inline]
+    pub(crate) fn element_segment_mut(&mut self, idx: usize) -> Option<&mut ElementInst> {
+        self.module.elements.get_mut(idx)
+    }
+
+    #[inline]
     pub(crate) fn module_revision(&self) -> u64 {
         self.module_revision
     }
 
     #[inline]
-    pub(crate) fn take_native_context_cache(
-        &mut self,
-    ) -> Option<crate::vm::jit::runtime::context::NativeContextBox> {
-        self.native_context_cache.take()
+    pub(crate) fn native_context(
+        &self,
+    ) -> Option<*mut crate::vm::jit::runtime::context::NativeContext> {
+        self.native_context
+            .as_ref()
+            .map(|context| context.as_ctx_ptr())
     }
 
     #[inline]
-    pub(crate) fn cache_native_context(
+    pub(crate) fn install_native_context(
         &mut self,
         context: crate::vm::jit::runtime::context::NativeContextBox,
-    ) {
-        if self.native_context_cache.is_none() {
-            self.native_context_cache = Some(context);
-        }
-    }
-
-    #[cfg(sf_has_guard_pages)]
-    #[inline]
-    pub(crate) fn take_native_stack_cache(
-        &mut self,
-    ) -> Option<crate::vm::jit::runtime::guard_pages::GuardPageStack> {
-        self.native_stack_cache.take()
-    }
-
-    #[cfg(sf_has_guard_pages)]
-    #[inline]
-    pub(crate) fn cache_native_stack(
-        &mut self,
-        stack: crate::vm::jit::runtime::guard_pages::GuardPageStack,
-    ) {
-        if self.native_stack_cache.is_none() {
-            self.native_stack_cache = Some(stack);
-        }
-    }
-
-    #[cfg(not(sf_has_guard_pages))]
-    #[inline]
-    pub(crate) fn take_native_stack_cache(&mut self) -> Option<collections::Vec<u64>> {
-        self.native_stack_cache.take()
-    }
-
-    #[cfg(not(sf_has_guard_pages))]
-    #[inline]
-    pub(crate) fn cache_native_stack(&mut self, stack: collections::Vec<u64>) {
-        if self.native_stack_cache.is_none() {
-            self.native_stack_cache = Some(stack);
-        }
+    ) -> *mut crate::vm::jit::runtime::context::NativeContext {
+        self.native_context.get_or_insert(context).as_ctx_ptr()
     }
 
     #[inline]
