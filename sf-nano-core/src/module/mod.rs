@@ -26,6 +26,8 @@ use crate::error::WasmError;
 /// imports and runtime resource limits, but does not validate the code again.
 #[derive(Debug)]
 pub struct Module {
+    pub host_imports: collections::Vec<(String, String, u8, usize)>,
+    pub host_exports: collections::Vec<(String, u8, usize)>,
     name: String,
     binary_version: u32,
     pub(crate) types: type_context::TypeContext,

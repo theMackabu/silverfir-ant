@@ -14,7 +14,6 @@ categories = ["wasm", "no-std"]
 
 [dependencies]
 tracked_alloc = { package = "sf-nano-tracked-alloc", version = "0.7.0", path = "../tools/tracked-alloc" }
-filetime = { version = "0.2", optional = true }
 
 [dev-dependencies]
 wat = "1.246.2"
@@ -60,7 +59,7 @@ thumb2-test = ["jit"]
 # ---------------------------------------------------------------------------
 
 # In-tree WASI preview1 host layer.
-wasi = ["dep:filetime"]
+wasi = []
 
 # ---------------------------------------------------------------------------
 # Diagnostics. All off by default: each costs either binary size or run time,

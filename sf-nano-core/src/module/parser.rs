@@ -198,7 +198,8 @@ pub(crate) fn parse_module(name: &str, bin: &[u8]) -> Result<Module, WasmError> 
     let mut data_segments: collections::Vec<Data> = collections::Vec::new();
     let mut start_func_index: Option<usize> = None;
     let mut data_count: Option<usize> = None;
-    let mut export_names: collections::Vec<String> = collections::Vec::new();
+    let mut host_imports = collections::Vec::new();
+    let mut export_names: collections::Vec<(String, u8, usize)> = collections::Vec::new();
 
     loop {
         if payload.is_empty() {
@@ -220,6 +221,7 @@ pub(crate) fn parse_module(name: &str, bin: &[u8]) -> Result<Module, WasmError> 
             }
             WasmSection::Import => {
                 parse_import_section(
+                    &mut host_imports,
                     &types,
                     &mut functions,
                     &mut tables,
@@ -290,6 +292,8 @@ pub(crate) fn parse_module(name: &str, bin: &[u8]) -> Result<Module, WasmError> 
     }
 
     Ok(Module {
+        host_imports,
+        host_exports: export_names,
         name: name.into(),
         binary_version: version,
         types: TypeContext::new(types),
@@ -659,6 +663,7 @@ fn get_function_type(types: &[Rc<DefType>], index: u32) -> Result<Rc<FunctionTyp
 }
 
 fn parse_import_section(
+    imports: &mut collections::Vec<(String, String, u8, usize)>,
     types: &[Rc<DefType>],
     functions: &mut collections::Vec<Function>,
     tables: &mut collections::Vec<Table>,
@@ -673,6 +678,14 @@ fn parse_import_section(
         let field_name = payload.read_length_prefixed_utf8()?.to_string();
 
         let kind = ExternalKind::try_from(payload.read_u8()?)?;
+        let index = match kind {
+            ExternalKind::Function => functions.len(),
+            ExternalKind::Table => tables.len(),
+            ExternalKind::Memory => memories.len(),
+            ExternalKind::Global => globals.len(),
+            ExternalKind::Tag => tags.len(),
+        };
+        imports.push((module_name.clone(), field_name.clone(), kind as u8, index));
 
         match kind {
             ExternalKind::Function => {
@@ -817,7 +830,7 @@ fn parse_export_section(
     memories: &mut [Memory],
     globals: &mut [Global],
     tags: &mut [Tag],
-    export_names: &mut collections::Vec<String>,
+    export_names: &mut collections::Vec<(String, u8, usize)>,
     payload: &mut Payload,
 ) -> Result<(), WasmError> {
     let count = payload.read_leb128_u32()?;
@@ -828,10 +841,10 @@ fn parse_export_section(
         let index = payload.read_leb128_u32()? as usize;
 
         // Validate unique export name
-        if export_names.iter().any(|n| n == &name) {
+        if export_names.iter().any(|(n, _, _)| n == &name) {
             return Err(WasmError::invalid("duplicate export name"));
         }
-        export_names.push(name.clone());
+        export_names.push((name.clone(), kind as u8, index));
 
         match kind {
             ExternalKind::Function => {

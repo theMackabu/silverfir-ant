@@ -4,14 +4,14 @@
 
 use crate::collections;
 
-use filetime::{set_file_handle_times, set_file_times, set_symlink_file_times, FileTime};
 use std::format;
+use std::fs::FileTimes;
 use std::hash::{Hash, Hasher};
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::vec::Vec;
 
 use crate::error::WasmError;
@@ -285,10 +285,8 @@ fn validate_path_bytes(bytes: &[u8]) -> Result<String, i32> {
 }
 
 #[inline]
-fn ns_to_filetime(ns: u64) -> FileTime {
-    let secs = (ns / 1_000_000_000) as i64;
-    let nsec = (ns % 1_000_000_000) as u32;
-    FileTime::from_unix_time(secs, nsec)
+fn ns_to_system_time(ns: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_nanos(ns)
 }
 
 fn realtime_ns() -> u64 {
@@ -2145,21 +2143,18 @@ impl WasiCtx {
                 if (*rights_base & RIGHT_FD_FILESTAT_SET_TIMES) == 0 {
                     return ERRNO_NOTCAPABLE;
                 }
-                let at_opt = if (fst_flags & SET_ATIM_NOW) != 0 {
-                    Some(FileTime::now())
-                } else if (fst_flags & SET_ATIM) != 0 {
-                    Some(ns_to_filetime(atim))
-                } else {
-                    None
-                };
-                let mt_opt = if (fst_flags & SET_MTIM_NOW) != 0 {
-                    Some(FileTime::now())
-                } else if (fst_flags & SET_MTIM) != 0 {
-                    Some(ns_to_filetime(mtim))
-                } else {
-                    None
-                };
-                if set_file_handle_times(file, at_opt, mt_opt).is_ok() {
+                let mut times = FileTimes::new();
+                if fst_flags & SET_ATIM_NOW != 0 {
+                    times = times.set_accessed(SystemTime::now());
+                } else if fst_flags & SET_ATIM != 0 {
+                    times = times.set_accessed(ns_to_system_time(atim));
+                }
+                if fst_flags & SET_MTIM_NOW != 0 {
+                    times = times.set_modified(SystemTime::now());
+                } else if fst_flags & SET_MTIM != 0 {
+                    times = times.set_modified(ns_to_system_time(mtim));
+                }
+                if file.set_times(times).is_ok() {
                     ERRNO_SUCCESS
                 } else {
                     ERRNO_IO
@@ -2768,32 +2763,23 @@ impl WasiCtx {
             return Ok(());
         }
 
-        let at_opt = if (fst_flags & SET_ATIM_NOW) != 0 {
-            Some(FileTime::now())
-        } else if (fst_flags & SET_ATIM) != 0 {
-            Some(ns_to_filetime(atim))
+        let accessed = if fst_flags & SET_ATIM != 0 {
+            ns_to_system_time(atim)
         } else {
-            None
+            SystemTime::now()
         };
-        let mt_opt = if (fst_flags & SET_MTIM_NOW) != 0 {
-            Some(FileTime::now())
-        } else if (fst_flags & SET_MTIM) != 0 {
-            Some(ns_to_filetime(mtim))
+        let modified = if fst_flags & SET_MTIM != 0 {
+            ns_to_system_time(mtim)
         } else {
-            None
+            SystemTime::now()
         };
+        let times = FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified);
         let result = if (flags & 1) != 0 {
-            set_file_times(
-                &host_path,
-                at_opt.unwrap_or_else(FileTime::now),
-                mt_opt.unwrap_or_else(FileTime::now),
-            )
+            std::fs::set_times(&host_path, times)
         } else {
-            set_symlink_file_times(
-                &host_path,
-                at_opt.unwrap_or_else(FileTime::now),
-                mt_opt.unwrap_or_else(FileTime::now),
-            )
+            std::fs::set_times_nofollow(&host_path, times)
         };
         results[0] = Value::I32(if result.is_ok() {
             ERRNO_SUCCESS

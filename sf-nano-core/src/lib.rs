@@ -23,6 +23,7 @@ compile_error!(
      the `interp` feature, or both (the default)."
 );
 
+pub mod host;
 mod config;
 pub(crate) mod constants;
 mod error;

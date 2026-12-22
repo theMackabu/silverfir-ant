@@ -288,6 +288,35 @@ impl Instance {
             .collect()
     }
 
+    pub fn visit_host_refs(&self, mut visit: impl FnMut(usize)) {
+        #[cfg(sf_interp)]
+        let Inner::Jit(inst) = &self.inner
+        else {
+            return;
+        };
+        #[cfg(not(sf_interp))]
+        let Inner::Jit(inst) = &self.inner;
+        let store = inst.store();
+        let module = store.module();
+        for table in &module.tables {
+            crate::host::visit_table(table, &mut visit);
+        }
+        for global in &module.globals {
+            crate::host::visit_global(global, &mut visit);
+        }
+        for segment in &module.elements {
+            for r in &segment.refs {
+                crate::host::visit_ref(*r, &mut visit);
+            }
+        }
+        store.gc_heap().borrow().visit_host_refs(&mut visit);
+        for entry in self.registry.ref_registry_shared().borrow().iter() {
+            if let crate::vm::link::RefRegistryEntry::Exn(exn) = entry {
+                crate::host::visit_values(&exn.fields, &mut visit);
+            }
+        }
+    }
+
     fn from_module_in_registry(
         engine: &Engine,
         module: Module,
@@ -663,6 +692,15 @@ impl RuntimeWorld {
             instances: collections::Vec::new(),
             tier: None,
         }
+    }
+
+    pub fn instantiate_owned(&self, engine: &Engine, module: Module, imports: &[Import])
+        -> Result<(InstanceId, Instance), WasmError>
+    {
+        let mut local = Self::from_registry(self.registry.clone());
+        let id = local.instantiate(engine, module, imports).map_err(|e| e.into_parts().1)?;
+        let instance = local.take(id).ok_or(WasmError::invalid("missing instance"))?;
+        Ok((id, instance))
     }
 
     fn from_registry(registry: LinkRegistry) -> Self {

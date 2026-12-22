@@ -49,6 +49,16 @@ impl GcHeap {
         }
     }
 
+    pub(crate) fn visit_host_refs(&self, visit: &mut impl FnMut(usize)) {
+        for object in &self.objects {
+            let fields = match object {
+                GcObject::Struct(s) => &s.fields,
+                GcObject::Array(a) => &a.elements,
+            };
+            crate::host::visit_values(fields, visit);
+        }
+    }
+
     pub(crate) fn alloc_struct(&mut self, type_idx: u32, fields: collections::Vec<Value>) -> GcRef {
         let index = self.objects.len();
         self.objects
