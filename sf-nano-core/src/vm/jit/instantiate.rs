@@ -24,6 +24,7 @@ use crate::module::Module;
 use crate::op_decoder::{Decoder, OpStream, OpcodeHandler};
 use crate::opcodes::{Opcode, OpcodeFC, WasmOpcode};
 use crate::utils::limits::Limitable;
+use crate::utils::payload::Payload;
 use crate::value_type::{HeapType, ValueType};
 use crate::vm::engine::Engine;
 use crate::vm::entities::{GlobalInst, MemInst, TableInst};
@@ -220,6 +221,41 @@ impl OpcodeHandler for TableMutationScan {
 
 use crate::module::entities::FunctionSpec;
 
+/// Whether some byte of a body could start a table write.
+///
+/// Decoding every body to find none is slow, and almost no byte pattern in
+/// other code passes for one: its operands must name a table, and for
+/// `table.init` an element segment, that the module has. Reading them exactly
+/// as the decoder does covers overlong encodings, so no write is ever missed.
+fn may_mutate_table(module: &Module, code: &[u8]) -> bool {
+    const TABLE_SET: u8 = Opcode::TABLE_SET as u8;
+    const PREFIX_FC: u8 = Opcode::PREFIX_FC as u8;
+    let (tables, elements) = (module.tables().len(), module.elements().len());
+    let write_at = |start: usize| -> Option<()> {
+        let mut payload = Payload::from(&code[start + 1..]);
+        let prefixed = if code[start] == PREFIX_FC {
+            Some(OpcodeFC::from_repr(payload.read_leb128_u32().ok()?)?)
+        } else {
+            None
+        };
+        let mut index_below = |count: usize| {
+            let index = payload.read_leb128_u32().ok()?;
+            ((index as usize) < count).then_some(())
+        };
+        match prefixed {
+            None | Some(OpcodeFC::TABLE_GROW | OpcodeFC::TABLE_FILL) => {}
+            Some(OpcodeFC::TABLE_INIT) => index_below(elements)?,
+            Some(OpcodeFC::TABLE_COPY) => index_below(tables)?,
+            Some(_) => return None,
+        }
+        index_below(tables)
+    };
+    code.iter()
+        .enumerate()
+        .filter(|(_, byte)| matches!(**byte, TABLE_SET | PREFIX_FC))
+        .any(|(start, _)| write_at(start).is_some())
+}
+
 fn function_has_table_mutation(spec: &FunctionSpec) -> Result<bool, WasmError> {
     let mut scan = TableMutationScan {
         has_mutation: false,
@@ -265,13 +301,16 @@ fn module_declares_type_subtyping(module: &Module) -> bool {
 fn compute_static_table_dispatch_modes(
     module: &Module,
 ) -> Result<collections::Vec<TableDispatchMode>, WasmError> {
-    let has_table_mutation = module
-        .functions()
-        .iter()
-        .filter_map(|func| func.spec())
-        .try_fold(false, |seen, spec| {
-            function_has_table_mutation(spec).map(|has_mutation| seen || has_mutation)
-        })?;
+    let mut has_table_mutation = false;
+    // Without a table there is no mode to choose and nothing to write.
+    if !module.tables().is_empty() {
+        for spec in module.functions().iter().filter_map(|func| func.spec()) {
+            if may_mutate_table(module, spec.code()) && function_has_table_mutation(spec)? {
+                has_table_mutation = true;
+                break;
+            }
+        }
+    }
     let mut modes = collections::Vec::with_capacity(module.tables().len());
     for (table_idx, table) in module.tables().iter().enumerate() {
         let fixed_size = table.limits().max() == Some(table.limits().min());
@@ -1534,6 +1573,89 @@ mod tests {
         let modes =
             compute_static_table_dispatch_modes(&module).expect("table facts should compute");
         assert_eq!(modes, collections::vec![TableDispatchMode::Generic]);
+    }
+
+    /// A module with one table and one element segment, whose only function
+    /// has the given body.
+    fn module_with_body(body: &[u8]) -> Module {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        let mut section = |id: u8, content: &[u8]| {
+            wasm.extend([id, content.len() as u8]);
+            wasm.extend(content);
+        };
+        section(1, &[1, 0x60, 0, 0]);
+        section(3, &[1, 0]);
+        section(4, &[1, 0x70, 0, 1]);
+        section(5, &[1, 0, 1]);
+        section(9, &[1, 1, 0, 1, 0]);
+        section(12, &[0]);
+        let mut code = std::vec![1, body.len() as u8 + 1, 0];
+        code.extend(body);
+        section(10, &code);
+        Module::new("test", &wasm).expect("module should validate")
+    }
+
+    #[test]
+    fn table_writes_are_found_in_every_encoding() {
+        // An index or sub-opcode padded to each length a u32 LEB may have.
+        let padded = |value: u8| {
+            (1..=5).map(move |len| {
+                let mut bytes = std::vec![0x80; len];
+                bytes[0] |= value;
+                bytes[len - 1] &= 0x7f;
+                bytes
+            })
+        };
+        let null = [0xd0, 0x70];
+        let zeros = |count: usize| [0x41, 0].repeat(count);
+        let indexed_null = [&zeros(1)[..], &null].concat();
+        // Operands, sub-opcode if prefixed, number of indices, results.
+        let writes = [
+            (indexed_null.clone(), None, 1, 0),
+            (zeros(3), Some(0x0c), 2, 0),
+            (zeros(3), Some(0x0e), 2, 0),
+            ([&null[..], &zeros(1)].concat(), Some(0x0f), 1, 1),
+            ([&indexed_null[..], &zeros(1)].concat(), Some(0x11), 1, 0),
+        ];
+        for (operands, sub_opcode, indices, results) in writes {
+            for index in padded(0) {
+                for sub in padded(sub_opcode.unwrap_or(0)) {
+                    let mut body = operands.clone();
+                    match sub_opcode {
+                        Some(_) => body.extend([&[0xfc][..], &sub].concat()),
+                        None => body.push(0x26),
+                    }
+                    body.extend(index.repeat(indices));
+                    body.extend([0x1a].repeat(results));
+                    body.push(0x0b);
+                    let module = module_with_body(&body);
+                    assert_eq!(
+                        compute_static_table_dispatch_modes(&module).unwrap(),
+                        [TableDispatchMode::Generic],
+                        "{body:02x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_that_only_look_like_table_writes_are_decoded() {
+        // i32.const 0x26 followed by unreachable reads as `table.set 0`.
+        for (body, suspicious) in [
+            (&[0x41, 0x26, 0x00, 0x0b][..], true),
+            (&[0x41, 0x26, 0x1a, 0x0b][..], false),
+            // memory.fill and table.size share the prefix but write no table.
+            (&[0x41, 0, 0x41, 0, 0x41, 0, 0xfc, 0x0b, 0, 0x0b][..], false),
+            (&[0xfc, 0x10, 0, 0x1a, 0x0b][..], false),
+        ] {
+            let module = module_with_body(body);
+            assert_eq!(super::may_mutate_table(&module, body), suspicious);
+            assert_eq!(
+                compute_static_table_dispatch_modes(&module).unwrap(),
+                [TableDispatchMode::Cached]
+            );
+        }
     }
 
     #[test]
