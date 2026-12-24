@@ -443,12 +443,8 @@ pub(crate) fn terminator_uses_reg(term: &MachineTerminator, reg: MachineReg) -> 
     found
 }
 
-/// Check whether a terminator reads `reg` independently of its CFG edge
-/// arguments.
-///
-/// Edge arguments carry values to successor parameters; they are dependencies
-/// rather than direct uses for dead-parameter propagation.
-pub(crate) fn terminator_non_edge_uses_reg(term: &MachineTerminator, reg: MachineReg) -> bool {
+/// Check whether a terminator reads `reg` outside its CFG edge arguments.
+pub(super) fn terminator_non_edge_uses_reg(term: &MachineTerminator, reg: MachineReg) -> bool {
     let mut found = false;
     visit_terminator_non_edge_source_regs(term, |source| {
         found |= source == reg;
@@ -457,7 +453,13 @@ pub(crate) fn terminator_non_edge_uses_reg(term: &MachineTerminator, reg: Machin
 }
 
 /// Visit every register a terminator reads outside its CFG edge arguments.
-fn visit_terminator_non_edge_source_regs(term: &MachineTerminator, mut f: impl FnMut(MachineReg)) {
+///
+/// Edge arguments carry values to successor parameters; they are dependencies
+/// rather than direct uses for dead-parameter propagation.
+pub(super) fn visit_terminator_non_edge_source_regs(
+    term: &MachineTerminator,
+    mut f: impl FnMut(MachineReg),
+) {
     match term {
         MachineTerminator::Jump(_) => {}
         MachineTerminator::Branch { cond, .. } => {

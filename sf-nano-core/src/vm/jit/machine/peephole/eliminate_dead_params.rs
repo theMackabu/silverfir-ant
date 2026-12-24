@@ -3,114 +3,134 @@
 
 use crate::collections;
 use crate::vm::jit::machine::machine_ir::{
-    MachineBlock, MachineBlockId, MachineEdge, MachineReg, MachineTerminator, MachineValue,
+    MachineBlock, MachineReg, MachineTerminator, MachineValue,
 };
 
-use super::helpers::{terminator_non_edge_uses_reg, visit_source_values};
+use super::helpers::{
+    terminator_non_edge_uses_reg, visit_source_values, visit_terminator_non_edge_source_regs,
+};
+use super::hoist_loop_address_bases::{block_index_for_id, visit_edges, visit_edges_mut};
+
+/// The current block's parameters whose fate is still open, by register.
+///
+/// The first instruction to touch a parameter's register settles it: a read
+/// makes the parameter useful, a definition hides it from the rest of the
+/// block. One table serves every block in turn.
+struct OpenParams {
+    node_of_reg: collections::Vec<Option<usize>>,
+    count: usize,
+}
+
+impl OpenParams {
+    fn get(&self, reg: MachineReg) -> Option<usize> {
+        self.node_of_reg.get(usize::from(reg.0)).copied().flatten()
+    }
+
+    /// Returns the earlier binding of the same register, if there is one.
+    fn insert(&mut self, reg: MachineReg, node: usize) -> Option<usize> {
+        let displaced = self.node_of_reg[usize::from(reg.0)].replace(node);
+        self.count += usize::from(displaced.is_none());
+        displaced
+    }
+
+    fn settle(&mut self, reg: MachineReg) -> Option<usize> {
+        let node = self.node_of_reg.get_mut(usize::from(reg.0))?.take();
+        self.count -= usize::from(node.is_some());
+        node
+    }
+}
 
 pub(super) fn eliminate_dead_params(blocks: &mut [MachineBlock]) {
+    // Parameters of all blocks are numbered consecutively, as graph nodes.
     let mut param_offsets = collections::Vec::with_capacity(blocks.len() + 1);
+    let mut param_count = 0;
+    let mut reg_count = 0;
     param_offsets.push(0);
     for block in blocks.iter() {
-        param_offsets.push(param_offsets.last().copied().unwrap_or(0) + block.params.len());
+        param_count += block.params.len();
+        param_offsets.push(param_count);
+        for param in &block.params {
+            reg_count = reg_count.max(usize::from(param.reg.0) + 1);
+        }
     }
-    let param_count = param_offsets.last().copied().unwrap_or(0);
-
-    // Keep one sorted register-to-node table for all blocks. The block offsets
-    // split it into independently searchable slices without one allocation per
-    // block.
-    let mut param_lookup = collections::Vec::with_capacity(param_count);
-    for (block_index, block) in blocks.iter().enumerate() {
-        let base = param_offsets[block_index];
-        param_lookup.extend(
-            block
-                .params
-                .iter()
-                .enumerate()
-                .map(|(param_index, param)| (param.reg, base + param_index)),
-        );
-        param_lookup[base..param_offsets[block_index + 1]].sort_unstable_by_key(|(reg, _)| *reg);
+    if param_count == 0 {
+        return;
     }
 
     let mut useful = collections::vec![false; param_count];
-    let mut defined = collections::vec![false; param_count];
+    let mut open = OpenParams {
+        node_of_reg: collections::vec![None; reg_count],
+        count: 0,
+    };
 
-    // Discover direct reads in one pass over each block. Uses are visited
-    // before definitions so an instruction that reads and overwrites the same
-    // register still consumes the incoming block parameter.
+    // A source parameter carried to a target parameter is useful exactly when
+    // the target is useful. Each target heads a linked list of its sources, so
+    // propagation is a worklist walk rather than repeated full-CFG scans.
+    let mut dependency_head = collections::vec![usize::MAX; param_count];
+    let mut dependencies = collections::Vec::<(usize, usize)>::new();
+
     for (block_index, block) in blocks.iter().enumerate() {
-        let lookup = &param_lookup[param_offsets[block_index]..param_offsets[block_index + 1]];
+        for (param_index, param) in block.params.iter().enumerate() {
+            // A block can bind one register twice, as a value and as its
+            // cached cell. The last binding stands for the register; an
+            // earlier one stays only if the terminator reads the register.
+            let node = param_offsets[block_index] + param_index;
+            if let Some(displaced) = open.insert(param.reg, node) {
+                useful[displaced] = terminator_non_edge_uses_reg(&block.terminator, param.reg);
+            }
+        }
+
+        // Uses are visited before definitions so an instruction that reads
+        // and overwrites the same register still consumes the parameter.
         for inst in &block.ops {
+            if open.count == 0 {
+                break;
+            }
             visit_source_values(&inst.kind, |value| {
-                let MachineValue::Reg(reg) = value else {
-                    return;
-                };
-                if let Some(node) = param_node_for_reg(lookup, *reg) {
-                    if !defined[node] {
+                if let MachineValue::Reg(reg) = value {
+                    if let Some(node) = open.settle(*reg) {
                         useful[node] = true;
                     }
                 }
             });
             inst.kind.for_each_defined_reg(|reg| {
-                if let Some(node) = param_node_for_reg(lookup, reg) {
-                    defined[node] = true;
-                }
+                open.settle(reg);
             });
         }
-
-        // Edge arguments are dependencies, not direct uses. Inspect only the
-        // terminator's control/call/return operands rather than cloning and
-        // stripping every edge payload.
-        for &(reg, node) in lookup {
-            if !defined[node] && terminator_non_edge_uses_reg(&block.terminator, reg) {
+        if open.count == 0 {
+            continue;
+        }
+        visit_terminator_non_edge_source_regs(&block.terminator, |reg| {
+            if let Some(node) = open.settle(reg) {
                 useful[node] = true;
             }
-        }
-    }
+        });
 
-    let mut block_lookup: collections::Vec<(MachineBlockId, usize)> = blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| (block.id, index))
-        .collect();
-    block_lookup.sort_unstable_by_key(|(id, _)| *id);
-
-    // A source parameter carried to a target parameter is useful exactly when
-    // the target is useful. Store the reverse graph in three flat arrays so
-    // propagation is a worklist walk rather than repeated full-CFG scans.
-    let mut dependency_head = collections::vec![usize::MAX; param_count];
-    let mut dependency_source = collections::Vec::new();
-    let mut dependency_next = collections::Vec::new();
-    for (block_index, block) in blocks.iter().enumerate() {
-        let source_lookup =
-            &param_lookup[param_offsets[block_index]..param_offsets[block_index + 1]];
+        // Edge arguments are dependencies, not direct uses.
         visit_edges(&block.terminator, |edge| {
-            let Some(target_index) = block_index_for_id(&block_lookup, edge.target) else {
+            let Some(target_index) = block_index_for_id(blocks, edge.target) else {
                 return;
             };
-            let target_base = param_offsets[target_index];
-            let target_end = param_offsets[target_index + 1];
+            let target_nodes = param_offsets[target_index]..param_offsets[target_index + 1];
             for (arg_index, arg) in edge.args.iter().enumerate() {
                 let MachineValue::Reg(reg) = arg else {
                     continue;
                 };
-                let Some(source_node) = param_node_for_reg(source_lookup, *reg) else {
+                let Some(source_node) = open.get(*reg) else {
                     continue;
                 };
-                if useful[source_node] || defined[source_node] {
-                    continue;
-                }
-                let target_node = target_base + arg_index;
-                if target_node >= target_end {
+                let target_node = target_nodes.start + arg_index;
+                if target_node >= target_nodes.end {
                     useful[source_node] = true;
                     continue;
                 }
-                let dependency = dependency_source.len();
-                dependency_source.push(source_node);
-                dependency_next.push(dependency_head[target_node]);
-                dependency_head[target_node] = dependency;
+                dependencies.push((source_node, dependency_head[target_node]));
+                dependency_head[target_node] = dependencies.len() - 1;
             }
         });
+        for param in &block.params {
+            open.settle(param.reg);
+        }
     }
 
     let mut worklist: collections::Vec<usize> = useful
@@ -120,111 +140,59 @@ pub(super) fn eliminate_dead_params(blocks: &mut [MachineBlock]) {
         .collect();
     while let Some(target_node) = worklist.pop() {
         let mut dependency = dependency_head[target_node];
-        while dependency != usize::MAX {
-            let source_node = dependency_source[dependency];
+        while let Some(&(source_node, next)) = dependencies.get(dependency) {
             if !useful[source_node] {
                 useful[source_node] = true;
                 worklist.push(source_node);
             }
-            dependency = dependency_next[dependency];
+            dependency = next;
         }
     }
+    if useful.iter().all(|&is_useful| is_useful) {
+        return;
+    }
 
-    for block in blocks.iter_mut() {
-        visit_edges_mut(&mut block.terminator, |edge| {
-            let Some(target_index) = block_index_for_id(&block_lookup, edge.target) else {
+    for block_index in 0..blocks.len() {
+        // Taken out so the edges can be edited while targets are looked up.
+        let mut terminator = core::mem::replace(
+            &mut blocks[block_index].terminator,
+            MachineTerminator::Return,
+        );
+        visit_edges_mut(&mut terminator, |edge| {
+            let Some(target_index) = block_index_for_id(blocks, edge.target) else {
                 return;
             };
-            let target_base = param_offsets[target_index];
-            let target_end = param_offsets[target_index + 1];
-            let mut index = 0usize;
-            edge.args.retain(|_| {
-                let target_node = target_base + index;
-                let keep = target_node >= target_end || useful[target_node];
-                index += 1;
-                keep
-            });
+            let target_useful =
+                &useful[param_offsets[target_index]..param_offsets[target_index + 1]];
+            retain_useful(&mut edge.args, target_useful);
         });
+        blocks[block_index].terminator = terminator;
     }
     for (block_index, block) in blocks.iter_mut().enumerate() {
-        let base = param_offsets[block_index];
-        let mut index = 0usize;
-        block.params.retain(|_| {
-            let keep = useful[base + index];
-            index += 1;
-            keep
-        });
+        let block_useful = &useful[param_offsets[block_index]..param_offsets[block_index + 1]];
+        retain_useful(&mut block.params, block_useful);
     }
 }
 
-fn param_node_for_reg(lookup: &[(MachineReg, usize)], reg: MachineReg) -> Option<usize> {
-    lookup
-        .binary_search_by_key(&reg, |(candidate, _)| *candidate)
-        .ok()
-        .map(|index| lookup[index].1)
-}
-
-fn block_index_for_id(lookup: &[(MachineBlockId, usize)], id: MachineBlockId) -> Option<usize> {
-    lookup
-        .binary_search_by_key(&id, |(candidate, _)| *candidate)
-        .ok()
-        .map(|index| lookup[index].1)
-}
-
-fn visit_edges(terminator: &MachineTerminator, mut visit: impl FnMut(&MachineEdge)) {
-    match terminator {
-        MachineTerminator::Jump(edge) => visit(edge),
-        MachineTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => {
-            visit(then_edge);
-            visit(else_edge);
-        }
-        MachineTerminator::JumpTable { entries, .. } => {
-            for edge in entries {
-                visit(edge);
-            }
-        }
-        MachineTerminator::Call { success, .. } => visit(success),
-        MachineTerminator::TailCall { .. }
-        | MachineTerminator::Return
-        | MachineTerminator::ReturnScalar { .. }
-        | MachineTerminator::Trap { .. } => {}
+/// Drop the items whose parameter is dead. Items past the parameter list stay.
+fn retain_useful<T>(items: &mut collections::Vec<T>, useful: &[bool]) {
+    if useful.iter().all(|&is_useful| is_useful) {
+        return;
     }
-}
-
-fn visit_edges_mut(terminator: &mut MachineTerminator, mut visit: impl FnMut(&mut MachineEdge)) {
-    match terminator {
-        MachineTerminator::Jump(edge) => visit(edge),
-        MachineTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => {
-            visit(then_edge);
-            visit(else_edge);
-        }
-        MachineTerminator::JumpTable { entries, .. } => {
-            for edge in entries {
-                visit(edge);
-            }
-        }
-        MachineTerminator::Call { success, .. } => visit(success),
-        MachineTerminator::TailCall { .. }
-        | MachineTerminator::Return
-        | MachineTerminator::ReturnScalar { .. }
-        | MachineTerminator::Trap { .. } => {}
-    }
+    let mut index = 0;
+    items.retain(|_| {
+        let keep = useful.get(index).copied().unwrap_or(true);
+        index += 1;
+        keep
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vm::jit::machine::machine_ir::{
-        MachineBlockParam, MachineBranchCond, MachineInst, MachineInstKind, MachineRegOwner,
-        MachineStorageType,
+        MachineBlockId, MachineBlockParam, MachineBranchCond, MachineEdge, MachineInst,
+        MachineInstKind, MachineRegOwner, MachineStorageType,
     };
 
     fn edge(target: u32, args: &[MachineReg]) -> MachineEdge {
