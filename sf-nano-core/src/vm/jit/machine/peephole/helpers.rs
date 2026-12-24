@@ -6,11 +6,11 @@ use crate::collections;
 
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
-    is_fp_reg, is_gp_reg, MachineAddr, MachineArgSrc, MachineBranchCond, MachineCallArgs,
-    MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineEdge, MachineInst,
-    MachineInstKind, MachineIntUnaryOp, MachineMemWidth, MachineReg, MachineResultDst,
-    MachineResultSrc, MachineReturnValue, MachineStorageType, MachineTerminator, MachineValue,
-    MACHINE_CTX_REG, MACHINE_FP_REG,
+    is_fp_reg, is_gp_reg, MachineAddr, MachineArgSrc, MachineBlock, MachineBranchCond,
+    MachineCallArgs, MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineConvertOp,
+    MachineEdge, MachineInst, MachineInstKind, MachineIntUnaryOp, MachineMemWidth, MachineReg,
+    MachineResultDst, MachineResultSrc, MachineReturnValue, MachineStorageType, MachineTerminator,
+    MachineValue, MACHINE_CTX_REG, MACHINE_FP_REG,
 };
 
 // --- Instruction rewriting ---
@@ -434,6 +434,60 @@ pub(super) fn visit_branch_cond_values(cond: &MachineBranchCond, mut f: impl FnM
 
 pub(super) fn value_is_reg(v: &MachineValue, reg: MachineReg) -> bool {
     matches!(v, MachineValue::Reg(r) if *r == reg)
+}
+
+/// Whether `kind` is known to leave alone every register it does not name and
+/// every address it does not access itself. Calls and operations backed by a
+/// runtime helper are not.
+pub(super) fn touches_only_operands(kind: &MachineInstKind) -> bool {
+    matches!(
+        kind,
+        MachineInstKind::Move { .. }
+            | MachineInstKind::Load { .. }
+            | MachineInstKind::Store { .. }
+            | MachineInstKind::IndexedLoad { .. }
+            | MachineInstKind::IndexedStore { .. }
+            | MachineInstKind::IntUnary { .. }
+            | MachineInstKind::IntBinary { .. }
+            | MachineInstKind::IntCompare { .. }
+            | MachineInstKind::IntBinaryShifted { .. }
+            | MachineInstKind::BitfieldExtractU { .. }
+            | MachineInstKind::TestBits { .. }
+            | MachineInstKind::Select { .. }
+            | MachineInstKind::TrapIf { .. }
+            | MachineInstKind::Convert {
+                op: MachineConvertOp::I64ExtendI32U
+                    | MachineConvertOp::I64ExtendI32S
+                    | MachineConvertOp::I32WrapI64,
+                ..
+            }
+    )
+}
+
+// --- Register masks ---
+
+/// The bit of `reg` in a register mask, or zero for a register past the 64th.
+pub(super) fn reg_bit(reg: MachineReg) -> u64 {
+    1u64.checked_shl(u32::from(reg.0)).unwrap_or(0)
+}
+
+/// Every register below 64 that `block` mentions, parameters included.
+pub(super) fn block_register_mask(block: &MachineBlock) -> u64 {
+    let mut mask = 0;
+    let mut note = |reg| mask |= reg_bit(reg);
+    for param in &block.params {
+        note(param.reg);
+    }
+    for inst in &block.ops {
+        inst.kind.for_each_defined_reg(&mut note);
+        visit_source_values(&inst.kind, |value| {
+            if let MachineValue::Reg(reg) = value {
+                note(*reg);
+            }
+        });
+    }
+    visit_terminator_source_regs(&block.terminator, &mut note);
+    mask
 }
 
 // --- Liveness queries ---

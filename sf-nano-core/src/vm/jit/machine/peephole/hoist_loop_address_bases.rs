@@ -437,22 +437,8 @@ fn try_hoist_one_base(
         }
     }
 
-    let loop_ids: collections::Vec<MachineBlockId> = loop_nodes
-        .iter()
-        .map(|&block_index| blocks[block_index].id)
-        .collect();
-    let mut loop_ids = loop_ids;
-    loop_ids.sort_unstable();
     // The entry checks above enumerate every predecessor outside this loop.
-    // Only those blocks and loop members can have an edge to update; walking
-    // the whole function here repeats unrelated CFG work for every hoist.
-    for &source in loop_nodes.iter().chain(entry_predecessors.iter()) {
-        visit_edges_mut(&mut blocks[source].terminator, |edge| {
-            if loop_ids.binary_search(&edge.target).is_ok() {
-                edge.args.push(MachineValue::Reg(spare));
-            }
-        });
-    }
+    pass_into_loop(blocks, loop_nodes, &entry_predecessors, spare);
 }
 
 fn mem0_index(kind: &MachineInstKind) -> Option<MachineReg> {
@@ -551,6 +537,51 @@ fn loop_can_change_memory_base(blocks: &[MachineBlock], loop_nodes: &[usize]) ->
             MachineTerminator::Call { .. } | MachineTerminator::TailCall { .. }
         )
     })
+}
+
+/// The blocks entering the loop, or `None` unless each one does so by a plain
+/// jump to the header. Code added at their end then runs on no path that skips
+/// the loop.
+pub(super) fn loop_preheaders(
+    blocks: &[MachineBlock],
+    natural_loop: &NaturalLoop,
+    graph: &LoopGraph,
+) -> Option<collections::Vec<usize>> {
+    let NaturalLoop { header, nodes } = natural_loop;
+    let mut preheaders = collections::Vec::new();
+    for &target in nodes {
+        for &source in &graph.predecessors[target] {
+            if nodes.binary_search(&source).is_ok() {
+                continue;
+            }
+            if target != *header || !matches!(blocks[source].terminator, MachineTerminator::Jump(_))
+            {
+                return None;
+            }
+            preheaders.push(source);
+        }
+    }
+    (!preheaders.is_empty()).then_some(preheaders)
+}
+
+/// Append `value` to the arguments of every edge into the loop's blocks, to
+/// match a parameter already added to each of them. `entries` are the blocks
+/// outside the loop with an edge into it.
+pub(super) fn pass_into_loop(
+    blocks: &mut [MachineBlock],
+    nodes: &[usize],
+    entries: &[usize],
+    value: MachineReg,
+) {
+    let mut ids: collections::Vec<_> = nodes.iter().map(|&index| blocks[index].id).collect();
+    ids.sort_unstable();
+    for &source in nodes.iter().chain(entries) {
+        visit_edges_mut(&mut blocks[source].terminator, |edge| {
+            if ids.binary_search(&edge.target).is_ok() {
+                edge.args.push(MachineValue::Reg(value));
+            }
+        });
+    }
 }
 
 pub(super) fn block_mentions_reg(block: &MachineBlock, reg: MachineReg) -> bool {

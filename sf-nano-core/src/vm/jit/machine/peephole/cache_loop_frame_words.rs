@@ -7,16 +7,18 @@
 
 use crate::collections;
 use crate::vm::jit::machine::machine_ir::{
-    MachineAddr, MachineBlock, MachineBlockParam, MachineConvertOp, MachineInst, MachineInstKind,
+    MachineAddr, MachineBlock, MachineBlockParam, MachineInst, MachineInstKind,
     MachineLoadExtension, MachineMemWidth, MachineReg, MachineRegOwner, MachineStorageType,
     MachineTerminator, MachineValue, MACHINE_FP_REG,
 };
 
 use super::helpers::{
-    inst_defines, store_may_alias, terminator_uses_reg, visit_source_values,
-    visit_terminator_source_regs,
+    block_register_mask, inst_defines, reg_bit, store_may_alias, terminator_uses_reg,
+    touches_only_operands,
 };
-use super::hoist_loop_address_bases::{block_mentions_reg, visit_edges_mut, LoopGraph};
+use super::hoist_loop_address_bases::{
+    block_mentions_reg, loop_preheaders, pass_into_loop, LoopGraph, NaturalLoop,
+};
 use super::{optimize_block, BlockOptCtx};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,44 +79,22 @@ pub(super) fn cache_loop_frame_words(
         if gp_end <= 64 && loop_mask & available_mask == available_mask {
             continue;
         }
-        try_cache_word(blocks, header, nodes, graph, ctx, &mut masks, loop_mask);
+        try_cache_word(blocks, natural_loop, graph, ctx, &mut masks, loop_mask);
     }
-}
-
-pub(super) fn reg_bit(reg: MachineReg) -> u64 {
-    1u64.checked_shl(u32::from(reg.0)).unwrap_or(0)
-}
-
-pub(super) fn block_register_mask(block: &MachineBlock) -> u64 {
-    let mut mask = 0;
-    let mut note = |reg| mask |= reg_bit(reg);
-    for param in &block.params {
-        note(param.reg);
-    }
-    for inst in &block.ops {
-        inst.kind.for_each_defined_reg(&mut note);
-        visit_source_values(&inst.kind, |value| {
-            if let MachineValue::Reg(reg) = value {
-                note(*reg);
-            }
-        });
-    }
-    visit_terminator_source_regs(&block.terminator, &mut note);
-    mask
 }
 
 fn try_cache_word(
     blocks: &mut [MachineBlock],
-    header: usize,
-    nodes: &[usize],
+    natural_loop: &NaturalLoop,
     graph: &LoopGraph,
     ctx: &mut BlockOptCtx,
     masks: &mut [Option<u64>],
     loop_mask: u64,
 ) {
+    let nodes = natural_loop.nodes.as_slice();
     let config = ctx.config;
-    // Reject loops without a reusable native-frame word before allocating
-    // whole-function membership and predecessor scratch.
+    // Reject loops without a reusable native-frame word before looking for
+    // their preheaders.
     let mut candidates: collections::Vec<(FrameWord, usize)> = collections::Vec::new();
     for &index in nodes {
         if matches!(
@@ -124,7 +104,7 @@ fn try_cache_word(
             return;
         }
         for inst in &blocks[index].ops {
-            if inst_defines(&inst.kind, MACHINE_FP_REG) || !transparent(&inst.kind) {
+            if inst_defines(&inst.kind, MACHINE_FP_REG) || !touches_only_operands(&inst.kind) {
                 return;
             }
             if let Some(word) = loaded_word(&inst.kind, config.gp_unit_bytes) {
@@ -166,32 +146,9 @@ fn try_cache_word(
         return;
     };
 
-    let mut in_loop = collections::vec![false; blocks.len()];
-    for &index in nodes {
-        in_loop[index] = true;
-    }
-    let mut preheaders = collections::Vec::new();
-    for &target in nodes {
-        for &source in &graph.predecessors[target] {
-            if in_loop[source] {
-                continue;
-            }
-            // A plain entry jump also makes the new register definition
-            // unobservable along any path which does not enter the loop.
-            if target != header
-                || !matches!(&blocks[source].terminator,
-                    MachineTerminator::Jump(edge) if edge.target == blocks[header].id)
-            {
-                return;
-            }
-            if !preheaders.contains(&source) {
-                preheaders.push(source);
-            }
-        }
-    }
-    if preheaders.is_empty() {
+    let Some(preheaders) = loop_preheaders(blocks, natural_loop, graph) else {
         return;
-    }
+    };
 
     let gp_end = crate::vm::jit::backend::BackendConfig::FIXED
         + u16::from(config.allocatable_gp_dynamic_budget());
@@ -276,43 +233,13 @@ fn try_cache_word(
         }
         blocks[index].ops = ops;
     }
-    let ids: collections::Vec<_> = nodes.iter().map(|&index| blocks[index].id).collect();
+    pass_into_loop(blocks, nodes, &preheaders, carry);
     for &index in nodes.iter().chain(preheaders.iter()) {
-        visit_edges_mut(&mut blocks[index].terminator, |edge| {
-            if ids.contains(&edge.target) {
-                edge.args.push(MachineValue::Reg(carry));
-            }
-        });
         masks[index] = None;
     }
     for &index in rewritten.iter().chain(preheaders.iter()) {
         optimize_block(ctx, &mut blocks[index]);
     }
-}
-
-pub(super) fn transparent(kind: &MachineInstKind) -> bool {
-    matches!(
-        kind,
-        MachineInstKind::Move { .. }
-            | MachineInstKind::Load { .. }
-            | MachineInstKind::Store { .. }
-            | MachineInstKind::IndexedLoad { .. }
-            | MachineInstKind::IndexedStore { .. }
-            | MachineInstKind::IntUnary { .. }
-            | MachineInstKind::IntBinary { .. }
-            | MachineInstKind::IntCompare { .. }
-            | MachineInstKind::IntBinaryShifted { .. }
-            | MachineInstKind::BitfieldExtractU { .. }
-            | MachineInstKind::TestBits { .. }
-            | MachineInstKind::Select { .. }
-            | MachineInstKind::TrapIf { .. }
-            | MachineInstKind::Convert {
-                op: MachineConvertOp::I64ExtendI32U
-                    | MachineConvertOp::I64ExtendI32S
-                    | MachineConvertOp::I32WrapI64,
-                ..
-            }
-    )
 }
 
 #[cfg(test)]

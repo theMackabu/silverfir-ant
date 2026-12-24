@@ -15,9 +15,10 @@ use crate::vm::jit::machine::machine_ir::{
     MachineTerminator, MachineValue,
 };
 
-use super::cache_loop_frame_words::{block_register_mask, reg_bit, transparent};
-use super::helpers::visit_terminator_source_regs;
-use super::hoist_loop_address_bases::{visit_edges_mut, LoopGraph, NaturalLoop};
+use super::helpers::{
+    block_register_mask, reg_bit, touches_only_operands, visit_terminator_source_regs,
+};
+use super::hoist_loop_address_bases::{loop_preheaders, pass_into_loop, LoopGraph, NaturalLoop};
 
 struct LoopConstant {
     width: MachineFloatWidth,
@@ -118,30 +119,6 @@ fn loop_constants(
     Some(constants)
 }
 
-/// The blocks entering the loop. Every entry must be a plain jump to the
-/// header, so the constants are not materialized on a path that skips the loop.
-fn loop_preheaders(
-    blocks: &[MachineBlock],
-    natural_loop: &NaturalLoop,
-    graph: &LoopGraph,
-) -> Option<collections::Vec<usize>> {
-    let NaturalLoop { header, nodes } = natural_loop;
-    let mut preheaders = collections::Vec::new();
-    for &target in nodes {
-        for &source in &graph.predecessors[target] {
-            if nodes.binary_search(&source).is_ok() {
-                continue;
-            }
-            if target != *header || !matches!(blocks[source].terminator, MachineTerminator::Jump(_))
-            {
-                return None;
-            }
-            preheaders.push(source);
-        }
-    }
-    (!preheaders.is_empty()).then_some(preheaders)
-}
-
 fn carry_constant(
     blocks: &mut [MachineBlock],
     nodes: &[usize],
@@ -182,14 +159,7 @@ fn carry_constant(
             }
         }
     }
-    let ids: collections::Vec<_> = nodes.iter().map(|&index| blocks[index].id).collect();
-    for &index in nodes.iter().chain(preheaders) {
-        visit_edges_mut(&mut blocks[index].terminator, |edge| {
-            if ids.contains(&edge.target) {
-                edge.args.push(MachineValue::Reg(carry));
-            }
-        });
-    }
+    pass_into_loop(blocks, nodes, preheaders, carry);
 }
 
 /// The nonzero FP immediates `kind` computes with. Zero needs no memory access.
@@ -214,7 +184,7 @@ fn fp_constants(kind: &MachineInstKind) -> impl Iterator<Item = (MachineFloatWid
 /// Whether volatile FP lanes other than the destination survive `kind`.
 /// Conversions that call a runtime helper save the lanes around it.
 fn preserves_fp_lanes(kind: &MachineInstKind) -> bool {
-    transparent(kind)
+    touches_only_operands(kind)
         || matches!(
             kind,
             MachineInstKind::FloatConst { .. }
