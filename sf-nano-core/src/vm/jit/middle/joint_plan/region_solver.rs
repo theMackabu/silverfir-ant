@@ -16,7 +16,7 @@ use crate::{
         jit::middle::{
             budget::gp_value_budget_units,
             cell::CellId,
-            cfg::{block_traps, CfgBlock, SemanticCfg},
+            cfg::{block_returns, block_traps, CfgBlock, SemanticCfg},
             joint_plan::facts::{BlockCellSummary, RowSpan},
         },
         jit::wasm::semantic_ir::{SemanticOpKind, SemanticProgram},
@@ -1078,7 +1078,17 @@ fn compute_block_call_counts(
         if block_traps(semantic, block) {
             continue;
         }
-        for semantic_index in block.range.clone() {
+        // Likewise once a returning block has read its last local, as in
+        // `return error(x)`: no resident is needed after such a call.
+        let mut counted = block.range.clone();
+        if block_returns(semantic, block) {
+            let last_read = counted
+                .clone()
+                .rev()
+                .find(|&index| matches!(semantic.ops[index].kind, SemanticOpKind::LocalGet { .. }));
+            counted.end = last_read.unwrap_or(counted.start);
+        }
+        for semantic_index in counted {
             match semantic.ops[semantic_index].kind {
                 SemanticOpKind::CallDirect { callee, .. }
                     if is_local_func.get(callee as usize).copied().unwrap_or(false) =>
@@ -1294,38 +1304,84 @@ mod tests {
         assert_eq!(owner(6), 0, "after the loop");
     }
 
-    #[test]
-    fn calls_on_statically_trapping_paths_do_not_tax_cache_residency() {
-        use crate::vm::{
-            jit::middle::cfg::CfgBlockId,
-            jit::wasm::{primitive_op::PrimitiveOpKind, semantic_ir::SemanticOp},
-        };
+    /// Survivable and barrier calls counted in one block holding `ops`, where
+    /// function 0 is local and function 1 is imported.
+    fn block_calls(ops: &[SemanticOpKind]) -> (u32, u32) {
+        use crate::vm::jit::{middle::cfg::CfgBlockId, wasm::semantic_ir::SemanticOp};
 
         let semantic = SemanticProgram {
-            ops: [
-                SemanticOpKind::CallDirect {
-                    callee: 0,
-                    params: 0,
-                    results: 0,
-                },
-                SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable),
-            ]
-            .into_iter()
-            .map(|kind| SemanticOp { kind })
-            .collect(),
+            ops: ops
+                .iter()
+                .cloned()
+                .map(|kind| SemanticOp { kind })
+                .collect(),
             ..SemanticProgram::default()
         };
         let cfg = SemanticCfg {
             entry: CfgBlockId(0),
             blocks: collections::vec![CfgBlock {
                 id: CfgBlockId(0),
-                range: 0..2,
+                range: 0..ops.len(),
             }],
         };
+        let counts = compute_block_call_counts(&semantic, &cfg, &[true, false]);
+        (counts.survivable[0], counts.barrier[0])
+    }
 
-        let counts = compute_block_call_counts(&semantic, &cfg, &[true]);
+    const fn call(callee: u32) -> SemanticOpKind {
+        SemanticOpKind::CallDirect {
+            callee,
+            params: 1,
+            results: 1,
+        }
+    }
 
-        assert_eq!(counts.survivable, collections::vec![0]);
-        assert_eq!(counts.barrier, collections::vec![0]);
+    const READ: SemanticOpKind = SemanticOpKind::LocalGet { idx: 0 };
+    const TAIL_CALL: SemanticOpKind = SemanticOpKind::ReturnCallDirect {
+        callee: 0,
+        params: 1,
+        results: 1,
+    };
+
+    #[test]
+    fn calls_on_statically_trapping_paths_do_not_tax_cache_residency() {
+        use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
+
+        assert_eq!(
+            block_calls(&[call(0), PrimitiveOpKind::Unreachable.into()]),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn calls_after_the_last_local_read_of_a_returning_block_are_free() {
+        for exit in [
+            SemanticOpKind::ReturnVoid,
+            SemanticOpKind::ReturnOne,
+            SemanticOpKind::Return { arity: 2 },
+            TAIL_CALL,
+        ] {
+            assert_eq!(block_calls(&[READ, call(0), exit.clone()]), (0, 0));
+            assert_eq!(block_calls(&[READ, call(1), exit.clone()]), (0, 0));
+            assert_eq!(block_calls(&[call(0), call(1), exit.clone()]), (0, 0));
+            // A local read after the call still needs its resident.
+            assert_eq!(block_calls(&[call(0), READ, exit.clone()]), (1, 0));
+            // Only the calls after the last read are free.
+            assert_eq!(
+                block_calls(&[READ, call(0), call(1), READ, call(0), exit]),
+                (1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn calls_in_blocks_that_continue_are_counted() {
+        let branch = SemanticOpKind::Br {
+            stack_drop: 0,
+            arity: 0,
+            target: crate::vm::jit::wasm::common::SemanticTarget::new(0),
+        };
+        assert_eq!(block_calls(&[READ, call(0), branch]), (1, 0));
+        assert_eq!(block_calls(&[READ, call(0), call(1)]), (1, 1));
     }
 }

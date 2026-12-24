@@ -74,6 +74,14 @@ pub(crate) fn block_traps(semantic: &SemanticProgram, block: &CfgBlock) -> bool 
     )
 }
 
+/// Whether `block` ends by leaving the function, tail calls included.
+pub(crate) fn block_returns(semantic: &SemanticProgram, block: &CfgBlock) -> bool {
+    matches!(
+        control_kind(&semantic.ops[block.range.end - 1].kind),
+        ControlKind::Return
+    )
+}
+
 pub(crate) fn build_semantic_cfg(semantic: &SemanticProgram) -> SemanticCfg {
     if semantic.ops.is_empty() {
         return SemanticCfg::default();
