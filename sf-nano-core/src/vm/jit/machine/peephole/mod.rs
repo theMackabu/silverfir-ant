@@ -1,37 +1,56 @@
-//! MachineIR peephole optimization pass.
+//! MachineIR peephole optimization passes.
 //!
-//! Runs within a single block. Current optimizations:
+//! `optimize_block` runs the block-local passes on one block:
 //!
-//! 1. **Constant deduplication** (`deduplicate_constants`): Replaces duplicate
-//!    constant materializations with register copies from the first.
+//! - `deduplicate_constants`: replaces duplicate constant materializations
+//!   with register copies from the first.
+//! - `forward_stored_values`: replaces a load after a matching store with a
+//!   register move.
+//! - `reuse_loaded_values`: replaces a second identical load with a register
+//!   copy from the first.
+//! - `fuse_indexed_memory`: fuses address computation and access into
+//!   `IndexedLoad`/`IndexedStore`.
+//! - `copy_propagate`: rewrites uses of `move rTmp <- rSrc` to read `rSrc`.
+//! - `fuse_isel`: fuses instruction pairs into bitfield extracts, shifted
+//!   operands, bit tests and single constant adds.
+//! - `eliminate_overwritten_frame_stores`: removes a frame store overwritten
+//!   before anything can observe it.
+//! - `simplify_demanded_bits`: removes constant bits and masks no reader
+//!   demands.
+//! - `fuse_smull_sign_ext`: replaces a pair multiply of two sign-extended i32
+//!   values with `Int64MulFromSignExt32`. Only on 32-bit GP backends, where the
+//!   pair form exists; a follow-up does the same across CFG edges.
 //!
-//! 2. **Copy propagation** (`copy_propagate`): Rewrites uses of
-//!    `move rTmp <- rSrc` to reference `rSrc` directly.
+//! `optimize` runs those on every block, then the whole-program passes:
 //!
-//! 3. **Store-to-load forwarding** (`forward_stored_values`): Replaces
-//!    `load` after a matching `store` with a register move. A whole-program
-//!    follow-up (`forward_edge_stored_values`) does the same across the
-//!    edge from a block's only predecessor.
-//!
-//! 4. **Load-to-load reuse** (`reuse_loaded_values`): Replaces a second
-//!    identical load with a register copy from the first.
-//!
-//! 5. **Indexed memory fusion** (`fuse_indexed_memory`): Fuses address
-//!    computation + load/store into `IndexedLoad`/`IndexedStore`.
-//!
-//! 6. **Compare-and-branch fusion** (`fuse_compare_branch`): Fuses
-//!    `IntCompare + Branch` into `Branch { IntCompare { ... } }`.
-//!
-//! 7. **SMULL sign-extension fusion** (`fuse_smull_sign_ext`): Replaces
-//!    `Int64PairBinary{Mul}` whose operands are both `i64.extend_i32_s`
-//!    with `Int64MulFromSignExt32`, a single signed 32x32 -> 64 multiply.
-//!    Only fires on 32-bit GP backends (where the pair form exists).
-//!
-//! 8. **Index-extend relaxation** (`relax_index_extends`): Drops the
-//!    `ZeroExtend32` obligation from indexed loads/stores whose index was
-//!    defined by a 32-bit-form instruction, including facts proven across
-//!    every incoming CFG edge, on backends where those definitions already
-//!    zero-extend (`gp32_defs_zero_extend`).
+//! - `hoist_loop_address_bases`: computes a loop's invariant address base once
+//!   at its entry.
+//! - `reuse_loop_frame_values`: carries an unchanged frame value through a loop
+//!   to the exits that reload it.
+//! - `reuse_loop_context_loads`: keeps a runtime-context field in its register
+//!   across a self loop.
+//! - `promote_self_loop_globals`: keeps an updated global in a register across
+//!   a self loop.
+//! - `eliminate_dead_params`: removes block parameters nothing consumes.
+//! - `cache_loop_frame_words`: keeps a repeatedly read frame word in a GP lane
+//!   the loop leaves free.
+//! - `fuse_compare_branch`: fuses `IntCompare + Branch` into
+//!   `Branch { IntCompare { ... } }`.
+//! - `fold_induction_offsets`: folds constant index adds of bounded induction
+//!   variables into the access displacement.
+//! - `hoist_loop_fp_constants`: keeps a loop's FP constants in lanes it leaves
+//!   free.
+//! - `recognize_memmove`: turns overlap-safe byte-copy loops into bulk memory
+//!   operations.
+//! - `forward_edge_stored_values`: forwards stores across the edge from a
+//!   block's only predecessor.
+//! - `relax_index_extends`: drops the `ZeroExtend32` obligation of an index
+//!   whose definition already zero-extends, on backends where 32-bit
+//!   instructions do (`gp32_defs_zero_extend`), and can narrow a frame reload
+//!   to make it so (`narrow_i32_index_reloads`).
+//! - `rotate_loops`: lets a latch take its header's branch directly.
+//! - `bound_jump_table_index`: drops a jump table's clamp when the guarding
+//!   branch already bounds the index.
 
 mod bound_jump_table_index;
 mod cache_loop_frame_words;
