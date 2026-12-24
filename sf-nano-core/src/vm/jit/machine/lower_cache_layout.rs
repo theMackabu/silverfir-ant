@@ -21,7 +21,8 @@ use crate::{
 
 use super::{
     block_lists::BlockLists,
-    lower_context::{CachedCell, EntryCacheParam, ValueRegs},
+    lower_cached_cells::{CachedCell, CachedCells},
+    lower_context::{EntryCacheParam, ValueRegs},
     lower_module::{preferred_fp_dynamic_reg, preferred_gp_dynamic_reg},
     lower_regalloc::MachineRegFile,
 };
@@ -32,21 +33,6 @@ use super::{
 /// and make the four dense block-by-cell matrices one byte per element.
 type Lane = u8;
 const LANE_UNASSIGNED: Lane = Lane::MAX;
-
-/// Dense local-cell to compact cached-cell index. Cell ids are `u16`, and a
-/// function can therefore have at most 65,535 valid local ids; 65,535 remains
-/// available as the missing sentinel.
-type CachedIndex = u16;
-const CACHED_INDEX_UNASSIGNED: CachedIndex = CachedIndex::MAX;
-
-#[inline]
-fn cached_index(index: &[CachedIndex], cell: CellId) -> Option<usize> {
-    index
-        .get(cell.0 as usize)
-        .copied()
-        .filter(|cached| *cached != CACHED_INDEX_UNASSIGNED)
-        .map(usize::from)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayoutBank {
@@ -70,7 +56,7 @@ struct ParamPrefixUsage {
 pub(super) fn compute_block_entry_cache_params(
     regfile: &MachineRegFile,
     program: &SsaProgram,
-    cached_cells: &[CachedCell],
+    cached_cells: &CachedCells,
     gp_reg_width: u8,
     is_local_func: &[bool],
     table_dispatch_modes: &[TableDispatchMode],
@@ -80,19 +66,6 @@ pub(super) fn compute_block_entry_cache_params(
         return Ok(collections::vec![collections::Vec::new(); program.blocks.len()]);
     }
 
-    let cell_index_len = cached_cells
-        .iter()
-        .map(|cached| cached.cell.0 as usize + 1)
-        .max()
-        .unwrap_or(0)
-        .max(program.cell_types.len());
-    let mut cell_to_cached_index = collections::vec![CACHED_INDEX_UNASSIGNED; cell_index_len];
-    for (index, cached) in cached_cells.iter().enumerate() {
-        let compact = CachedIndex::try_from(index).map_err(|_| {
-            WasmError::internal("cached local index overflowed entry-cache metadata")
-        })?;
-        cell_to_cached_index[cached.cell.0 as usize] = compact;
-    }
     let cell_meta = cached_cells
         .iter()
         .map(|cached| CellLayoutMeta {
@@ -120,7 +93,7 @@ pub(super) fn compute_block_entry_cache_params(
     let idom =
         compute_immediate_dominators(program.blocks.len(), program.entry, &predecessors, &rpo);
     let idom_children = build_idom_children(program.blocks.len(), program.entry.as_usize(), &idom);
-    let bank_cells = compute_block_bank_slots(program, &cell_to_cached_index, &cell_meta);
+    let bank_cells = compute_block_bank_slots(program, cached_cells, &cell_meta);
 
     let lanes = cached_cells.len();
     let n_blocks = program.blocks.len();
@@ -143,7 +116,7 @@ pub(super) fn compute_block_entry_cache_params(
                 LayoutBank::Gp,
                 regfile.gp_allocatable_count(),
                 program,
-                &cell_to_cached_index,
+                cached_cells,
                 &idom_children,
                 &bank_cells,
                 &cell_meta,
@@ -164,7 +137,7 @@ pub(super) fn compute_block_entry_cache_params(
                 LayoutBank::Fp,
                 regfile.fp_dynamic_count(),
                 program,
-                &cell_to_cached_index,
+                cached_cells,
                 &idom_children,
                 &bank_cells,
                 &cell_meta,
@@ -190,7 +163,7 @@ pub(super) fn compute_block_entry_cache_params(
             LayoutBank::Gp,
             regfile.gp_allocatable_count(),
             program,
-            &cell_to_cached_index,
+            cached_cells,
             &idom_children,
             &bank_cells,
             &cell_meta,
@@ -214,7 +187,7 @@ pub(super) fn compute_block_entry_cache_params(
             LayoutBank::Fp,
             regfile.fp_dynamic_count(),
             program,
-            &cell_to_cached_index,
+            cached_cells,
             &idom_children,
             &bank_cells,
             &cell_meta,
@@ -234,7 +207,7 @@ pub(super) fn compute_block_entry_cache_params(
         improve_gp_layouts_for_incoming_edges(
             program,
             &predecessors,
-            &cell_to_cached_index,
+            cached_cells,
             &bank_cells,
             &cell_meta,
             &param_usage,
@@ -262,12 +235,12 @@ pub(super) fn compute_block_entry_cache_params(
             .map(|r| r.as_slice())
             .unwrap_or(&[]);
         // Upper bound: one entry per entry cell, minus any that miss
-        // cell_to_cached_index. Sizing tight avoids ~2x push-growth overallocation
+        // cached_cells. Sizing tight avoids ~2x push-growth overallocation
         // on the per-block Vec, which otherwise dominates mir_lower peak memory.
         let mut entries =
             collections::Vec::<(u16, u16, EntryCacheParam)>::with_capacity(entry_slots.len());
         for (position, &cell) in entry_slots.iter().enumerate() {
-            let Some(cached_index) = cached_index(&cell_to_cached_index, cell) else {
+            let Some(cached_index) = cached_cells.index_of(cell) else {
                 continue;
             };
             let cached_index_u16 = u16::try_from(cached_index).map_err(|_| {
@@ -509,7 +482,7 @@ impl BankCells {
 
 fn compute_block_bank_slots(
     program: &SsaProgram,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     cell_meta: &[CellLayoutMeta],
 ) -> BankCells {
     let mut gp = collections::Vec::new();
@@ -521,7 +494,7 @@ fn compute_block_bank_slots(
             .map(|cells| cells.as_slice())
             .unwrap_or(&[]);
         for cell in cells {
-            let Some(cached_index) = cached_index(cell_to_cached_index, *cell) else {
+            let Some(cached_index) = cached_cells.index_of(*cell) else {
                 continue;
             };
             match cell_meta[cached_index].bank {
@@ -541,7 +514,7 @@ fn assign_bank_layouts_from_root(
     bank: LayoutBank,
     lane_count: usize,
     program: &SsaProgram,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     idom_children: &BlockLists,
     bank_cells: &BankCells,
     cell_meta: &[CellLayoutMeta],
@@ -591,7 +564,7 @@ fn assign_bank_layouts_from_root(
         simulate_block_exit_layout(
             &program.blocks[block_index],
             entry_row,
-            cell_to_cached_index,
+            cached_cells,
             cell_meta,
             bank,
             lane_count,
@@ -614,7 +587,7 @@ fn assign_bank_layouts_from_root(
 fn improve_gp_layouts_for_incoming_edges(
     program: &SsaProgram,
     predecessors: &BlockLists,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     bank_cells: &BankCells,
     cell_meta: &[CellLayoutMeta],
     param_usage: &[ParamPrefixUsage],
@@ -666,12 +639,8 @@ fn improve_gp_layouts_for_incoming_edges(
             if pred_layout_refs.is_empty() {
                 continue;
             }
-            let needs_value = entry_cache_needs_value(
-                program,
-                block_index,
-                cell_to_cached_index,
-                cell_meta.len(),
-            );
+            let needs_value =
+                entry_cache_needs_value(program, block_index, cached_cells, cell_meta.len());
             let Some(candidate) = edge_preferred_gp_layout(
                 cells,
                 current,
@@ -717,7 +686,7 @@ fn improve_gp_layouts_for_incoming_edges(
             simulate_block_exit_layout(
                 &program.blocks[block_index],
                 &layouts[row_base..row_base + lanes],
-                cell_to_cached_index,
+                cached_cells,
                 cell_meta,
                 LayoutBank::Gp,
                 lane_count,
@@ -770,7 +739,7 @@ fn improve_gp_layouts_for_incoming_edges(
 fn entry_cache_needs_value(
     program: &SsaProgram,
     block_index: usize,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     cell_count: usize,
 ) -> collections::Vec<bool> {
     let mut needs = collections::vec![false; cell_count];
@@ -786,7 +755,7 @@ fn entry_cache_needs_value(
         if entry_requirements.get(position).copied() != Some(EntryCacheRequirement::Ensure) {
             continue;
         }
-        if let Some(cached_index) = cached_index(cell_to_cached_index, cell) {
+        if let Some(cached_index) = cached_cells.index_of(cell) {
             if let Some(bit) = needs.get_mut(cached_index) {
                 *bit = true;
             }
@@ -939,7 +908,7 @@ fn edge_slot_layout_cost(
 fn simulate_block_exit_layout(
     block: &SsaBlock,
     entry_layout: &[Lane],
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     cell_meta: &[CellLayoutMeta],
     bank: LayoutBank,
     lane_count: usize,
@@ -980,7 +949,7 @@ fn simulate_block_exit_layout(
         match inst.op {
             SsaOp::CELL_ENSURE_CACHE => {
                 let cell = CellId(inst.meta);
-                let Some(cell_index) = cached_index(cell_to_cached_index, cell) else {
+                let Some(cell_index) = cached_cells.index_of(cell) else {
                     continue;
                 };
                 if cell_meta[cell_index].bank != bank {
@@ -1049,7 +1018,7 @@ fn simulate_block_exit_layout(
             }
             SsaOp::CELL_RESERVE_CACHE | SsaOp::CELL_SET_CACHE => {
                 let cell = CellId(inst.meta);
-                let Some(cell_index) = cached_index(cell_to_cached_index, cell) else {
+                let Some(cell_index) = cached_cells.index_of(cell) else {
                     continue;
                 };
                 if cell_meta[cell_index].bank != bank {
@@ -1118,7 +1087,7 @@ fn simulate_block_exit_layout(
             }
             SsaOp::CELL_DROP_CACHE => {
                 let cell = CellId(inst.meta);
-                let Some(cell_index) = cached_index(cell_to_cached_index, cell) else {
+                let Some(cell_index) = cached_cells.index_of(cell) else {
                     continue;
                 };
                 if cell_meta[cell_index].bank != bank {
@@ -1707,7 +1676,7 @@ mod tests {
             gp: BlockLists::from_pairs(block_count, &[]),
             fp: BlockLists::from_pairs(block_count, &[]),
         };
-        let cell_to_cached_index = collections::Vec::new();
+        let cached_cells = CachedCells::default();
         let cell_meta = collections::Vec::new();
         let param_usage = collections::vec![ParamPrefixUsage::default(); block_count];
         let mut layouts = collections::Vec::new();
@@ -1719,7 +1688,7 @@ mod tests {
             LayoutBank::Gp,
             1,
             &program,
-            &cell_to_cached_index,
+            &cached_cells,
             &idom_children,
             &bank_cells,
             &cell_meta,

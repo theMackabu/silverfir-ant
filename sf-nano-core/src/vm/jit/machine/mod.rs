@@ -13,6 +13,7 @@ mod gp32;
 pub(crate) mod low32_liveness;
 mod lower_cache_dirty;
 mod lower_cache_layout;
+mod lower_cached_cells;
 mod lower_call;
 mod lower_cells;
 mod lower_const_pool;

@@ -1556,7 +1556,8 @@ mod tests {
         let runtime = MachineFunctionAbi::default();
         let all_runtime = Box::leak(Box::new(collections::vec![runtime]));
         let explicit_cache = Box::leak(Box::new(
-            super::super::lower_context::explicit_cached_cells(program).expect("explicit cells"),
+            super::super::lower_cached_cells::CachedCells::collect(program)
+                .expect("explicit cells"),
         ));
         let entry_cache_params = Box::leak(Box::new(
             super::super::lower_cache_layout::compute_block_entry_cache_params(

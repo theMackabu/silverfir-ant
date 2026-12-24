@@ -49,11 +49,9 @@ use super::{
     gp32::Gp32Lowering,
     lower_cache_dirty::compute_block_entry_cache_dirty,
     lower_cache_layout::{compute_block_entry_cache_params, preferred_preserved_for_cached},
+    lower_cached_cells::{CachedCell, CachedCells},
     lower_const_pool::ConstPoolBuilder,
-    lower_context::{
-        explicit_cached_cells, BlockLowerContext, BlockLowerScratch, CachedCell, EntryCacheParam,
-        ValueRegs,
-    },
+    lower_context::{BlockLowerContext, BlockLowerScratch, EntryCacheParam, ValueRegs},
     lower_i64::I64Lowering,
     lower_i64_gp64::Gp64Lowering,
     lower_inst::LeafLowering,
@@ -404,7 +402,7 @@ fn lower_function(
     } else {
         &Gp64Lowering
     };
-    let explicit_cache = explicit_cached_cells(&input.ssa)?;
+    let explicit_cache = CachedCells::collect(&input.ssa)?;
     let current_abi = runtime
         .get(input.id.0 as usize)
         .ok_or_else(|| WasmError::internal("runtime metadata missing for current function"))?;
@@ -2779,7 +2777,7 @@ fn fp_reg_init_widths(
 fn append_entry_cache_params(
     params: &mut collections::Vec<MachineBlockParam>,
     entry_cache_params: &[EntryCacheParam],
-    cached_cells: &[super::lower_context::CachedCell],
+    cached_cells: &[CachedCell],
 ) {
     for entry in entry_cache_params {
         if let Some(cached) = cached_cells.get(usize::from(entry.cached_index)) {

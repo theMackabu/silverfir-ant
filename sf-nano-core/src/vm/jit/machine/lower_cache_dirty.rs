@@ -18,9 +18,8 @@ use crate::vm::jit::{
 };
 
 use super::{
-    lower_cache_layout::for_each_block_successor,
-    lower_context::{CachedCell, EntryCacheParam},
-    lower_util::cache_op_cell,
+    lower_cache_layout::for_each_block_successor, lower_cached_cells::CachedCells,
+    lower_context::EntryCacheParam, lower_util::cache_op_cell,
 };
 
 type Word = usize;
@@ -78,32 +77,9 @@ impl BlockEntryDirty {
     }
 }
 
-/// Maps a cell to its index in the function's cached-cell list.
-struct CachedCellIndex(collections::Vec<u32>);
-
-impl CachedCellIndex {
-    fn new(cached_cells: &[CachedCell]) -> Self {
-        let len = cached_cells
-            .iter()
-            .map(|cached| cached.cell.0 as usize + 1)
-            .max()
-            .unwrap_or(0);
-        let mut index = collections::vec![u32::MAX; len];
-        for (position, cached) in cached_cells.iter().enumerate() {
-            index[cached.cell.0 as usize] = position as u32;
-        }
-        Self(index)
-    }
-
-    fn get(&self, cell: CellId) -> Option<usize> {
-        let index = self.0.get(cell.0 as usize).copied()?;
-        (index != u32::MAX).then_some(index as usize)
-    }
-}
-
 pub(super) fn compute_block_entry_cache_dirty(
     program: &SsaProgram,
-    cached_cells: &[CachedCell],
+    cached_cells: &CachedCells,
     abi: &MachineFunctionAbi,
     entry_cache_params: &[collections::Vec<EntryCacheParam>],
     is_local_func: &[bool],
@@ -115,7 +91,6 @@ pub(super) fn compute_block_entry_cache_dirty(
         return BlockEntryDirty { rows: entry_dirty };
     }
 
-    let cell_index = CachedCellIndex::new(cached_cells);
     let mut register_params = BitRows::new(1, cached_cells.len());
     for loc in &abi.param_locs {
         match *loc {
@@ -123,7 +98,7 @@ pub(super) fn compute_block_entry_cache_dirty(
             MachineParamLoc::GpArg { param_index, .. }
             | MachineParamLoc::GpArgPair { param_index, .. }
             | MachineParamLoc::FpArg { param_index, .. } => {
-                if let Some(index) = cell_index.get(CellId(param_index)) {
+                if let Some(index) = cached_cells.index_of(CellId(param_index)) {
                     write_bit(register_params.row_mut(0), index, true);
                 }
             }
@@ -135,7 +110,7 @@ pub(super) fn compute_block_entry_cache_dirty(
     }
     let scan = BlockScan {
         program,
-        cell_index: &cell_index,
+        cached_cells,
         is_local_func,
         register_params: register_params.row(0),
         call_preserved: call_preserved.row(0),
@@ -157,7 +132,7 @@ pub(super) fn compute_block_entry_cache_dirty(
     let mut resident = BitRows::new(1, cached_cells.len());
     for (block_index, block) in program.blocks.iter().enumerate() {
         if let Some(cells) = program.block_entry_cached_cells.get(block_index) {
-            for index in cells.iter().filter_map(|&cell| cell_index.get(cell)) {
+            for index in cells.iter().filter_map(|&cell| cached_cells.index_of(cell)) {
                 write_bit(entry_cells.row_mut(block_index), index, true);
             }
         }
@@ -202,7 +177,7 @@ pub(super) fn compute_block_entry_cache_dirty(
 /// What every block scan reads.
 struct BlockScan<'a> {
     program: &'a SsaProgram,
-    cell_index: &'a CachedCellIndex,
+    cached_cells: &'a CachedCells,
     is_local_func: &'a [bool],
     /// Cells holding a parameter that arrives in a register, so its frame slot
     /// is stale until the first store.
@@ -231,7 +206,8 @@ impl BlockScan<'_> {
                 }
                 continue;
             }
-            let Some(index) = cache_op_cell(inst).and_then(|cell| self.cell_index.get(cell)) else {
+            let Some(index) = cache_op_cell(inst).and_then(|cell| self.cached_cells.index_of(cell))
+            else {
                 continue;
             };
             let dirty = match inst.op {
