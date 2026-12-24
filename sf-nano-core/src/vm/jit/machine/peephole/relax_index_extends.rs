@@ -18,6 +18,11 @@
 //! access is still relaxed, preserving mixed-offset instruction fusions;
 //! zero-only blocks retain the backend-native UXTW form.
 //!
+//! An index that a 64-bit frame load brought back in the same block can also
+//! be made clean, by loading only its low half. `GpWord` holds an i32 or a
+//! reference, and only an i32 is ever zero-extended to index memory, so the
+//! discarded half carries no value.
+//!
 //! Soundness: a register is tracked as clean only from a whitelisted
 //! 32-bit-form definition to its next redefinition. At block boundaries a
 //! parameter is clean only when every reachable incoming edge supplies a
@@ -26,12 +31,15 @@
 //! backedge while unknown entry values and mixed merges remain untrusted.
 
 use crate::collections;
+use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
-    MachineBlock, MachineCallResults, MachineIndexExtend, MachineInstKind, MachineIntUnaryOp,
-    MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineProgram, MachineReg,
-    MachineResultDst, MachineStorageType, MachineTerminator, MachineValue,
+    MachineAddr, MachineBlock, MachineCallResults, MachineIndexExtend, MachineInst,
+    MachineInstKind, MachineIntUnaryOp, MachineIntWidth, MachineLoadExtension, MachineMemWidth,
+    MachineProgram, MachineReg, MachineResultDst, MachineStorageType, MachineTerminator,
+    MachineValue, MACHINE_FP_REG,
 };
 
+use super::helpers::inst_defines;
 use super::hoist_loop_address_bases::{block_index_for_id, visit_edges};
 
 // Keep the cross-block proof proportional to the function being compiled.
@@ -40,6 +48,10 @@ use super::hoist_loop_address_bases::{block_index_for_id, visit_edges};
 // whole-CFG fixed point during startup.
 const MAX_CFG_INDEX_PROOF_BLOCKS: usize = 128;
 const MAX_CFG_INDEX_PROOF_OPS: usize = 1200;
+
+// Reloads sit next to the access they feed: over 99% of those in sqlite, lua,
+// bzip2 and CoreMark are within this many ops of it.
+const MAX_INDEX_RELOAD_DISTANCE: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CleanRegs {
@@ -109,6 +121,33 @@ impl CleanRegs {
         let shift = u32::from(reg.0);
         (shift < u64::BITS).then(|| 1u64 << shift)
     }
+}
+
+/// Find the 64-bit frame load that `index` still holds at the end of `ops`.
+fn index_reload(ops: &[MachineInst], index: MachineReg) -> Option<usize> {
+    let window = ops.len().saturating_sub(MAX_INDEX_RELOAD_DISTANCE);
+    for (at, inst) in ops.iter().enumerate().skip(window).rev() {
+        // The same barrier as `advance_clean_state`.
+        if matches!(inst.kind, MachineInstKind::CallRuntime(_)) {
+            return None;
+        }
+        if inst_defines(&inst.kind, index) {
+            return matches!(
+                inst.kind,
+                MachineInstKind::Load {
+                    ty: MachineStorageType::GpWord,
+                    addr: MachineAddr {
+                        base: MACHINE_FP_REG,
+                        ..
+                    },
+                    width: MachineMemWidth::U64,
+                    ..
+                }
+            )
+            .then_some(at);
+        }
+    }
+    None
 }
 
 /// True when this instruction's destination is written by a 32-bit-form
@@ -409,11 +448,12 @@ fn has_zero_extend_index(kind: &MachineInstKind, profitable_blocks_only: bool) -
 
 /// Relax facts established within this block and report whether any remaining
 /// obligation could change when whole-CFG block-entry facts are supplied.
-fn relax_index_extends_locally_with_policy(
+fn relax_index_extends_locally(
     block: &mut MachineBlock,
     seed_entry_params: bool,
-    profitable_blocks_only: bool,
+    config: BackendConfig,
 ) -> bool {
+    let profitable_blocks_only = config.relax_index_extends_in_profitable_blocks_only;
     if !block
         .ops
         .iter()
@@ -430,34 +470,46 @@ fn relax_index_extends_locally_with_policy(
     };
     let mut needs_cfg = false;
 
-    for inst in &mut block.ops {
-        if let Some((index, index_extend)) = zero_extend_index(&mut inst.kind) {
+    for at in 0..block.ops.len() {
+        let (earlier, rest) = block.ops.split_at_mut(at);
+        let kind = &mut rest[0].kind;
+        if let Some((index, index_extend)) = zero_extend_index(kind) {
             if clean.contains(index) {
                 *index_extend = MachineIndexExtend::None;
+            } else if let Some(reload) = config
+                .narrow_i32_index_reloads
+                .then(|| index_reload(earlier, index))
+                .flatten()
+            {
+                *index_extend = MachineIndexExtend::None;
+                narrow_reload(&mut earlier[reload].kind);
+                clean.insert(index);
             } else if entry_dependent.contains(index) {
                 needs_cfg = true;
             }
         }
 
-        advance_clean_state(&inst.kind, &mut clean);
+        advance_clean_state(kind, &mut clean);
         if !needs_cfg && !entry_dependent.is_empty() {
-            advance_entry_dependence(&inst.kind, &mut entry_dependent);
+            advance_entry_dependence(kind, &mut entry_dependent);
         }
     }
 
     needs_cfg
 }
 
-#[cfg(test)]
-fn relax_index_extends_locally(block: &mut MachineBlock, seed_entry_params: bool) -> bool {
-    relax_index_extends_locally_with_policy(block, seed_entry_params, false)
+fn narrow_reload(kind: &mut MachineInstKind) {
+    if let MachineInstKind::Load {
+        width, extension, ..
+    } = kind
+    {
+        *width = MachineMemWidth::U32;
+        *extension = MachineLoadExtension::ZeroExtend;
+    }
 }
 
 /// Relax index extends using facts proven across the complete MachineIR CFG.
-pub(super) fn relax_index_extends_program_with_policy(
-    program: &mut MachineProgram,
-    profitable_blocks_only: bool,
-) {
+pub(super) fn relax_index_extends_in_program(program: &mut MachineProgram, config: BackendConfig) {
     // Most functions either have no indexed zero-extend obligations, can
     // discharge them from in-block definitions, or leave obligations whose
     // index cannot depend on any block-entry fact. Handle those cases before
@@ -472,8 +524,7 @@ pub(super) fn relax_index_extends_program_with_policy(
         // The public-entry parameters are unknown by definition; only a
         // non-entry block can receive a clean parameter from a CFG edge.
         let seed_entry_params = block.id != entry;
-        if relax_index_extends_locally_with_policy(block, seed_entry_params, profitable_blocks_only)
-        {
+        if relax_index_extends_locally(block, seed_entry_params, config) {
             unresolved_blocks.push(index);
         }
     }
@@ -499,22 +550,9 @@ pub(super) fn relax_index_extends_program_with_policy(
     }
 }
 
-#[cfg(test)]
-pub(super) fn relax_index_extends_program(program: &mut MachineProgram) {
-    relax_index_extends_program_with_policy(program, false);
-}
-
-#[cfg(test)]
-pub(super) fn relax_index_extends(block: &mut MachineBlock) {
-    // Standalone block optimization has no predecessor facts available.
-    relax_index_extends_locally_with_policy(block, false, false);
-}
-
-pub(super) fn relax_index_extends_with_policy(
-    block: &mut MachineBlock,
-    profitable_blocks_only: bool,
-) {
-    relax_index_extends_locally_with_policy(block, false, profitable_blocks_only);
+/// Relax one block on its own, without predecessor facts.
+pub(super) fn relax_index_extends_in_block(block: &mut MachineBlock, config: BackendConfig) {
+    relax_index_extends_locally(block, false, config);
 }
 
 fn relax_index_extends_with_entry(block: &mut MachineBlock, entry: &CleanRegs) {
@@ -539,13 +577,27 @@ fn relax_index_extends_with_entry(block: &mut MachineBlock, entry: &CleanRegs) {
 mod tests {
     use super::*;
     use crate::collections;
-    use crate::vm::jit::backend::BackendConfig;
     use crate::vm::jit::machine::machine_ir::{
-        MachineAddr, MachineBlockId, MachineBlockParam, MachineBranchCond, MachineCallArgs,
-        MachineCallRuntime, MachineCallTarget, MachineConstId, MachineEdge, MachineFuncId,
-        MachineInst, MachineIntBinaryOp, MachineRegOwner, MachineResultDst, MachineStorageType,
-        MachineTerminator, MachineValue,
+        MachineBlockId, MachineBlockParam, MachineBranchCond, MachineCallArgs, MachineCallRuntime,
+        MachineCallTarget, MachineConstId, MachineEdge, MachineFuncId, MachineIntBinaryOp,
+        MachineRegOwner, MachineResultDst, MachineStorageType, MachineTerminator, MachineValue,
     };
+
+    fn plain_policy() -> BackendConfig {
+        BackendConfig::new(8, 8, 8, 3).with_gp32_zero_extending_defs()
+    }
+
+    fn arm64_policy() -> BackendConfig {
+        plain_policy().with_profitable_block_index_extend_relaxation()
+    }
+
+    fn relax_index_extends(block: &mut MachineBlock) {
+        relax_index_extends_in_block(block, plain_policy());
+    }
+
+    fn relax_index_extends_program(program: &mut MachineProgram) {
+        relax_index_extends_in_program(program, plain_policy());
+    }
 
     fn block(ops: collections::Vec<MachineInst>) -> MachineBlock {
         MachineBlock {
@@ -793,6 +845,103 @@ mod tests {
         }
     }
 
+    fn reload(ty: MachineStorageType, dst: u16, base: MachineReg) -> MachineInst {
+        MachineInst {
+            kind: MachineInstKind::Load {
+                owner: MachineRegOwner::LinearValue,
+                ty,
+                dst: MachineReg(dst),
+                addr: MachineAddr { base, offset: 16 },
+                width: MachineMemWidth::U64,
+                extension: MachineLoadExtension::None,
+            },
+        }
+    }
+
+    #[test]
+    fn index_reload_narrows_once_and_stays_clean() {
+        let narrow = plain_policy().with_narrow_i32_index_reloads();
+        let word = MachineStorageType::GpWord;
+        let mut b = block(collections::vec![
+            reload(word, 4, MACHINE_FP_REG),
+            indexed_load(4),
+            indexed_store_offset(4, 8),
+        ]);
+        relax_index_extends_in_block(&mut b, narrow);
+        assert!(matches!(
+            b.ops[0].kind,
+            MachineInstKind::Load {
+                width: MachineMemWidth::U32,
+                extension: MachineLoadExtension::ZeroExtend,
+                ..
+            }
+        ));
+        assert!(b.ops[1..]
+            .iter_mut()
+            .all(|inst| zero_extend_index(&mut inst.kind).is_none()));
+    }
+
+    #[test]
+    fn keeps_reloads_that_do_not_prove_an_i32_index() {
+        let narrow = plain_policy().with_narrow_i32_index_reloads();
+        let (word, i64) = (MachineStorageType::GpWord, MachineStorageType::GpI64);
+        let runtime_call = MachineInst {
+            kind: MachineInstKind::CallRuntime(MachineCallRuntime {
+                metadata: MachineConstId(0),
+            }),
+        };
+        for (config, ops) in [
+            // The flag is off.
+            (
+                plain_policy(),
+                collections::vec![reload(word, 4, MACHINE_FP_REG), indexed_load(4)],
+            ),
+            // An i64 slot, and a load that is not from the frame.
+            (
+                narrow,
+                collections::vec![reload(i64, 4, MACHINE_FP_REG), indexed_load(4)],
+            ),
+            (
+                narrow,
+                collections::vec![reload(word, 4, MachineReg(5)), indexed_load(4)],
+            ),
+            // A reload that never indexes memory may hold a reference.
+            (
+                narrow,
+                collections::vec![reload(word, 4, MACHINE_FP_REG), indexed_load(6)],
+            ),
+            // The register no longer holds the slot.
+            (
+                narrow,
+                collections::vec![
+                    reload(word, 4, MACHINE_FP_REG),
+                    reload(i64, 4, MACHINE_FP_REG),
+                    indexed_load(4),
+                ],
+            ),
+            (
+                narrow,
+                collections::vec![
+                    reload(word, 4, MACHINE_FP_REG),
+                    runtime_call,
+                    indexed_load(4)
+                ],
+            ),
+            // Too far back to look for.
+            (
+                narrow,
+                core::iter::once(reload(word, 4, MACHINE_FP_REG))
+                    .chain((0..MAX_INDEX_RELOAD_DISTANCE).map(|_| add32(6, 6)))
+                    .chain([indexed_load(4)])
+                    .collect(),
+            ),
+        ] {
+            let mut b = block(ops.clone());
+            relax_index_extends_in_block(&mut b, config);
+            assert_eq!(b.ops, ops);
+        }
+    }
+
     #[test]
     fn clean_regs_keep_inline_boundary_and_overflow_exact() {
         let mut clean = CleanRegs::default();
@@ -890,7 +1039,7 @@ mod tests {
     fn local_prepass_reports_when_all_obligations_are_resolved() {
         let mut b = block(collections::vec![add32(5, 5), indexed_load(5)]);
 
-        let needs_cfg = relax_index_extends_locally(&mut b, false);
+        let needs_cfg = relax_index_extends_locally(&mut b, false, plain_policy());
 
         assert!(!needs_cfg);
         assert_eq!(extend_of(&b, 1), MachineIndexExtend::None);
@@ -900,7 +1049,7 @@ mod tests {
     fn local_prepass_skips_block_without_index_obligations() {
         let mut b = block(collections::vec![add32(5, 5)]);
 
-        assert!(!relax_index_extends_locally(&mut b, false));
+        assert!(!relax_index_extends_locally(&mut b, false, plain_policy()));
         assert_eq!(b.ops.len(), 1);
     }
 
@@ -908,7 +1057,7 @@ mod tests {
     fn local_prepass_skips_cfg_for_nonparam_unknown_index() {
         let mut b = block(collections::vec![indexed_load(5)]);
 
-        let needs_cfg = relax_index_extends_locally(&mut b, false);
+        let needs_cfg = relax_index_extends_locally(&mut b, false, plain_policy());
 
         assert!(!needs_cfg);
         assert_eq!(extend_of(&b, 0), MachineIndexExtend::ZeroExtend32);
@@ -923,7 +1072,7 @@ mod tests {
             MachineTerminator::Return,
         );
 
-        let needs_cfg = relax_index_extends_locally(&mut entry, false);
+        let needs_cfg = relax_index_extends_locally(&mut entry, false, plain_policy());
         assert!(!needs_cfg);
         assert_eq!(extend_of(&entry, 0), MachineIndexExtend::ZeroExtend32);
 
@@ -941,7 +1090,7 @@ mod tests {
             MachineTerminator::Return,
         );
 
-        let needs_cfg = relax_index_extends_locally(&mut b, true);
+        let needs_cfg = relax_index_extends_locally(&mut b, true, plain_policy());
 
         assert!(!needs_cfg);
         assert_eq!(extend_of(&b, 1), MachineIndexExtend::ZeroExtend32);
@@ -991,7 +1140,7 @@ mod tests {
             ),
         ]);
 
-        let needs_cfg = relax_index_extends_locally(&mut p.blocks[1], true);
+        let needs_cfg = relax_index_extends_locally(&mut p.blocks[1], true, plain_policy());
         assert!(needs_cfg);
         assert_eq!(extend_of(&p.blocks[1], 1), MachineIndexExtend::None);
         assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::ZeroExtend32);
@@ -1021,7 +1170,7 @@ mod tests {
             ),
         ]);
 
-        let needs_cfg = relax_index_extends_locally(&mut p.blocks[1], true);
+        let needs_cfg = relax_index_extends_locally(&mut p.blocks[1], true, plain_policy());
         assert!(needs_cfg);
         assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::ZeroExtend32);
 
@@ -1454,7 +1603,7 @@ mod tests {
             indexed_store_offset(5, -8),
         ]);
 
-        relax_index_extends_with_policy(&mut b, true);
+        relax_index_extends_in_block(&mut b, arm64_policy());
         assert_eq!(extend_of(&b, 1), MachineIndexExtend::None);
         assert_eq!(extend_of(&b, 2), MachineIndexExtend::None);
         assert_eq!(extend_of(&b, 3), MachineIndexExtend::None);
@@ -1473,14 +1622,14 @@ mod tests {
                 add32(5, 5),
                 indexed_load_offset_width(5, 0, width),
             ]);
-            relax_index_extends_with_policy(&mut zero_offset, true);
+            relax_index_extends_in_block(&mut zero_offset, arm64_policy());
             assert_eq!(extend_of(&zero_offset, 1), MachineIndexExtend::ZeroExtend32);
 
             let mut nonzero_offset = block(collections::vec![
                 add32(5, 5),
                 indexed_load_offset_width(5, 1, width),
             ]);
-            relax_index_extends_with_policy(&mut nonzero_offset, true);
+            relax_index_extends_in_block(&mut nonzero_offset, arm64_policy());
             assert_eq!(extend_of(&nonzero_offset, 1), MachineIndexExtend::None);
         }
     }
@@ -1489,7 +1638,7 @@ mod tests {
     fn profitable_block_policy_skips_zero_offset_store_only_block() {
         let mut b = block(collections::vec![add32(5, 5), indexed_store_offset(5, 0),]);
 
-        relax_index_extends_with_policy(&mut b, true);
+        relax_index_extends_in_block(&mut b, arm64_policy());
         assert_eq!(extend_of(&b, 1), MachineIndexExtend::ZeroExtend32);
     }
 
@@ -1506,7 +1655,7 @@ mod tests {
                 add32(5, 5),
                 indexed_store_offset_width(5, max_imm12_offset, width),
             ]);
-            relax_index_extends_with_policy(&mut encodable, true);
+            relax_index_extends_in_block(&mut encodable, arm64_policy());
             assert_eq!(extend_of(&encodable, 1), MachineIndexExtend::ZeroExtend32);
 
             for unencodable_offset in [-bytes, max_imm12_offset + bytes] {
@@ -1514,7 +1663,7 @@ mod tests {
                     add32(5, 5),
                     indexed_store_offset_width(5, unencodable_offset, width),
                 ]);
-                relax_index_extends_with_policy(&mut unencodable, true);
+                relax_index_extends_in_block(&mut unencodable, arm64_policy());
                 assert_eq!(extend_of(&unencodable, 1), MachineIndexExtend::None);
             }
 
@@ -1523,7 +1672,7 @@ mod tests {
                     add32(5, 5),
                     indexed_store_offset_width(5, max_imm12_offset - 1, width),
                 ]);
-                relax_index_extends_with_policy(&mut misaligned, true);
+                relax_index_extends_in_block(&mut misaligned, arm64_policy());
                 assert_eq!(extend_of(&misaligned, 1), MachineIndexExtend::None);
             }
         }
@@ -1549,7 +1698,7 @@ mod tests {
             ),
         ]);
 
-        relax_index_extends_program_with_policy(&mut p, true);
+        relax_index_extends_in_program(&mut p, arm64_policy());
         assert_eq!(extend_of(&p.blocks[1], 0), MachineIndexExtend::None);
         assert_eq!(extend_of(&p.blocks[1], 1), MachineIndexExtend::None);
     }

@@ -189,3 +189,51 @@ fn narrow_equality_search_preserves_high_bits_branch_direction_and_traps() {
         }
     }
 }
+
+#[test]
+fn a_spilled_index_ignores_the_upper_half_of_a_wrapped_i64() {
+    // More values live across the call than there are registers, so the
+    // wrapped index goes through its frame slot before it addresses memory.
+    let locals: String = (0..24).map(|i| format!("(local $l{i} i32)")).collect();
+    let fill: String = (0..24)
+        .map(|i| format!("(local.set $l{i} (i32.add (local.get $seed) (i32.const {i})))"))
+        .collect();
+    let sum: String = (0..24)
+        .map(|i| format!("(local.set $s (i32.add (local.get $s) (local.get $l{i})))"))
+        .collect();
+    let wasm = wat::parse_str(format!(
+        r#"(module (memory 1)
+            (data (i32.const 64) "\2a\00\00\00\07\00\00\00")
+            (func $touch (param i32) (result i32)
+                (if (i32.eqz (local.get 0)) (then (return (i32.const 0))))
+                (call $touch (i32.sub (local.get 0) (i32.const 1))))
+            (func (export "run") (param $wide i64) (param $seed i32) (result i32 i32 i32 i64)
+                (local $index i32) (local $s i32) {locals}
+                (local.set $index (i32.wrap_i64 (local.get $wide)))
+                {fill}
+                (local.set $s (call $touch (i32.const 3)))
+                {sum}
+                (i32.load (local.get $index))
+                (i32.load offset=4 (local.get $index))
+                (local.get $s)
+                (local.get $wide)))"#
+    ))
+    .unwrap();
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+    for wide in [64, 0x7fff_ffff_0000_0040, -(1i64 << 32) + 64] {
+        assert_eq!(
+            instance
+                .invoke("run", &[Value::I64(wide), Value::I32(5)])
+                .unwrap()
+                .as_slice(),
+            &[
+                Value::I32(42),
+                Value::I32(7),
+                Value::I32(24 * 5 + 276),
+                Value::I64(wide),
+            ],
+            "{wide:#x}"
+        );
+    }
+}

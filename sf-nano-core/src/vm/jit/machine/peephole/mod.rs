@@ -220,10 +220,7 @@ pub(crate) fn optimize_block(ctx: &mut BlockOptCtx, block: &mut MachineBlock) {
         fuse_smull_sign_ext::fuse_smull_sign_ext(block, ctx.total_reg_count);
     }
     if ctx.config.gp32_defs_zero_extend && !ctx.defer_index_extend_relaxation {
-        relax_index_extends::relax_index_extends_with_policy(
-            block,
-            ctx.config.relax_index_extends_in_profitable_blocks_only,
-        );
+        relax_index_extends::relax_index_extends_in_block(block, ctx.config);
     }
 
     // Keep pass scheduling honest as transformation patterns evolve. Release
@@ -275,9 +272,9 @@ pub(crate) fn optimize_block(ctx: &mut BlockOptCtx, block: &mut MachineBlock) {
             );
         }
         if ctx.config.gp32_defs_zero_extend && !ctx.defer_index_extend_relaxation {
-            relax_index_extends::relax_index_extends_with_policy(
+            relax_index_extends::relax_index_extends_in_block(
                 &mut unconditional_oracle,
-                ctx.config.relax_index_extends_in_profitable_blocks_only,
+                ctx.config,
             );
         }
         assert_eq!(
@@ -350,10 +347,7 @@ pub(crate) fn optimize(program: &mut MachineProgram, config: BackendConfig) {
     // fold may have emitted new ZeroExtend32 forms, and clean block parameters
     // (including loop-carried values) can now use the direct indexed form.
     if config.gp32_defs_zero_extend {
-        relax_index_extends::relax_index_extends_program_with_policy(
-            program,
-            config.relax_index_extends_in_profitable_blocks_only,
-        );
+        relax_index_extends::relax_index_extends_in_program(program, config);
     }
     // After every pass that reads loop shape: a rotated latch no longer jumps
     // to its header. 32-bit targets keep the jump, since their 64-bit values
