@@ -601,7 +601,11 @@ impl Window {
 
     /// Spill bottom transients (and, if none remain, evict the highest-numbered
     /// resident cached local) until the alias-discounted live window plus the
-    /// resident cache plus `extra_gp`/`extra_fp` fits the dynamic-bank budget.
+    /// resident cache fits the dynamic-bank budget, with room for an op that
+    /// consumes `operand_count` operands and pushes `result_units`.
+    ///
+    /// Spilling may reach the op's own operands. Those are filled again before
+    /// the op, so its need is measured anew after every step.
     ///
     /// The planner's lightweight measure pass never clamps, but it also never
     /// drives the engine — every engine consumer wants the clamp.
@@ -612,10 +616,12 @@ impl Window {
         resident: &mut CellSet,
         cell_types: &[ValueType],
         budget: BankBudget,
-        extra: (usize, usize),
+        operand_count: u16,
+        result_units: (usize, usize),
     ) -> Result<(), WasmError> {
-        let (extra_gp, extra_fp) = extra;
         loop {
+            let (extra_gp, extra_fp) =
+                self.required_capacity(operand_count, result_units, budget.gp_unit_bytes, resident);
             let (gp_live, fp_live) = self.effective_live_units(resident, budget.gp_unit_bytes);
             let (gp_cache, fp_cache) =
                 count_cached_cell_budget_units(resident, cell_types, budget.gp_unit_bytes);
@@ -724,8 +730,15 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
             // Ensure capacity BEFORE filling (the fill must not be undone by a
             // subsequent spill), reserving room for the pushed results.
             let result_units = emit_result_budget_units(op, cell_types, push, budget.gp_unit_bytes);
-            let extra = window.required_capacity(pop, result_units, budget.gp_unit_bytes, resident);
-            window.ensure_capacity(driver, frame, resident, cell_types, budget, extra)?;
+            window.ensure_capacity(
+                driver,
+                frame,
+                resident,
+                cell_types,
+                budget,
+                pop,
+                result_units,
+            )?;
             window.fill(driver, frame, pop);
             // The pre-fill check accounts for both restored operands and the
             // result values the operation will push.  The generic trailing
@@ -748,7 +761,7 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
         }
         StructuralAction::ElsePlannerFill => {}
     }
-    window.ensure_capacity(driver, frame, resident, cell_types, budget, (0, 0))?;
+    window.ensure_capacity(driver, frame, resident, cell_types, budget, 0, (0, 0))?;
     Ok(())
 }
 
@@ -798,6 +811,7 @@ mod tests {
     use crate::vm::jit::middle::cell::{CellId, CellSet};
     use crate::vm::jit::middle::frame::{plan_frame_layout, FrameSlot};
     use crate::vm::jit::middle::ssa_ir::ir::SsaValue;
+    use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
     use crate::vm::jit::wasm::semantic_ir::SemanticOpKind;
 
     #[derive(Default)]
@@ -928,6 +942,42 @@ mod tests {
         );
         assert_eq!(window.spill_depth(), 0);
         assert_eq!(window.live_aliases(), &[None, None, Some(slot1)]);
+    }
+
+    #[test]
+    fn capacity_leaves_room_to_refill_operands_it_spilled() {
+        // Both operands alias resident cells, and the bank is full of residents.
+        let cells = [CellId(0), CellId(1), CellId(2)];
+        let mut resident = cells.into_iter().collect::<CellSet>();
+        let frame = plan_frame_layout(3, 2, 0);
+        let mut window = Window {
+            stack_height: 2,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::F64; 2],
+            live_types: collections::vec![ValueType::F64; 2],
+            live_aliases: collections::vec![Some(cells[0]), Some(cells[1])],
+        };
+        let budget = BankBudget {
+            gp_unit_bytes: 8,
+            gp_live_budget: 0,
+            fp_live_budget: 3,
+        };
+
+        apply_op_discipline(
+            &SemanticOpKind::Primitive(PrimitiveOpKind::F64Add),
+            &mut window,
+            &mut RecordingDriver::default(),
+            frame,
+            &mut resident,
+            &[ValueType::F64; 3],
+            budget,
+        )
+        .expect("primitive discipline");
+
+        let (_, live) = window.effective_live_units(&resident, 8);
+        let (_, cached) = super::count_cached_cell_budget_units(&resident, &[ValueType::F64; 3], 8);
+        assert_eq!(window.live_types().len(), 2);
+        assert!(live + cached <= 3, "{live} live and {cached} cached lanes");
     }
 
     #[test]

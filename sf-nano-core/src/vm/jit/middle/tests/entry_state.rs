@@ -108,8 +108,8 @@ fn block_open_keeps_structural_entry_stack_even_when_that_leaves_no_room_for_loc
 
 #[test]
 fn block_open_uses_per_bank_budget_so_gp_pressure_does_not_block_hot_fp_local() {
-    // The entry GP stack value is used meaningfully, so it really consumes the
-    // only GP dynamic unit. The hot local is F32 and should still be admitted
+    // The entry GP stack value and the constant added to it fill the GP bank.
+    // The hot local is F32 and should still be admitted
     // into the separate FP budget when that bank has its own spare headroom.
     let semantic = typed_program(
         collections::vec![ValueType::F32],
@@ -139,7 +139,7 @@ fn block_open_uses_per_bank_budget_so_gp_pressure_does_not_block_hot_fp_local() 
         ],
     );
 
-    let pipeline = plan_program(&semantic, 1, 3);
+    let pipeline = plan_program(&semantic, 2, 3);
     let block = block_for_semantic_index(&pipeline.cfg, 3);
     let slot0 = CellId(0);
     let block_open = pipeline.planner.block_open(block);
