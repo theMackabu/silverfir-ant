@@ -17,7 +17,7 @@ use crate::{
             budget::gp_value_budget_units,
             cell::CellId,
             cfg::{CfgBlock, CfgTerminator, SemanticCfg},
-            joint_plan::facts::BlockCellSummary,
+            joint_plan::facts::{BlockCellSummary, RowSpan},
         },
         jit::wasm::semantic_ir::{SemanticOpKind, SemanticProgram},
     },
@@ -253,7 +253,9 @@ impl SlotDp {
 /// The residency solver's output: per-block resident sets plus the
 /// function-scope preserved-class nomination the residency was priced with.
 pub(super) struct ResidencySolution {
-    pub block_residents: collections::Vec<collections::Vec<CellId>>,
+    /// Each block's resident row, as a span into `resident_arena`.
+    pub block_residents: collections::Vec<RowSpan>,
+    pub resident_arena: collections::Vec<CellId>,
     pub preferred_preserved: collections::Vec<bool>,
 }
 
@@ -272,7 +274,8 @@ pub(super) fn solve_public_cache_sets(
     let local_count = semantic.local_count as usize;
     if cfg.blocks.is_empty() || local_count == 0 {
         return ResidencySolution {
-            block_residents: collections::vec![collections::Vec::new(); cfg.blocks.len()],
+            block_residents: collections::vec![RowSpan::default(); cfg.blocks.len()],
+            resident_arena: collections::Vec::new(),
             preferred_preserved: collections::vec![false; local_count],
         };
     }
@@ -403,34 +406,42 @@ pub(super) fn solve_public_cache_sets(
             );
         }
     }
-    let mut block_residents: collections::Vec<collections::Vec<CellId>> = cfg
-        .blocks
+    let region_residents = selected
         .iter()
-        .enumerate()
-        .map(|(block_index, _)| {
-            let owner = regions.owner_by_block[block_index];
-            let mut slots = collections::Vec::new();
-            for (slot_index, is_selected) in selected[owner].iter().copied().enumerate() {
-                if is_selected {
-                    slots.push(CellId(slot_index as u16));
-                }
-            }
-            slots
+        .map(|cells| {
+            cells
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, is_selected)| is_selected.then_some(CellId(slot as u16)))
+                .collect::<collections::Vec<_>>()
         })
-        .collect();
-    for (envelope, raised) in envelopes.iter().zip(raised) {
-        if raised {
-            clamp_block_residents(
-                &mut block_residents,
-                &regions,
-                &benefit,
-                &cell_meta,
-                *envelope,
-            );
+        .collect::<collections::Vec<_>>();
+    let mut resident_arena = collections::Vec::new();
+    let mut block_residents = collections::Vec::with_capacity(cfg.blocks.len());
+    let mut row = collections::Vec::new();
+    for (block_index, &owner) in regions.owner_by_block.iter().enumerate() {
+        row.clear();
+        row.extend_from_slice(&region_residents[owner]);
+        for (envelope, raised) in envelopes.iter().zip(raised) {
+            if raised {
+                clamp_block_residents(
+                    &mut row,
+                    envelope.peaks[block_index],
+                    &benefit[owner],
+                    &cell_meta,
+                    *envelope,
+                );
+            }
         }
+        block_residents.push(RowSpan {
+            offset: resident_arena.len() as u32,
+            len: row.len() as u32,
+        });
+        resident_arena.extend_from_slice(&row);
     }
     ResidencySolution {
         block_residents,
+        resident_arena,
         preferred_preserved,
     }
 }
@@ -617,37 +628,34 @@ fn verify_raised_extras(
 /// whose peak exceeds their region's assumption shed their lowest-benefit
 /// residents locally. Edge repair materializes the reload on re-entry.
 fn clamp_block_residents(
-    residents: &mut [collections::Vec<CellId>],
-    regions: &RegionTree,
-    benefit: &[collections::Vec<f64>],
+    slots: &mut collections::Vec<CellId>,
+    block_peak: usize,
+    region_benefit: &[f64],
     cell_meta: &[CellMeta],
     envelope: BankEnvelope<'_>,
 ) {
-    for (block_index, slots) in residents.iter_mut().enumerate() {
-        let region_id = regions.owner_by_block[block_index];
-        let allowed = envelope.budget.saturating_sub(envelope.peaks[block_index]);
-        let in_bank = |cell: &CellId| cell_meta[cell.0 as usize].bank == envelope.bank;
-        let mut units: usize = slots
+    let allowed = envelope.budget.saturating_sub(block_peak);
+    let in_bank = |cell: &CellId| cell_meta[cell.0 as usize].bank == envelope.bank;
+    let mut units: usize = slots
+        .iter()
+        .filter(|cell| in_bank(cell))
+        .map(|cell| cell_meta[cell.0 as usize].units)
+        .sum();
+    while units > allowed {
+        let Some((drop_index, _)) = slots
             .iter()
-            .filter(|cell| in_bank(cell))
-            .map(|cell| cell_meta[cell.0 as usize].units)
-            .sum();
-        while units > allowed {
-            let Some((drop_index, _)) = slots
-                .iter()
-                .enumerate()
-                .filter(|(_, cell)| in_bank(cell))
-                .min_by(|a, b| {
-                    let va = benefit[region_id][a.1 .0 as usize];
-                    let vb = benefit[region_id][b.1 .0 as usize];
-                    va.partial_cmp(&vb).unwrap_or(core::cmp::Ordering::Equal)
-                })
-            else {
-                break;
-            };
-            units -= cell_meta[slots[drop_index].0 as usize].units;
-            slots.remove(drop_index);
-        }
+            .enumerate()
+            .filter(|(_, cell)| in_bank(cell))
+            .min_by(|a, b| {
+                let va = region_benefit[a.1 .0 as usize];
+                let vb = region_benefit[b.1 .0 as usize];
+                va.partial_cmp(&vb).unwrap_or(core::cmp::Ordering::Equal)
+            })
+        else {
+            break;
+        };
+        units -= cell_meta[slots[drop_index].0 as usize].units;
+        slots.remove(drop_index);
     }
 }
 
