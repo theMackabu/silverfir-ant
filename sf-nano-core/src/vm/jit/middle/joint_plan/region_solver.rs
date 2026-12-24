@@ -965,7 +965,9 @@ fn build_region_tree(
                 outer.push(current);
                 current = region_id;
             }
-            SemanticOpKind::Block { .. } | SemanticOpKind::If { .. } => outer.push(current),
+            SemanticOpKind::Block { .. }
+            | SemanticOpKind::If { .. }
+            | SemanticOpKind::TryTable { .. } => outer.push(current),
             SemanticOpKind::End => current = outer.pop().unwrap_or(current),
             _ => {}
         }
@@ -998,7 +1000,9 @@ fn region_anchor(semantic: &SemanticProgram, block: &CfgBlock) -> usize {
         .find(|&semantic_index| {
             !matches!(
                 semantic.ops[semantic_index].kind,
-                SemanticOpKind::Block { .. } | SemanticOpKind::Loop { .. }
+                SemanticOpKind::Block { .. }
+                    | SemanticOpKind::Loop { .. }
+                    | SemanticOpKind::TryTable { .. }
             )
         })
         .unwrap_or(block.range.start)
@@ -1244,6 +1248,50 @@ mod tests {
         let nominated =
             nominate_preserved(&meta, &benefit, &[64.0], nomination_config(6, 0), &params);
         assert_eq!(nominated, collections::vec![false]);
+    }
+
+    #[test]
+    fn try_table_scope_does_not_end_the_loop_around_it() {
+        use crate::vm::{
+            jit::middle::cfg::build_semantic_cfg,
+            jit::wasm::{common::SemanticTarget, semantic_ir::SemanticOp},
+        };
+
+        let semantic = SemanticProgram {
+            local_count: 1,
+            local_types: collections::vec![ValueType::I32],
+            ops: [
+                SemanticOpKind::Loop {
+                    params: 0,
+                    results: 0,
+                },
+                SemanticOpKind::TryTable {
+                    params: 0,
+                    results: 0,
+                    catches: collections::Vec::new(),
+                },
+                SemanticOpKind::End,
+                SemanticOpKind::LocalGet { idx: 0 },
+                SemanticOpKind::BrIf {
+                    stack_drop: 0,
+                    arity: 0,
+                    target: SemanticTarget::new(3),
+                },
+                SemanticOpKind::End,
+                SemanticOpKind::ReturnVoid,
+            ]
+            .into_iter()
+            .map(|kind| SemanticOp { kind })
+            .collect(),
+            ..SemanticProgram::default()
+        };
+        let cfg = build_semantic_cfg(&semantic);
+        let regions = build_region_tree(&semantic, &cfg, &Algorithm4Params::default());
+        let owner =
+            |op| regions.owner_by_block[cfg.block_for_semantic_index(op).unwrap().as_usize()];
+
+        assert_eq!(owner(3), 1, "after the try_table, still in the loop");
+        assert_eq!(owner(6), 0, "after the loop");
     }
 
     #[test]
