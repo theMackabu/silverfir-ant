@@ -50,12 +50,33 @@ impl BankEnvelope<'_> {
             .unwrap_or(0)
     }
 
-    fn peak_blocks(&self, node: &RegionNode, peak: usize) -> collections::Vec<usize> {
+    /// What holding `units` more units of `slot` costs in the region's blocks
+    /// that cannot host `need` resident units: the slot's own benefit there,
+    /// plus a spill and a reload around each of them.
+    fn tight_block_cost(
+        &self,
+        node: &RegionNode,
+        slot: usize,
+        units: usize,
+        need: usize,
+        block_local_summaries: &[BlockCellSummary],
+        block_weights: &[f64],
+        params: &Algorithm4Params,
+    ) -> f64 {
+        let crossings = 2.0 * units as f64 * params.edge_cost_scale;
         node.owned_blocks
             .iter()
-            .copied()
-            .filter(|&b| self.peaks[b] == peak)
-            .collect()
+            .filter(|&&block| self.peaks[block] + need > self.budget)
+            .map(|&block| {
+                let accesses: f64 = block_local_summaries[block]
+                    .slot_scores
+                    .iter()
+                    .filter(|score| score.slot.0 as usize == slot)
+                    .map(|score| f64::from(score.access_count))
+                    .sum();
+                block_weights[block] * (accesses + crossings)
+            })
+            .sum()
     }
 
     /// The first region the capacity raise considers. Loop regions start
@@ -460,9 +481,10 @@ pub(super) fn solve_public_cache_sets(
 /// lowest-value residents ONLY in the specific blocks whose transient
 /// peak cannot host them — the rewrite layer's edge repair reconciles
 /// the per-block difference. An extra resident is only worth admitting
-/// when its benefit outside the peak blocks exceeds the per-execution
-/// spill/reload crossings around them; the greedy accepts extras
-/// individually on that account.
+/// when its benefit outside the blocks too tight to host it exceeds the
+/// per-execution spill/reload crossings around them; the greedy accepts
+/// extras individually on that account. Each further extra finds more blocks
+/// too tight, so a few deep blocks do not hold back a region of shallow ones.
 ///
 /// Both banks take the same account over their loop regions, and the FP
 /// bank also over the function root (see `first_raised_region`): c-ray's
@@ -483,19 +505,8 @@ fn raise_starved_capacities(
         let node = &regions.nodes[region_id];
         let peak = envelope.region_peak(node);
         let capacity = envelope.budget.saturating_sub(peak);
-        let peak_blocks = envelope.peak_blocks(node, peak);
-        if peak_blocks.is_empty() || peak_blocks.len() == node.owned_blocks.len() {
-            continue;
-        }
-        let second_peak = node
-            .owned_blocks
-            .iter()
-            .map(|&b| envelope.peaks[b])
-            .filter(|&p| p < peak)
-            .max()
-            .unwrap_or(0);
-        let new_capacity = envelope.budget.saturating_sub(second_peak);
-        if new_capacity <= capacity {
+        // Every block as deep as the worst one: any extra is tight everywhere.
+        if node.owned_blocks.iter().all(|&b| envelope.peaks[b] == peak) {
             continue;
         }
         let is_candidate = |slot: usize, value: f64| {
@@ -522,32 +533,29 @@ fn raise_starved_capacities(
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
         // Walk candidates in benefit order past the current capacity and
         // admit each extra only if it pays for its own crossings.
-        let crossing_weight: f64 = peak_blocks.iter().map(|&b| block_weights[b]).sum();
         let mut units_used = 0usize;
         let mut accepted_units = 0usize;
         for &(slot, value) in &ranked {
             let units = cell_meta[slot].units;
-            if units_used + units <= capacity {
-                units_used += units;
+            let need = units_used + units;
+            if need <= capacity {
+                units_used = need;
                 continue;
             }
-            if units_used + units > new_capacity {
+            if need > envelope.budget {
                 continue;
             }
-            let benefit_in_peaks: f64 = peak_blocks
-                .iter()
-                .map(|&b| {
-                    block_local_summaries[b]
-                        .slot_scores
-                        .iter()
-                        .filter(|score| score.slot.0 as usize == slot)
-                        .map(|score| block_weights[b] * f64::from(score.access_count))
-                        .sum::<f64>()
-                })
-                .sum();
-            let crossings = 2.0 * crossing_weight * units as f64 * params.edge_cost_scale;
-            if value - benefit_in_peaks > crossings {
-                units_used += units;
+            let cost = envelope.tight_block_cost(
+                node,
+                slot,
+                units,
+                need,
+                block_local_summaries,
+                block_weights,
+                params,
+            );
+            if value > cost {
+                units_used = need;
                 accepted_units += units;
             }
         }
@@ -561,12 +569,12 @@ fn raise_starved_capacities(
 
 /// Deselect raised extras that the solved plan cannot afford.
 ///
-/// The DP prices call taxes but not the peak-block crossings a raised
+/// The DP prices call taxes but not the tight-block crossings a raised
 /// capacity implies, so it can admit a different extra than the raise
 /// account evaluated. With the final selection known, the check is
 /// exact: in every region whose selected units of the bank overflow some
 /// owned block's envelope, the overflow set (lowest-benefit selected
-/// slots) must each pay for their peak-block crossings; those that
+/// slots) must each pay for their tight-block crossings; those that
 /// cannot are deselected region-wide (spectralnorm measured -3.2%
 /// without this).
 fn verify_raised_extras(
@@ -594,31 +602,26 @@ fn verify_raised_extras(
         if total_units <= room {
             continue;
         }
-        let peak_blocks = envelope.peak_blocks(node, peak);
-        let crossing_weight: f64 = peak_blocks.iter().map(|&b| block_weights[b]).sum();
         chosen.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal));
-        let mut overflow = total_units.saturating_sub(room);
+        let mut need = total_units;
         for &(slot, value) in &chosen {
-            if overflow == 0 {
+            if need <= room {
                 break;
             }
             let units = cell_meta[slot].units;
-            let benefit_in_peaks: f64 = peak_blocks
-                .iter()
-                .map(|&b| {
-                    block_local_summaries[b]
-                        .slot_scores
-                        .iter()
-                        .filter(|score| score.slot.0 as usize == slot)
-                        .map(|score| block_weights[b] * f64::from(score.access_count))
-                        .sum::<f64>()
-                })
-                .sum();
-            let crossings = 2.0 * crossing_weight * units as f64 * params.edge_cost_scale;
-            if value - benefit_in_peaks <= crossings {
+            let cost = envelope.tight_block_cost(
+                node,
+                slot,
+                units,
+                need,
+                block_local_summaries,
+                block_weights,
+                params,
+            );
+            if value <= cost {
                 selected[region_id][slot] = false;
             }
-            overflow = overflow.saturating_sub(units);
+            need = need.saturating_sub(units);
         }
     }
 }
@@ -1113,6 +1116,7 @@ fn compute_block_call_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::jit::middle::joint_plan::facts::CellScore;
 
     #[test]
     fn feasible_extraction_backtracks_the_best_capacity_choice() {
@@ -1182,6 +1186,68 @@ mod tests {
         assert!(
             selected.iter().all(|region| region[2] && !region[1]),
             "the one-slot plan should carry the higher-value local2, not reconstruct the weaker local1; selected={selected:?}"
+        );
+    }
+
+    #[test]
+    fn raise_looks_past_every_deep_block_that_pays() {
+        // Twenty shallow blocks, and one block at each of two deeper levels.
+        let mut peaks = collections::vec![1usize; 22];
+        peaks[20] = 5;
+        peaks[21] = 6;
+        let mut regions = RegionTree {
+            nodes: collections::vec![
+                RegionNode::default(),
+                RegionNode {
+                    owned_blocks: (0..22).collect(),
+                    gp_capacity: 2,
+                    ..RegionNode::default()
+                },
+            ],
+            owner_by_block: collections::vec![1; 22],
+        };
+        let meta = collections::vec![
+            CellMeta {
+                bank: Bank::Gp,
+                units: 1,
+                is_ref: false,
+            };
+            5
+        ];
+        // Four cells read in each shallow block, and one read only once.
+        let summary = |cells: core::ops::Range<u16>| BlockCellSummary {
+            slot_scores: cells
+                .map(|cell| CellScore {
+                    slot: CellId(cell),
+                    access_count: 1,
+                })
+                .collect(),
+        };
+        let mut summaries = collections::vec![summary(0..4); 20];
+        summaries[0] = summary(0..5);
+        summaries.resize(22, BlockCellSummary::default());
+        let benefit = collections::vec![
+            collections::vec![0.0; 5],
+            collections::vec![20.0, 20.0, 20.0, 20.0, 1.0],
+        ];
+        let envelope = BankEnvelope {
+            bank: Bank::Gp,
+            peaks: &peaks,
+            budget: 8,
+        };
+
+        assert!(raise_starved_capacities(
+            &mut regions,
+            &meta,
+            &benefit,
+            &summaries,
+            &[1.0; 22],
+            envelope,
+            &Algorithm4Params::default(),
+        ));
+        assert_eq!(
+            regions.nodes[1].gp_capacity, 4,
+            "both deep blocks are passed for cells that pay, not for the fifth"
         );
     }
 
