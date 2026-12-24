@@ -2380,7 +2380,7 @@ impl<'a, 'b> OpcodeHandler for SemanticDecodeHandler<'a, 'b> {
         &mut self,
         stream: &mut OpStream<'x, 'y, 'z>,
     ) -> Result<(), WasmError> {
-        while let Some(decoded) = stream.next()? {
+        while let Some(decoded) = stream.next_inlined()? {
             self.cx.dispatch(decoded.wasm_op, &decoded.imm)?;
         }
         Ok(())

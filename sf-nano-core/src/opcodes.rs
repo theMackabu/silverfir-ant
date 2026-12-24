@@ -20,7 +20,7 @@ macro_rules! define_opcodes {
             /// went into writing that return slot. An `Option` of a
             /// repr-backed enum stays in a register; `TryFrom` below adds
             /// the error for the paths that want one.
-            #[inline]
+            #[inline(always)]
             pub(crate) fn from_repr(value: $type) -> Option<Self> {
                 match value {
                     $($value => Some(Self::$name),)*

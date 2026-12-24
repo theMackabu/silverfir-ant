@@ -230,7 +230,7 @@ impl<'a> OpcodeHandler for FunctionValidator<'a> {
         &mut self,
         stream: &mut OpStream<'x, 'y, 'z>,
     ) -> Result<(), WasmError> {
-        while let Some(decoded) = stream.next()? {
+        while let Some(decoded) = stream.next_inlined()? {
             match decoded.wasm_op {
                 WasmOpcode::OP(op) => self.on_op(op, &decoded.imm)?,
                 WasmOpcode::FC(op) => self.on_op_fc(op, &decoded.imm)?,

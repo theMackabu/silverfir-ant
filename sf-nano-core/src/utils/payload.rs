@@ -47,6 +47,17 @@ impl<'a> Payload<'a> {
         self.position
     }
 
+    /// Out of line, so that the readers stay small where they are expanded.
+    #[inline(never)]
+    fn read_long_leb128<T>(
+        &mut self,
+        read: fn(&[u8]) -> Result<(T, usize), leb128::ReadError>,
+    ) -> Result<T, PayloadError> {
+        let (value, consumed) = read(&self.data[self.position..])?;
+        self.position += consumed;
+        Ok(value)
+    }
+
     /// Consume a LEB128 value of a single byte, as nearly all in real code are.
     #[inline]
     fn read_short_leb128(&mut self) -> Option<u8> {
@@ -58,46 +69,38 @@ impl<'a> Payload<'a> {
         Some(byte)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_leb128_u32(&mut self) -> Result<u32, PayloadError> {
         if let Some(byte) = self.read_short_leb128() {
             return Ok(u32::from(byte));
         }
-        let (value, consumed) = leb128::read_leb128_u32(&self.data[self.position..])?;
-        self.position += consumed;
-        Ok(value)
+        self.read_long_leb128(leb128::read_leb128_u32)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_leb128_i32(&mut self) -> Result<i32, PayloadError> {
         if let Some(byte) = self.read_short_leb128() {
             // Bit 6 is the sign.
             return Ok(i32::from((byte << 1) as i8 >> 1));
         }
-        let (value, consumed) = leb128::read_leb128_i32(&self.data[self.position..])?;
-        self.position += consumed;
-        Ok(value)
+        self.read_long_leb128(leb128::read_leb128_i32)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_leb128_i64(&mut self) -> Result<i64, PayloadError> {
         if let Some(byte) = self.read_short_leb128() {
             // Bit 6 is the sign.
             return Ok(i64::from((byte << 1) as i8 >> 1));
         }
-        let (value, consumed) = leb128::read_leb128_i64(&self.data[self.position..])?;
-        self.position += consumed;
-        Ok(value)
+        self.read_long_leb128(leb128::read_leb128_i64)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read_leb128_u64(&mut self) -> Result<u64, PayloadError> {
         if let Some(byte) = self.read_short_leb128() {
             return Ok(u64::from(byte));
         }
-        let (value, consumed) = leb128::read_leb128_u64(&self.data[self.position..])?;
-        self.position += consumed;
-        Ok(value)
+        self.read_long_leb128(leb128::read_leb128_u64)
     }
 
     #[inline]
