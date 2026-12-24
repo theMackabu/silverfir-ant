@@ -844,7 +844,8 @@ impl PinCensus {
                     slot.rdom |= 1;
                 }
             }
-            if c_d && ins.c < n {
+            let fused = ins.flags & FLAG_FUSED != 0;
+            if c_d && !fused && ins.c < n {
                 let slot = &mut self.slots[ins.c as usize];
                 slot.count += 1;
                 if result_is_float(ins.op) {
@@ -875,10 +876,17 @@ impl PinCensus {
                     slot.rdom |= 1;
                 }
             }
-            if ins.op == Op::Select {
+            if ins.op == Op::Select || (c_d && fused) {
+                // The destination shares `c` with another slot.
                 let dslot = ins.c & 0xffff_ffff;
                 if dslot < n {
-                    self.slots[dslot as usize].wdom |= 1;
+                    let slot = &mut self.slots[dslot as usize];
+                    if result_is_float(ins.op) {
+                        slot.wdom |= 2;
+                        slot.f32dom |= result_is_f32(ins.op);
+                    } else {
+                        slot.wdom |= 1;
+                    }
                 }
             }
             if ins.op == Op::MovPair {
