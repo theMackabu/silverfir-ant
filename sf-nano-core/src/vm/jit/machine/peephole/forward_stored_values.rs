@@ -19,7 +19,7 @@ use crate::vm::jit::machine::machine_ir::{
 
 use super::helpers::{
     inst_defines, inst_uses_value, kill_tracked_stores_by_reg, retain_mut_in,
-    rewrite_move_storage_type, store_may_alias, unknown_store_may_alias,
+    rewrite_move_storage_type, written_memory, WrittenMemory,
 };
 use super::TrackedStore;
 
@@ -110,6 +110,10 @@ pub(super) fn track_store_effects(
     kind: &MachineInstKind,
     tracked: &mut collections::Vec<TrackedStore>,
 ) {
+    match written_memory(kind) {
+        WrittenMemory::Nothing => {}
+        written => tracked.retain(|entry| !written.may_change(entry.addr, entry.width)),
+    }
     match kind {
         MachineInstKind::Store {
             ty,
@@ -117,7 +121,6 @@ pub(super) fn track_store_effects(
             width,
             src,
         } => {
-            tracked.retain(|entry| !store_may_alias(entry.addr, entry.width, *addr, *width));
             if is_forwardable_width(*width) {
                 tracked.push(TrackedStore {
                     addr: *addr,
@@ -126,39 +129,6 @@ pub(super) fn track_store_effects(
                     width: *width,
                 });
             }
-        }
-        MachineInstKind::IndexedStore { .. }
-        | MachineInstKind::MemoryFill { .. }
-        | MachineInstKind::MemoryCopy { .. }
-        | MachineInstKind::MemoryInit { .. }
-        | MachineInstKind::TableFill { .. }
-        | MachineInstKind::TableCopy { .. }
-        | MachineInstKind::TableInit { .. }
-        | MachineInstKind::TableGrow { .. } => {
-            tracked.retain(|entry| !unknown_store_may_alias(entry.addr.base));
-        }
-        MachineInstKind::CallRuntime(_)
-        | MachineInstKind::RefFunc { .. }
-        | MachineInstKind::RefAsNonNull { .. }
-        | MachineInstKind::RefAbsolutize { .. }
-        | MachineInstKind::RefEq { .. }
-        | MachineInstKind::RefI31 { .. }
-        | MachineInstKind::I31GetS { .. }
-        | MachineInstKind::I31GetU { .. }
-        | MachineInstKind::AnyConvertExtern { .. }
-        | MachineInstKind::ExternConvertAny { .. }
-        | MachineInstKind::RefTest { .. }
-        | MachineInstKind::RefCast { .. }
-        | MachineInstKind::StructNew { .. }
-        | MachineInstKind::StructNewDefault { .. }
-        | MachineInstKind::StructGet { .. }
-        | MachineInstKind::StructSet { .. }
-        | MachineInstKind::ArrayNew { .. }
-        | MachineInstKind::ArrayNewDefault { .. }
-        | MachineInstKind::ArrayGet { .. }
-        | MachineInstKind::ArraySet { .. }
-        | MachineInstKind::ArrayLen { .. } => {
-            tracked.clear();
         }
         _ => {}
     }

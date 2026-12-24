@@ -11,8 +11,8 @@ use crate::vm::jit::machine::machine_ir::{
 };
 
 use super::helpers::{
-    kill_tracked_loads_by_reg, retain_mut_in, rewrite_move_storage_type, store_may_alias,
-    unknown_store_may_alias,
+    kill_tracked_loads_by_reg, retain_mut_in, rewrite_move_storage_type, written_memory,
+    WrittenMemory,
 };
 use super::TrackedLoad;
 
@@ -88,50 +88,10 @@ pub(super) fn reuse_loaded_values(
                     }
                 }
             }
-            MachineInstKind::Store { addr, width, .. } => {
-                tracked.retain(|entry| !store_may_alias(entry.addr, entry.width, *addr, *width));
-            }
-            MachineInstKind::IndexedStore { .. }
-            | MachineInstKind::MemoryFill { .. }
-            | MachineInstKind::MemoryCopy { .. }
-            | MachineInstKind::MemoryInit { .. }
-            | MachineInstKind::TableFill { .. }
-            | MachineInstKind::TableCopy { .. }
-            | MachineInstKind::TableInit { .. } => {
-                tracked.retain(|entry| !unknown_store_may_alias(entry.addr.base));
-            }
-            // Growing moves a memory or table and rewrites the views of it that
-            // the runtime context holds.
-            MachineInstKind::MemoryGrow { .. }
-            | MachineInstKind::TableGrow { .. }
-            | MachineInstKind::CallRuntime(_)
-            | MachineInstKind::RefFunc { .. }
-            | MachineInstKind::RefAsNonNull { .. }
-            | MachineInstKind::RefAbsolutize { .. }
-            | MachineInstKind::RefEq { .. }
-            | MachineInstKind::RefI31 { .. }
-            | MachineInstKind::I31GetS { .. }
-            | MachineInstKind::I31GetU { .. }
-            | MachineInstKind::AnyConvertExtern { .. }
-            | MachineInstKind::ExternConvertAny { .. }
-            | MachineInstKind::RefTest { .. }
-            | MachineInstKind::RefCast { .. }
-            | MachineInstKind::StructNew { .. }
-            | MachineInstKind::StructNewDefault { .. }
-            | MachineInstKind::StructGet { .. }
-            | MachineInstKind::StructSet { .. }
-            | MachineInstKind::ArrayNew { .. }
-            | MachineInstKind::ArrayNewDefault { .. }
-            | MachineInstKind::ArrayNewFixed { .. }
-            | MachineInstKind::ArrayNewData { .. }
-            | MachineInstKind::ArrayNewElem { .. }
-            | MachineInstKind::ArrayGet { .. }
-            | MachineInstKind::ArraySet { .. }
-            | MachineInstKind::ArrayLen { .. }
-            | MachineInstKind::EhAllocExnRef { .. } => {
-                tracked.clear();
-            }
-            _ => {}
+            kind => match written_memory(kind) {
+                WrittenMemory::Nothing => {}
+                written => tracked.retain(|entry| !written.may_change(entry.addr, entry.width)),
+            },
         }
 
         if keep_inst {

@@ -719,7 +719,7 @@ pub(super) fn addrs_overlap(
     lhs_addr: MachineAddr,
     lhs_width: MachineMemWidth,
     rhs_addr: MachineAddr,
-    rhs_width: MachineMemWidth,
+    rhs_bytes: u32,
 ) -> bool {
     if lhs_addr.base != rhs_addr.base {
         return false;
@@ -728,7 +728,7 @@ pub(super) fn addrs_overlap(
     let lhs_start = i64::from(lhs_addr.offset);
     let lhs_end = lhs_start + i64::from(lhs_width.bytes());
     let rhs_start = i64::from(rhs_addr.offset);
-    let rhs_end = rhs_start + i64::from(rhs_width.bytes());
+    let rhs_end = rhs_start + i64::from(rhs_bytes);
 
     lhs_start < rhs_end && rhs_start < lhs_end
 }
@@ -737,6 +737,136 @@ pub(super) fn addrs_overlap(
 /// (linear memory, table) can never write: the frame and the runtime context.
 fn is_runtime_owned_base(base: MachineReg) -> bool {
     base == MACHINE_FP_REG || base == MACHINE_CTX_REG
+}
+
+/// Memory an instruction may write, apart from the registers it defines.
+#[derive(Clone, Copy)]
+pub(super) enum WrittenMemory {
+    Nothing,
+    Range {
+        addr: MachineAddr,
+        bytes: u32,
+    },
+    /// Some address outside the frame and the runtime context.
+    Guest,
+    Anything,
+}
+
+impl WrittenMemory {
+    /// Whether the write may change the value at `addr`.
+    pub(super) fn may_change(self, addr: MachineAddr, width: MachineMemWidth) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Range {
+                addr: written,
+                bytes,
+            } => write_may_alias(addr, width, written, bytes),
+            Self::Guest => unknown_store_may_alias(addr.base),
+            Self::Anything => true,
+        }
+    }
+}
+
+/// What `kind` may write. There is no default arm: a new instruction has to be
+/// put in one of these groups before a pass keeps a value across it.
+pub(super) fn written_memory(kind: &MachineInstKind) -> WrittenMemory {
+    match kind {
+        MachineInstKind::Move { .. }
+        | MachineInstKind::FloatConst { .. }
+        | MachineInstKind::Load { .. }
+        | MachineInstKind::IndexedLoad { .. }
+        | MachineInstKind::IntUnary { .. }
+        | MachineInstKind::IntBinary { .. }
+        | MachineInstKind::Int64PairBinary { .. }
+        | MachineInstKind::Int64PairDivRem { .. }
+        | MachineInstKind::Int64PairUnary { .. }
+        | MachineInstKind::Int64PairShift { .. }
+        | MachineInstKind::Int64MulFromSignExt32 { .. }
+        | MachineInstKind::IntCompare { .. }
+        | MachineInstKind::BitfieldExtractU { .. }
+        | MachineInstKind::IntBinaryShifted { .. }
+        | MachineInstKind::TestBits { .. }
+        | MachineInstKind::Int64PairCompare { .. }
+        | MachineInstKind::ConvertI64PairToFloat { .. }
+        | MachineInstKind::ConvertFloatToI64Pair { .. }
+        | MachineInstKind::ReinterpretF64ToI64Pair { .. }
+        | MachineInstKind::ReinterpretI64PairToF64 { .. }
+        | MachineInstKind::FloatUnary { .. }
+        | MachineInstKind::FloatBinary { .. }
+        | MachineInstKind::FloatCompare { .. }
+        | MachineInstKind::Convert { .. }
+        | MachineInstKind::Select { .. }
+        | MachineInstKind::TrapIf { .. } => WrittenMemory::Nothing,
+        #[cfg(sf_has_simd)]
+        MachineInstKind::V128Const { .. }
+        | MachineInstKind::V128FromRaw { .. }
+        | MachineInstKind::V128ToRaw { .. }
+        | MachineInstKind::SimdUnary { .. }
+        | MachineInstKind::SimdBinary { .. }
+        | MachineInstKind::SimdTernary { .. }
+        | MachineInstKind::SimdShift { .. }
+        | MachineInstKind::SimdExtractLane { .. }
+        | MachineInstKind::SimdReplaceLane { .. }
+        | MachineInstKind::SimdShuffle { .. }
+        | MachineInstKind::SimdLoad { .. }
+        | MachineInstKind::SimdLoadLane { .. } => WrittenMemory::Nothing,
+        MachineInstKind::Store { addr, width, .. } => WrittenMemory::Range {
+            addr: *addr,
+            bytes: width.bytes(),
+        },
+        // A lane store writes less; its opcode would say how much.
+        #[cfg(sf_has_simd)]
+        MachineInstKind::SimdStore { addr, .. } | MachineInstKind::SimdStoreLane { addr, .. } => {
+            WrittenMemory::Range {
+                addr: *addr,
+                bytes: 16,
+            }
+        }
+        MachineInstKind::IndexedStore { .. }
+        | MachineInstKind::MemoryFill { .. }
+        | MachineInstKind::MemoryCopy { .. }
+        | MachineInstKind::MemoryInit { .. }
+        | MachineInstKind::TableFill { .. }
+        | MachineInstKind::TableCopy { .. }
+        | MachineInstKind::TableInit { .. } => WrittenMemory::Guest,
+        // Growing also moves a memory or table and rewrites the views of it
+        // that the runtime context holds.
+        MachineInstKind::CallRuntime(_)
+        | MachineInstKind::EhThrow { .. }
+        | MachineInstKind::EhThrowRef { .. }
+        | MachineInstKind::EhAllocExnRef { .. }
+        | MachineInstKind::MemoryGrow { .. }
+        | MachineInstKind::DataDrop { .. }
+        | MachineInstKind::TableGrow { .. }
+        | MachineInstKind::ElemDrop { .. }
+        | MachineInstKind::RefFunc { .. }
+        | MachineInstKind::RefAbsolutize { .. }
+        | MachineInstKind::RefAsNonNull { .. }
+        | MachineInstKind::RefEq { .. }
+        | MachineInstKind::RefI31 { .. }
+        | MachineInstKind::I31GetS { .. }
+        | MachineInstKind::I31GetU { .. }
+        | MachineInstKind::AnyConvertExtern { .. }
+        | MachineInstKind::ExternConvertAny { .. }
+        | MachineInstKind::RefTest { .. }
+        | MachineInstKind::RefCast { .. }
+        | MachineInstKind::StructNew { .. }
+        | MachineInstKind::StructNewDefault { .. }
+        | MachineInstKind::StructGet { .. }
+        | MachineInstKind::StructSet { .. }
+        | MachineInstKind::ArrayNew { .. }
+        | MachineInstKind::ArrayNewDefault { .. }
+        | MachineInstKind::ArrayNewFixed { .. }
+        | MachineInstKind::ArrayNewData { .. }
+        | MachineInstKind::ArrayNewElem { .. }
+        | MachineInstKind::ArrayGet { .. }
+        | MachineInstKind::ArraySet { .. }
+        | MachineInstKind::ArrayFill { .. }
+        | MachineInstKind::ArrayCopy { .. }
+        | MachineInstKind::ArrayInitData { .. }
+        | MachineInstKind::ArrayInitElem { .. }
+        | MachineInstKind::ArrayLen { .. } => WrittenMemory::Anything,
+    }
 }
 
 /// Conservative may-alias between a tracked entry and a plain `Store`.
@@ -751,8 +881,17 @@ pub(super) fn store_may_alias(
     store_addr: MachineAddr,
     store_width: MachineMemWidth,
 ) -> bool {
+    write_may_alias(entry_addr, entry_width, store_addr, store_width.bytes())
+}
+
+fn write_may_alias(
+    entry_addr: MachineAddr,
+    entry_width: MachineMemWidth,
+    store_addr: MachineAddr,
+    store_bytes: u32,
+) -> bool {
     if entry_addr.base == store_addr.base {
-        return addrs_overlap(entry_addr, entry_width, store_addr, store_width);
+        return addrs_overlap(entry_addr, entry_width, store_addr, store_bytes);
     }
     !is_runtime_owned_base(entry_addr.base) && !is_runtime_owned_base(store_addr.base)
 }
