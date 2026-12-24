@@ -17,6 +17,16 @@ use super::{
     lower_regalloc::{canonical_cached_cell_mem_width, machine_block_params_for_value},
 };
 
+/// What becomes of the live caches at a compiled local call.
+#[derive(Default)]
+pub(super) struct CachedCellsAtCall {
+    /// Registers of the caches that stay in their lanes.
+    pub success_args: crate::collections::Vec<MachineValue>,
+    pub continuation_params: crate::collections::Vec<MachineBlockParam>,
+    /// Caches to load again where the call returns.
+    pub reload: crate::collections::Vec<usize>,
+}
+
 impl<'a> BlockLowerContext<'a> {
     /// Save only cached locals that have been written since the last save.
     pub(super) fn emit_save_dirty_cached_cells(&mut self) -> Result<(), WasmError> {
@@ -38,25 +48,18 @@ impl<'a> BlockLowerContext<'a> {
     }
 
     /// Prepare cached locals for a compiled local call. The plan nominates
-    /// non-ref caches to survive the call; a nominated cache holding a value
-    /// must sit in preserved dynamic regs here — the nomination clamp equals
-    /// the bank's preserved-lane count and lane assignment places
-    /// preference-first, so a volatile lane at this point means the plan
-    /// contract was broken upstream and is a hard error. Dirty carried caches
-    /// are published once before the call so the frame is authoritative at
-    /// the safepoint, then continue in the preserved lane on the success
-    /// edge.
+    /// non-ref caches to survive the call. One in a preserved lane continues
+    /// there on the success edge; a dirty one is published first, so the frame
+    /// is authoritative at the safepoint.
+    ///
+    /// Lane assignment places nominated caches in preserved lanes first, but
+    /// short-lived values may have filled those lanes when the cache was
+    /// loaded. A nominated cache in a volatile lane is dropped here and must be
+    /// loaded again after the call.
     pub(super) fn prepare_cached_cells_for_local_call(
         &mut self,
-    ) -> Result<
-        (
-            crate::collections::Vec<MachineValue>,
-            crate::collections::Vec<MachineBlockParam>,
-        ),
-        WasmError,
-    > {
-        let mut success_args = crate::collections::Vec::new();
-        let mut continuation_params = crate::collections::Vec::new();
+    ) -> Result<CachedCellsAtCall, WasmError> {
+        let mut at_call = CachedCellsAtCall::default();
 
         for index in 0..self.cached_cells().len() {
             if !self.is_cache_live(index) {
@@ -65,19 +68,22 @@ impl<'a> BlockLowerContext<'a> {
             let cached = self.bound_cached_cell(index).ok_or_else(|| {
                 WasmError::internal("cached local binding missing during local-call cache prep")
             })?;
-            if self.plan_carries_cached_cell_across_local_call(index, &cached) {
-                if !self.cached_cell_regs_are_preserved(&cached) {
-                    return Err(WasmError::internal(
-                        "preserved-nominated cache sits in a volatile lane at a survivable call",
-                    ));
-                }
+            let survives = self.plan_carries_cached_cell_across_local_call(index, &cached);
+            if survives && self.cached_cell_regs_are_preserved(&cached) {
                 if self.is_cache_dirty(index) {
                     self.emit_save_bound_cached_cell(&cached)?;
                     self.set_cache_dirty(index, false);
                 }
-                success_args.extend(cached_cell_success_args(&cached));
-                continuation_params.extend(cached_cell_continuation_params(&cached));
+                at_call
+                    .success_args
+                    .extend(cached_cell_success_args(&cached));
+                at_call
+                    .continuation_params
+                    .extend(cached_cell_continuation_params(&cached));
                 continue;
+            }
+            if survives {
+                at_call.reload.push(index);
             }
             if self.is_cache_dirty(index) {
                 self.emit_save_bound_cached_cell(&cached)?;
@@ -88,7 +94,16 @@ impl<'a> BlockLowerContext<'a> {
             self.clear_cache_binding(index);
         }
 
-        Ok((success_args, continuation_params))
+        Ok(at_call)
+    }
+
+    /// Loads the caches a call dropped although the plan keeps them resident.
+    pub(super) fn reload_cached_cells(&mut self, indices: &[usize]) -> Result<(), WasmError> {
+        for &index in indices {
+            let cached = self.cached_cells()[index];
+            self.ensure_cached_cell_loaded(cached.cell, index, cached.ty)?;
+        }
+        Ok(())
     }
 
     pub(super) fn emit_drop_cached_cell(&mut self, index: usize) -> Result<(), WasmError> {

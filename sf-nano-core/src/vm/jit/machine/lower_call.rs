@@ -31,6 +31,14 @@ use super::{
     lower_regalloc::{canonical_value_mem_width_for_value, lir_value_storage_type},
 };
 
+/// A lowered direct call to a compiled local function.
+pub(super) struct LoweredCall {
+    pub terminator: MachineTerminator,
+    pub continuation_params: collections::Vec<MachineBlockParam>,
+    /// Caches to load again at the start of the continuation.
+    pub reload: collections::Vec<usize>,
+}
+
 impl<'a> BlockLowerContext<'a> {
     pub(super) fn lower_call_internal(
         &mut self,
@@ -39,7 +47,7 @@ impl<'a> BlockLowerContext<'a> {
         results: FrameSpan,
         live_result: Option<SsaValue>,
         continuation: MachineBlockId,
-    ) -> Result<(MachineTerminator, collections::Vec<MachineBlockParam>), WasmError> {
+    ) -> Result<LoweredCall, WasmError> {
         self.publish_register_params_to_frame()?;
         let arg_span = args.frame_span();
         let callee_id = MachineFuncId(callee);
@@ -105,8 +113,7 @@ impl<'a> BlockLowerContext<'a> {
         self.ensure_no_live_values(
             "prepared SSA-IR call reached native lowering with live linear SSA values; values must be published before the call",
         )?;
-        let (cache_success_args, cache_continuation_params) =
-            self.prepare_cached_cells_for_local_call()?;
+        let caches = self.prepare_cached_cells_for_local_call()?;
 
         // Note: zero-init of the callee's non-param locals is performed by
         // the callee itself at function entry, only for slots flagged by the
@@ -115,11 +122,11 @@ impl<'a> BlockLowerContext<'a> {
 
         let (results, mut success_args, mut continuation_params) =
             self.call_result_placement(&return_abi, results, live_result)?;
-        success_args.extend(cache_success_args);
-        continuation_params.extend(cache_continuation_params);
+        success_args.extend(caches.success_args);
+        continuation_params.extend(caches.continuation_params);
 
-        Ok((
-            MachineTerminator::Call {
+        Ok(LoweredCall {
+            terminator: MachineTerminator::Call {
                 target: MachineCallTarget::Direct(callee_id),
                 frame_delta: slot_offset_bytes(arg_span.start)? as u32,
                 args: machine_args,
@@ -130,7 +137,8 @@ impl<'a> BlockLowerContext<'a> {
                 },
             },
             continuation_params,
-        ))
+            reload: caches.reload,
+        })
     }
 
     pub(super) fn lower_tail_call_internal(

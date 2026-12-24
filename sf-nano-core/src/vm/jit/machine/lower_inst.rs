@@ -461,7 +461,7 @@ impl<'a> BlockLowerContext<'a> {
         Ok(())
     }
 
-    fn ensure_cached_cell_loaded(
+    pub(super) fn ensure_cached_cell_loaded(
         &mut self,
         cell: CellId,
         cached_index: usize,
