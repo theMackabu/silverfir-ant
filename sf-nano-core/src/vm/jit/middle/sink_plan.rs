@@ -38,6 +38,7 @@ pub(super) fn plan_sinks(program: &mut SsaProgram) {
 
 /// Analyze one block for sink opportunities.
 fn plan_block_sinks(block: &SsaBlock, sinks: &mut [Option<CellId>]) {
+    let mut cached_reads = None;
     for (set_pos, inst) in block.ops.iter().enumerate() {
         if inst.op != SsaOp::CELL_SET_CACHE {
             continue;
@@ -48,20 +49,29 @@ fn plan_block_sinks(block: &SsaBlock, sinks: &mut [Option<CellId>]) {
             .expect("CellSetCache src must be an SsaValue");
         // A value sinks into at most one local.
         if let Some(sink @ None) = sinks.get_mut(src.0 as usize) {
-            if can_sink(&block.ops[..set_pos], src, slot) {
+            if can_sink(&block.ops, set_pos, src, slot, &mut cached_reads) {
                 *sink = Some(slot);
             }
         }
     }
 }
 
-/// Whether the producer of `src` may write `slot`'s cache register directly.
+/// Whether the producer of `src` may write `slot`'s cache register directly
+/// instead of the `CellSetCache` at `set_pos`.
 ///
-/// `ops` is everything before the `CellSetCache`. Walking back from the set
-/// meets each reason not to sink before the producer; values are consumed in
-/// stack order, so the producer is close.
-fn can_sink(ops: &[SsaInst], src: SsaValue, slot: CellId) -> bool {
-    for (pos, inst) in ops.iter().enumerate().rev() {
+/// Walking back from the set meets each reason not to sink before the producer;
+/// values are consumed in stack order, so the producer is close.
+///
+/// `cached_reads` holds the block's `CellGetCache` results in value order. Few
+/// blocks need it, so the first spill met builds it.
+fn can_sink(
+    ops: &[SsaInst],
+    set_pos: usize,
+    src: SsaValue,
+    slot: CellId,
+    cached_reads: &mut Option<collections::Vec<(SsaValue, CellId)>>,
+) -> bool {
+    for inst in ops[..set_pos].iter().rev() {
         if inst.result == src {
             return inst.op.is_primitive() || inst.op == SsaOp::CALL;
         }
@@ -74,11 +84,10 @@ fn can_sink(ops: &[SsaInst], src: SsaValue, slot: CellId) -> bool {
             // the producer would move the overwrite earlier than those Spill
             // ops and destroy the value before it reaches its frame slot.
             SsaOp::SPILL => inst.args[0].as_value().is_some_and(|spilled| {
-                ops[..pos].iter().rev().any(|def| {
-                    def.result == spilled
-                        && def.op == SsaOp::CELL_GET_CACHE
-                        && CellId(def.meta) == slot
-                })
+                let reads = cached_reads.get_or_insert_with(|| cached_reads_of(ops));
+                reads
+                    .binary_search_by_key(&spilled, |read| read.0)
+                    .is_ok_and(|index| reads[index].1 == slot)
             }),
             _ => false,
         };
@@ -87,6 +96,16 @@ fn can_sink(ops: &[SsaInst], src: SsaValue, slot: CellId) -> bool {
         }
     }
     false
+}
+
+fn cached_reads_of(ops: &[SsaInst]) -> collections::Vec<(SsaValue, CellId)> {
+    let mut reads = ops
+        .iter()
+        .filter(|inst| inst.op == SsaOp::CELL_GET_CACHE)
+        .map(|inst| (inst.result, CellId(inst.meta)))
+        .collect::<collections::Vec<_>>();
+    reads.sort_unstable_by_key(|read| read.0);
+    reads
 }
 
 #[cfg(test)]
