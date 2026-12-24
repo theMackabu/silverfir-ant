@@ -22,6 +22,7 @@ use crate::{
 };
 
 use super::{
+    lower_cache_dirty::BlockEntryDirty,
     lower_i64::I64Lowering,
     lower_module::{slot_offset_bytes, target_param_regs},
     lower_regalloc::{
@@ -271,7 +272,7 @@ impl<'a> BlockLowerContext<'a> {
         gp_reg_width: u8,
         i64_ops: &'static dyn I64Lowering,
         is_entry: bool,
-        initial_cache_dirty: Option<&[bool]>,
+        block_entry_dirty: Option<&BlockEntryDirty>,
         call_preserved_cache_candidates: Option<&'a [bool]>,
         #[cfg(sf_has_guard_pages)] guard_pages: bool,
         #[cfg(sf_has_guard_pages)] stack_guard_pages: bool,
@@ -411,10 +412,8 @@ impl<'a> BlockLowerContext<'a> {
                 lower.set_cache_live(cached_index, true);
                 lower.set_cache_has_value(cached_index, entry.needs_value);
                 let initial_dirty = if entry.needs_value {
-                    initial_cache_dirty
-                        .and_then(|bits| bits.get(cached_index))
-                        .copied()
-                        .unwrap_or(true)
+                    block_entry_dirty
+                        .is_none_or(|dirty| dirty.is_dirty(block.id.as_usize(), cached_index))
                 } else {
                     false
                 };

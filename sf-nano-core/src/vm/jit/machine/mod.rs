@@ -11,6 +11,7 @@ mod call_abi;
 mod gp32;
 #[cfg(any(sf_backend_armv7a, sf_backend_thumbm, sf_backend_riscv32))]
 pub(crate) mod low32_liveness;
+mod lower_cache_dirty;
 mod lower_cache_layout;
 mod lower_call;
 mod lower_cells;

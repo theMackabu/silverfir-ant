@@ -2,11 +2,29 @@ use crate::collections;
 
 use crate::{
     error::WasmError,
-    vm::jit::middle::ssa_ir::ir::{
-        DecodedOperand, SsaBlock, SsaCallArgs, SsaCallOp, SsaCallOperandLoc, SsaEdge, SsaInstView,
-        SsaOperand, SsaProgram, SsaScalarResultLoc, SsaTerminator, SsaValue,
+    vm::jit::middle::{
+        cell::CellId,
+        ssa_ir::ir::{
+            DecodedOperand, SsaBlock, SsaCallArgs, SsaCallOp, SsaCallOperandLoc, SsaEdge, SsaInst,
+            SsaInstView, SsaOp, SsaOperand, SsaProgram, SsaScalarResultLoc, SsaTerminator,
+            SsaValue,
+        },
     },
 };
+
+/// The cell a cached-local op works on, or `None` for every other op.
+#[inline]
+pub(super) fn cache_op_cell(inst: &SsaInst) -> Option<CellId> {
+    matches!(
+        inst.op,
+        SsaOp::CELL_GET_CACHE
+            | SsaOp::CELL_SET_CACHE
+            | SsaOp::CELL_ENSURE_CACHE
+            | SsaOp::CELL_RESERVE_CACHE
+            | SsaOp::CELL_DROP_CACHE
+    )
+    .then_some(CellId(inst.meta))
+}
 
 #[derive(Clone, Copy)]
 struct UseCount {

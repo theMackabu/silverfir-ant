@@ -1623,7 +1623,7 @@ fn for_each_block_successor_reverse(terminator: &SsaTerminator, mut visit: impl 
     }
 }
 
-fn for_each_block_successor(terminator: &SsaTerminator, mut visit: impl FnMut(usize)) {
+pub(super) fn for_each_block_successor(terminator: &SsaTerminator, mut visit: impl FnMut(usize)) {
     match terminator {
         SsaTerminator::Goto(edge) => visit(edge.target.as_usize()),
         SsaTerminator::Branch {
