@@ -641,6 +641,19 @@ fn improve_gp_layouts_for_incoming_edges(
             }
             let needs_value =
                 entry_cache_needs_value(program, block_index, cached_cells, cell_meta.len());
+            let current_cost = incoming_edge_layout_cost(
+                cells,
+                current,
+                &pred_layout_refs,
+                &needs_value,
+                cell_meta,
+                call_preserve_preferences,
+                preserved_lanes,
+            );
+            // Nothing can cost less than a layout that already suits every edge.
+            if current_cost == 0 {
+                continue;
+            }
             let Some(candidate) = edge_preferred_gp_layout(
                 cells,
                 current,
@@ -654,15 +667,6 @@ fn improve_gp_layouts_for_incoming_edges(
             ) else {
                 continue;
             };
-            let current_cost = incoming_edge_layout_cost(
-                cells,
-                current,
-                &pred_layout_refs,
-                &needs_value,
-                cell_meta,
-                call_preserve_preferences,
-                preserved_lanes,
-            );
             let candidate_cost = incoming_edge_layout_cost(
                 cells,
                 &candidate,
