@@ -15,7 +15,6 @@ use crate::{
     vm::{
         jit::backend::BackendConfig,
         jit::middle::{
-            budget::gp_value_budget_units,
             cell::{CellId, CellSet},
             cfg::{CfgBlockId, SemanticCfg},
             discipline,
@@ -615,18 +614,7 @@ fn ensure_state_fits_with_cache(
     cell_types: &[ValueType],
     context: &str,
 ) -> Result<(), WasmError> {
-    let mut gp_live = 0usize;
-    let mut fp_live = 0usize;
-    for (&ty, alias) in state.live_types().iter().zip(state.live_aliases()) {
-        if alias.is_some_and(|slot| resident_cache.contains(&slot)) {
-            continue;
-        }
-        if ty.is_fp() {
-            fp_live += 1;
-        } else {
-            gp_live += gp_value_budget_units(ty, state.gp_unit_bytes);
-        }
-    }
+    let (gp_live, fp_live) = state.live_units_beside(resident_cache);
     let (gp_cache, fp_cache) =
         discipline::count_cached_cell_budget_units(resident_cache, cell_types, state.gp_unit_bytes);
     if gp_live + gp_cache > state.gp_live_budget as usize
@@ -887,7 +875,7 @@ fn lower_primitive(
         .ops
         .push(SsaInst::primitive(pool_idx, result, inline_args, extra_idx));
     if push != 0 {
-        state.push_result(result, result_ty)?;
+        state.push_unchecked(result, result_ty, None);
     }
     ensure_state_fits_with_cache(state, resident_cache, &semantic.local_types, "primitive op")
 }
@@ -962,7 +950,7 @@ fn lower_local_get(
     let alias = matches!(access, CellAccessDecision::Cache)
         .then_some(slot)
         .filter(|_| discipline::cached_cell_get_can_source_alias(ty, state.gp_unit_bytes));
-    state.push_result_with_alias(dst, ty, alias)?;
+    state.push_unchecked(dst, ty, alias);
     ensure_state_fits_with_cache(state, resident_cache, &semantic.local_types, "local.get")
 }
 
@@ -1041,7 +1029,7 @@ fn lower_local_tee(
     let alias = matches!(access, CellAccessDecision::Cache)
         .then_some(slot)
         .filter(|_| discipline::cached_cell_get_can_source_alias(ty, state.gp_unit_bytes));
-    state.push_result_with_alias(dst, ty, alias)?;
+    state.push_unchecked(dst, ty, alias);
     ensure_state_fits_with_cache(state, resident_cache, &semantic.local_types, "local.tee")
 }
 

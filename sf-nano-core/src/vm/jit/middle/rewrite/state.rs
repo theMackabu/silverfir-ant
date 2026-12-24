@@ -274,21 +274,23 @@ impl BlockState {
         result: SsaValue,
         result_type: ValueType,
     ) -> Result<(), WasmError> {
-        self.push_result_with_alias(result, result_type, None)
+        self.push_unchecked(result, result_type, None);
+        self.ensure_live_fit("value push")
     }
 
-    pub(super) fn push_result_with_alias(
+    /// Push a result whose caller checks the live window together with the
+    /// resident cache, which is stricter than [`Self::push_result`]'s check.
+    pub(super) fn push_unchecked(
         &mut self,
         result: SsaValue,
         result_type: ValueType,
         result_alias: Option<CellId>,
-    ) -> Result<(), WasmError> {
+    ) {
         self.live.push(result);
         self.window.push_core(
             core::slice::from_ref(&result_type),
             core::slice::from_ref(&result_alias),
         );
-        self.ensure_live_fit("value push")
     }
 
     pub(super) fn value_at_stack_index(&self, stack_index: u16) -> Option<SsaValue> {
@@ -301,12 +303,11 @@ impl BlockState {
         self.window.type_at_stack_index(stack_index)
     }
 
-    pub(super) fn live_aliases(&self) -> &[Option<CellId>] {
-        self.window.live_aliases()
-    }
-
-    pub(super) fn live_types(&self) -> &[ValueType] {
-        self.window.live_types()
+    /// Budget units of the live values that hold their own register instead of
+    /// aliasing a resident cell.
+    pub(super) fn live_units_beside(&self, resident_cache: &CellSet) -> (usize, usize) {
+        self.window
+            .effective_live_units(resident_cache, self.gp_unit_bytes)
     }
 
     // -- Discipline transitions (engine-owned; emit driver realizes values) ---

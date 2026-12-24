@@ -643,7 +643,11 @@ impl Window {
 
     /// Alias-discounted live budget: live entries whose alias tag is a resident
     /// cached local do not count against the dynamic bank.
-    fn effective_live_units(&self, resident_cache: &CellSet, gp_unit_bytes: u8) -> (usize, usize) {
+    pub(crate) fn effective_live_units(
+        &self,
+        resident_cache: &CellSet,
+        gp_unit_bytes: u8,
+    ) -> (usize, usize) {
         let mut gp = 0usize;
         let mut fp = 0usize;
         for (ty, alias) in self.live_types.iter().zip(self.live_aliases.iter()) {
