@@ -66,8 +66,8 @@ use crate::{
             lower_module_with_table_dispatch_modes,
             lower_single_function_with_table_dispatch_modes,
             machine_ir::{
-                MachineFrameRegion, MachineFuncId, MachineFunctionAbi, MachineModuleAbi,
-                MachineParamLoc, MachineReturnAbi,
+                MachineFrameRegion, MachineFuncId, MachineFunction, MachineFunctionAbi,
+                MachineModuleAbi, MachineParamLoc, MachineReturnAbi,
             },
             optimize_function, optimize_module, ConstPoolBuilder, LowerFunctionInput,
             LowerModuleInput, LoweredMachineModule,
@@ -96,7 +96,7 @@ use crate::{
 };
 
 #[cfg(sf_has_std)]
-use crate::vm::jit::arch::common::types::LocalPtrPatch;
+mod parallel;
 
 const COMPILE_EXPANSION_FACTOR: u32 = 160;
 const OVER_BUDGET_TEMPLATE_UNSUPPORTED: &str =
@@ -248,11 +248,7 @@ impl StreamingCompiledModule {
     }
 
     fn sync_consts(&mut self, const_pool: &ConstPoolBuilder) -> Result<(), WasmError> {
-        while self.aligned_consts.len() < const_pool.records().len() {
-            let record = const_pool
-                .records()
-                .get(self.aligned_consts.len())
-                .ok_or_else(|| WasmError::internal("const pool record is out of range"))?;
+        for record in &const_pool.records()[self.aligned_consts.len()..] {
             self.aligned_consts.push(AlignedConstData::new(record)?);
         }
         Ok(())
@@ -260,11 +256,6 @@ impl StreamingCompiledModule {
 
     fn finish(self) -> CompiledNativeModule {
         CompiledNativeModule::from_streamed(self.backend, self.abi, self.aligned_consts)
-    }
-
-    #[cfg(sf_has_std)]
-    fn take_aligned_consts(&mut self) -> collections::Vec<AlignedConstData> {
-        core::mem::take(&mut self.aligned_consts)
     }
 }
 
@@ -290,81 +281,6 @@ impl CodegenModuleView for StreamingCompiledModule {
             .get(id.0 as usize)
             .map(AlignedConstData::as_ptr)
     }
-}
-
-#[cfg(sf_has_std)]
-#[derive(Debug)]
-// `FunctionArtifact` itself is not `Send`: its emitter can point into a shared
-// `CodeBuffer`. Workers convert only owned emitters into this pointer-free form
-// before crossing the result channel.
-struct OwnedFunctionArtifact {
-    text: collections::Vec<u8>,
-    addr_sites: collections::Vec<u32>,
-    local_ptr_patches: collections::Vec<LocalPtrPatch>,
-    direct_call_patches: collections::Vec<DirectCallPatch>,
-    #[cfg(sf_has_guard_pages)]
-    body_local_error_offset: usize,
-    internal_entry_offset: usize,
-    #[cfg(sf_has_debug_regions)]
-    debug_regions: collections::Vec<crate::vm::jit::arch::common::types::DebugRegion>,
-}
-
-#[cfg(sf_has_std)]
-impl OwnedFunctionArtifact {
-    fn from_artifact(mut artifact: FunctionArtifact) -> Self {
-        Self {
-            addr_sites: artifact.text.take_addr_sites(),
-            text: artifact.text.finish(),
-            local_ptr_patches: artifact.local_ptr_patches,
-            direct_call_patches: artifact.direct_call_patches,
-            #[cfg(sf_has_guard_pages)]
-            body_local_error_offset: artifact.body_local_error_offset,
-            internal_entry_offset: artifact.internal_entry_offset,
-            #[cfg(sf_has_debug_regions)]
-            debug_regions: artifact.debug_regions,
-        }
-    }
-
-    fn into_artifact(self) -> FunctionArtifact {
-        let mut text =
-            crate::vm::jit::arch::common::text_emitter::TextEmitter::from_owned(self.text);
-        text.set_addr_sites(self.addr_sites);
-        FunctionArtifact {
-            text,
-            local_ptr_patches: self.local_ptr_patches,
-            direct_call_patches: self.direct_call_patches,
-            #[cfg(sf_has_guard_pages)]
-            body_local_error_offset: self.body_local_error_offset,
-            internal_entry_offset: self.internal_entry_offset,
-            #[cfg(sf_has_debug_regions)]
-            debug_regions: self.debug_regions,
-        }
-    }
-}
-
-#[cfg(sf_has_std)]
-struct ParallelCompileJob {
-    func_idx: usize,
-    func_id: MachineFuncId,
-    result_count: u16,
-    semantic: SemanticProgram,
-}
-
-#[cfg(sf_has_std)]
-struct ParallelCompiledFunction {
-    artifact: OwnedFunctionArtifact,
-    abi: MachineFunctionAbi,
-    ssa_ops: usize,
-    mir_ops: usize,
-}
-
-#[cfg(sf_has_std)]
-enum ParallelCompileMessage {
-    Function {
-        func_idx: usize,
-        result: Result<ParallelCompiledFunction, WasmError>,
-    },
-    Consts(collections::Vec<AlignedConstData>),
 }
 
 #[inline]
@@ -520,10 +436,67 @@ fn arm64_branch_delta_words(from_addr: usize, to_addr: usize) -> Result<i32, Was
 
 fn build_static_summaries(
     module: &ModuleInst,
-    decode_facts: &DecodeFacts<'_>,
+    inputs: &CompileInputs<'_>,
+    abi: &mut MachineModuleAbi,
+) -> Result<(), WasmError> {
+    for (func_idx, func) in module.functions.iter().enumerate() {
+        let Some(spec) = func.spec() else {
+            continue;
+        };
+        abi.functions[func_idx] = if full_optimization_for_bytecode_size(
+            module.config().get_compiler_ram_budget_bytes(),
+            spec.code().len(),
+        ) {
+            inputs.static_abi(func_idx)?
+        } else {
+            template_static_abi(inputs.backend, spec, func_idx, !module.memories.is_empty())?
+        };
+    }
+    Ok(())
+}
+
+fn template_static_abi(
     backend: BackendConfig,
-) -> Result<(MachineModuleAbi, collections::Vec<bool>), WasmError> {
-    let mut abi = MachineModuleAbi {
+    spec: &FunctionSpec,
+    func_idx: usize,
+    has_memory: bool,
+) -> Result<MachineFunctionAbi, WasmError> {
+    let _phase = phase_span_with_function("template_scan", Some(func_idx as u32));
+    let scan = template::scan_function(backend, spec, has_memory).map_err(|err| {
+        if template::is_template_unsupported(&err) {
+            over_budget_template_unsupported()
+        } else {
+            err
+        }
+    })?;
+    let frame = plan_frame_layout(
+        scan.local_count,
+        scan.max_stack_height,
+        backend.call_scratch_slots,
+    );
+    let return_results = frame_return_results(frame, scan.result_count);
+    Ok(FunctionStaticSummary {
+        id: MachineFuncId(func_idx as u32),
+        frame,
+        // Streaming template bodies read parameters from canonical frame
+        // slots, without SSA entry bindings. Both public stubs and local
+        // callers must populate those slots instead of sending register
+        // arguments.
+        param_locs: (0..spec.func_type().params().len())
+            .map(|index| MachineParamLoc::Frame {
+                param_index: index as u16,
+                slot: FrameSlot(index as u16),
+            })
+            .collect(),
+        result_count: scan.result_count,
+        return_abi: frame_return_abi(return_results),
+    }
+    .abi())
+}
+
+/// An ABI table with every function's frame facts still to be filled in.
+fn blank_module_abi(module: &ModuleInst) -> MachineModuleAbi {
+    MachineModuleAbi {
         #[cfg(any(sf_backend_arm64, sf_backend_x64))]
         memory0_is64: module.memories.first().map(|memory| memory.limits.is64),
         functions: (0..module.functions.len())
@@ -532,76 +505,13 @@ fn build_static_summaries(
                 ..MachineFunctionAbi::default()
             })
             .collect(),
-    };
-    let mut is_local_func = collections::vec![false; module.functions.len()];
-    for (func_idx, func) in module.functions.iter().enumerate() {
-        let Some(spec) = func.spec() else {
-            continue;
-        };
-        let template_requested = !full_optimization_for_bytecode_size(
-            module.config().get_compiler_ram_budget_bytes(),
-            spec.code().len(),
-        );
-        if template_requested {
-            let template_scan_phase =
-                phase_span_with_function("template_scan", Some(func_idx as u32));
-            match template::scan_function(backend, spec, !module.memories.is_empty()) {
-                Ok(scan) => {
-                    let frame = plan_frame_layout(
-                        scan.local_count,
-                        scan.max_stack_height,
-                        backend.call_scratch_slots,
-                    );
-                    let return_results = frame_return_results(frame, scan.result_count);
-                    let summary = FunctionStaticSummary {
-                        id: MachineFuncId(func_idx as u32),
-                        frame,
-                        // Streaming template bodies read parameters from
-                        // canonical frame slots, without SSA entry bindings.
-                        // Both public stubs and local callers must populate
-                        // those slots instead of sending register arguments.
-                        param_locs: (0..spec.func_type().params().len())
-                            .map(|index| MachineParamLoc::Frame {
-                                param_index: index as u16,
-                                slot: FrameSlot(index as u16),
-                            })
-                            .collect(),
-                        result_count: scan.result_count,
-                        return_abi: frame_return_abi(return_results),
-                    };
-                    abi.functions[func_idx] = summary.abi();
-                    is_local_func[func_idx] = true;
-                    drop(template_scan_phase);
-                    continue;
-                }
-                Err(err) if template::is_template_unsupported(&err) => {
-                    drop(template_scan_phase);
-                    return Err(over_budget_template_unsupported());
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        let sem_scan_function_phase = phase_span_with_function("sem_scan", Some(func_idx as u32));
-        let semantic = decode_function_semantic(module.config(), decode_facts, func_idx, backend)?;
-        let frame = plan_frame_layout(
-            semantic.local_count,
-            semantic.max_stack_height,
-            backend.call_scratch_slots,
-        );
-        let result_count = spec.func_type().results().len() as u16;
-        let return_results = frame_return_results(frame, result_count);
-        let summary = FunctionStaticSummary {
-            id: MachineFuncId(func_idx as u32),
-            frame,
-            param_locs: derive_param_locs_from_types(spec.func_type().params(), backend),
-            result_count,
-            return_abi: derive_return_abi(spec.func_type().results(), return_results, backend),
-        };
-        abi.functions[func_idx] = summary.abi();
-        is_local_func[func_idx] = true;
-        drop(sem_scan_function_phase);
     }
-    Ok((abi, is_local_func))
+}
+
+/// A function is local exactly when it has a body to compile.
+fn local_function_flags(module: &ModuleInst) -> collections::Vec<bool> {
+    let functions = module.functions.iter();
+    functions.map(|func| func.spec().is_some()).collect()
 }
 
 fn emit_function_info_bytes(
@@ -654,357 +564,143 @@ fn emit_function_info_bytes(
     bytes
 }
 
-#[cfg(sf_has_std)]
-fn parallel_eager_worker_count(module: &ModuleInst) -> usize {
-    const MIN_PARALLEL_FUNCTIONS: usize = 128;
-    #[cfg(not(target_pointer_width = "32"))]
-    const MAX_MACHINE_WORKERS: usize = 16;
+#[derive(Clone, Copy, Default)]
+struct CompileCounts {
+    groups: usize,
+    ssa_ops: usize,
+    mir_ops: usize,
+}
 
-    // Read the explicit policy before inspecting the module or probing the
-    // host. Besides forcing the serial pipeline, this keeps benchmark runs
-    // independent of CPU-count and cgroup detection.
-    if !module.config().get_parallel_compilation() {
-        return 0;
-    }
-
-    let local_functions = module
-        .functions
-        .iter()
-        .filter_map(|function| function.spec())
-        .count();
-    // Keep the low-RAM/template path strictly streaming. The parallel path is
-    // still eager, but retains owned text until every local function has been
-    // compiled and the deterministic serial linker can publish the module.
-    if local_functions < MIN_PARALLEL_FUNCTIONS
-        || module
-            .functions
-            .iter()
-            .filter_map(|function| function.spec())
-            .any(|spec| {
-                !full_optimization_for_bytecode_size(
-                    module.config().get_compiler_ram_budget_bytes(),
-                    spec.code().len(),
-                )
-            })
-    {
-        return 0;
-    }
-
-    // Rust's Linux available_parallelism cgroup probe currently faults inside
-    // a riscv32 userspace process under QEMU before it can return a count. The
-    // serial path remains fully eager and is also the appropriate footprint
-    // policy for hosted 32-bit targets.
-    #[cfg(target_pointer_width = "32")]
-    {
-        0
-    }
-    #[cfg(not(target_pointer_width = "32"))]
-    {
-        std::thread::available_parallelism()
-            .map(|parallelism| parallelism.get().saturating_sub(1).min(MAX_MACHINE_WORKERS))
-            .unwrap_or(0)
+impl core::ops::AddAssign for CompileCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.groups += other.groups;
+        self.ssa_ops += other.ssa_ops;
+        self.mir_ops += other.mir_ops;
     }
 }
 
-#[cfg(sf_has_std)]
-fn compile_semantic_function_owned(
-    backend: BackendConfig,
-    job: ParallelCompileJob,
-    compiled_view: &mut StreamingCompiledModule,
-    const_pool: &mut ConstPoolBuilder,
-    is_local_func: &[bool],
-    table_dispatch_modes: &[TableDispatchMode],
-    self_absolute_range: SelfAbsoluteFunctionRange,
-    #[cfg(sf_has_guard_pages)] use_guard_pages: bool,
-    #[cfg(sf_has_guard_pages)] use_stack_guard_pages: bool,
-) -> Result<ParallelCompiledFunction, WasmError> {
-    let ParallelCompileJob {
-        func_idx,
-        func_id,
-        result_count,
-        semantic,
-    } = job;
-    let ssa_lower_function_phase = phase_span_with_function("ssa_lower", Some(func_idx as u32));
-    let prepared = prepare_function(
-        PrepareInput {
-            config: backend,
-            function_index: Some(func_idx as u32),
-        },
-        ModuleFacts { is_local_func },
-        semantic,
-    )?;
-    drop(ssa_lower_function_phase);
-    let ssa_ops = prepared
-        .ssa
-        .blocks
-        .iter()
-        .map(|block| block.ops.len())
-        .sum();
-
-    let machine_lower_phase = phase_span_with_function("machine_lower_func", Some(func_idx as u32));
-    let (mut machine, abi) = lower_single_function_with_table_dispatch_modes(
-        backend,
-        LowerFunctionInput {
-            id: func_id,
-            frame: prepared.frame,
-            ssa: prepared.ssa,
-            result_count,
-        },
-        &mut compiled_view.abi.functions,
-        is_local_func,
-        table_dispatch_modes,
-        self_absolute_range,
-        const_pool,
-        #[cfg(sf_has_guard_pages)]
-        use_guard_pages,
-        #[cfg(sf_has_guard_pages)]
-        use_stack_guard_pages,
-    )?;
-    optimize_function(&mut machine, backend);
-    if backend.is_32bit_gp_target() {
-        machine
-            .program
-            .validate_32bit_gp_target(backend.first_fp_reg(), backend)?;
-    }
-    let mir_ops = machine
-        .program
-        .blocks
-        .iter()
-        .map(|block| block.ops.len())
-        .sum();
-    drop(machine_lower_phase);
-
-    compiled_view.sync_consts(const_pool)?;
-    let arch_lower_function_phase =
-        phase_span_with_function("arch_lower_func", Some(func_idx as u32));
-    let artifact = arch::dispatch_compile_function(compiled_view, &machine)?;
-    drop(arch_lower_function_phase);
-
-    Ok(ParallelCompiledFunction {
-        artifact: OwnedFunctionArtifact::from_artifact(artifact),
-        abi,
-        ssa_ops,
-        mir_ops,
-    })
+/// What one thread carries from each function it compiles to the next.
+struct CompileState {
+    view: StreamingCompiledModule,
+    const_pool: ConstPoolBuilder,
+    counts: CompileCounts,
 }
 
-#[cfg(sf_has_std)]
-fn compile_full_functions_parallel(
-    backend: BackendConfig,
-    module: &ModuleInst,
-    decode_facts: &DecodeFacts<'_>,
-    abi: &MachineModuleAbi,
-    is_local_func: &[bool],
-    self_absolute_range: SelfAbsoluteFunctionRange,
-    worker_count: usize,
-    #[cfg(sf_has_guard_pages)] use_guard_pages: bool,
-    #[cfg(sf_has_guard_pages)] use_stack_guard_pages: bool,
-) -> Result<
-    (
-        collections::Vec<Option<ParallelCompiledFunction>>,
-        collections::Vec<collections::Vec<AlignedConstData>>,
-    ),
-    WasmError,
-> {
-    use std::sync::{mpsc, Arc, Mutex};
-
-    let expected_functions = module
-        .functions
-        .iter()
-        .filter(|function| function.spec().is_some())
-        .count();
-    let queue_depth = worker_count.max(1);
-    let (job_tx, job_rx) = mpsc::sync_channel::<ParallelCompileJob>(queue_depth);
-    let job_rx = Arc::new(Mutex::new(job_rx));
-    let (result_tx, result_rx) = mpsc::channel::<ParallelCompileMessage>();
-    let table_dispatch_modes = module.table_dispatch_modes();
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let job_rx = Arc::clone(&job_rx);
-            let result_tx = result_tx.clone();
-            // Each worker owns its ABI view and constant pool. Architecture
-            // emission embeds pointers to the aligned constant allocations;
-            // moving their owning boxes into the final module after the worker
-            // exits leaves those addresses stable.
-            let worker_abi = abi.clone();
-            scope.spawn(move || {
-                let mut compiled_view = StreamingCompiledModule::new(backend, worker_abi);
-                let mut const_pool = ConstPoolBuilder::new();
-                loop {
-                    let received = {
-                        let receiver = job_rx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        receiver.recv()
-                    };
-                    let Ok(job) = received else {
-                        break;
-                    };
-                    let func_idx = job.func_idx;
-                    let result = compile_semantic_function_owned(
-                        backend,
-                        job,
-                        &mut compiled_view,
-                        &mut const_pool,
-                        is_local_func,
-                        table_dispatch_modes,
-                        self_absolute_range,
-                        #[cfg(sf_has_guard_pages)]
-                        use_guard_pages,
-                        #[cfg(sf_has_guard_pages)]
-                        use_stack_guard_pages,
-                    );
-                    if result_tx
-                        .send(ParallelCompileMessage::Function { func_idx, result })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                let _ = result_tx.send(ParallelCompileMessage::Consts(
-                    compiled_view.take_aligned_consts(),
-                ));
-            });
+impl CompileState {
+    fn new(backend: BackendConfig, abi: MachineModuleAbi) -> Self {
+        Self {
+            view: StreamingCompiledModule::new(backend, abi),
+            const_pool: ConstPoolBuilder::new(),
+            counts: CompileCounts::default(),
         }
-        drop(result_tx);
-
-        for (func_idx, function) in module.functions.iter().enumerate() {
-            let Some(spec) = function.spec() else {
-                continue;
-            };
-            let sem_decode_function_phase =
-                phase_span_with_function("sem_decode", Some(func_idx as u32));
-            let semantic =
-                decode_function_semantic(module.config(), decode_facts, func_idx, backend)?;
-            drop(sem_decode_function_phase);
-
-            job_tx
-                .send(ParallelCompileJob {
-                    func_idx,
-                    func_id: MachineFuncId(func_idx as u32),
-                    result_count: spec.func_type().results().len() as u16,
-                    semantic,
-                })
-                .map_err(|_| WasmError::internal("parallel compiler workers stopped early"))?;
-        }
-        drop(job_tx);
-
-        let mut functions = core::iter::repeat_with(|| None)
-            .take(module.functions.len())
-            .collect::<collections::Vec<_>>();
-        let mut const_batches = collections::Vec::with_capacity(worker_count);
-        let mut first_error = None;
-        for _ in 0..expected_functions.saturating_add(worker_count) {
-            match result_rx
-                .recv()
-                .map_err(|_| WasmError::internal("parallel compiler result channel closed early"))?
-            {
-                ParallelCompileMessage::Function { func_idx, result } => match result {
-                    Ok(compiled) => {
-                        let slot = functions.get_mut(func_idx).ok_or_else(|| {
-                            WasmError::internal("parallel compiler function index is out of range")
-                        })?;
-                        *slot = Some(compiled);
-                    }
-                    Err(err) => {
-                        if first_error.is_none() {
-                            first_error = Some(err);
-                        }
-                    }
-                },
-                ParallelCompileMessage::Consts(consts) => const_batches.push(consts),
-            }
-        }
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-        Ok((functions, const_batches))
-    })
+    }
 }
 
-fn compile_full_streaming_function(
+/// Everything compiling a function reads besides the callee ABIs. It is plain
+/// shared data, so one value serves every compiling thread.
+struct CompileInputs<'a> {
     backend: BackendConfig,
-    module: &ModuleInst,
-    decode_facts: &DecodeFacts<'_>,
-    spec: &FunctionSpec,
-    func_idx: usize,
-    func_id: MachineFuncId,
-    compiled_view: &mut StreamingCompiledModule,
-    const_pool: &mut ConstPoolBuilder,
-    is_local_func: &[bool],
-    table_dispatch_modes: &[TableDispatchMode],
+    config: &'a Config,
+    decode_facts: &'a DecodeFacts<'a>,
+    is_local_func: &'a [bool],
+    table_dispatch_modes: &'a [TableDispatchMode],
     self_absolute_range: SelfAbsoluteFunctionRange,
-    groups: &mut usize,
-    ssa_ops: &mut usize,
-    mir_ops: &mut usize,
-    executable: &mut CodeBuffer,
-    #[cfg(sf_has_guard_pages)] use_guard_pages: bool,
-    #[cfg(sf_has_guard_pages)] use_stack_guard_pages: bool,
-) -> Result<arch::common::types::FunctionArtifact, WasmError> {
-    let sem_decode_function_phase = phase_span_with_function("sem_decode", Some(func_idx as u32));
-    let semantic = decode_function_semantic(module.config(), decode_facts, func_idx, backend)?;
-    drop(sem_decode_function_phase);
+    #[cfg(sf_has_guard_pages)]
+    use_guard_pages: bool,
+    #[cfg(sf_has_guard_pages)]
+    use_stack_guard_pages: bool,
+}
 
-    let ssa_lower_function_phase = phase_span_with_function("ssa_lower", Some(func_idx as u32));
-    let prepared = prepare_function(
-        PrepareInput {
-            config: backend,
-            function_index: Some(func_idx as u32),
-        },
-        ModuleFacts { is_local_func },
-        semantic,
-    )?;
-    drop(ssa_lower_function_phase);
-
-    *groups += 1;
-    *ssa_ops += prepared
-        .ssa
-        .blocks
-        .iter()
-        .map(|block| block.ops.len())
-        .sum::<usize>();
-
-    let result_count = spec.func_type().results().len() as u16;
-    let (mut machine, _abi) = lower_single_function_with_table_dispatch_modes(
-        backend,
-        LowerFunctionInput {
-            id: func_id,
-            frame: prepared.frame,
-            ssa: prepared.ssa,
-            result_count,
-        },
-        &mut compiled_view.abi.functions,
-        is_local_func,
-        table_dispatch_modes,
-        self_absolute_range,
-        const_pool,
-        #[cfg(sf_has_guard_pages)]
-        use_guard_pages,
-        #[cfg(sf_has_guard_pages)]
-        use_stack_guard_pages,
-    )?;
-    optimize_function(&mut machine, backend);
-    if backend.is_32bit_gp_target() {
-        machine
-            .program
-            .validate_32bit_gp_target(backend.first_fp_reg(), backend)?;
+impl CompileInputs<'_> {
+    fn decode(&self, func_idx: usize) -> Result<SemanticProgram, WasmError> {
+        decode_function_semantic(self.config, self.decode_facts, func_idx, self.backend)
     }
-    *mir_ops += machine
-        .program
-        .blocks
-        .iter()
-        .map(|block| block.ops.len())
-        .sum::<usize>();
 
-    compiled_view.sync_consts(const_pool)?;
+    /// The ABI callers of an optimized function compile against.
+    fn static_abi(&self, func_idx: usize) -> Result<MachineFunctionAbi, WasmError> {
+        let _phase = phase_span_with_function("sem_scan", Some(func_idx as u32));
+        let semantic = self.decode(func_idx)?;
+        let frame = plan_frame_layout(
+            semantic.local_count,
+            semantic.max_stack_height,
+            self.backend.call_scratch_slots,
+        );
+        let return_results = frame_return_results(frame, semantic.results);
+        let (params, results) = (
+            &semantic.local_types[..usize::from(semantic.params)],
+            &semantic.result_types,
+        );
+        Ok(FunctionStaticSummary {
+            id: MachineFuncId(func_idx as u32),
+            frame,
+            param_locs: derive_param_locs_from_types(params, self.backend),
+            result_count: semantic.results,
+            return_abi: derive_return_abi(results, return_results, self.backend),
+        }
+        .abi())
+    }
 
-    let arch_lower_function_phase =
-        phase_span_with_function("arch_lower_func", Some(func_idx as u32));
-    let artifact =
-        arch::dispatch_compile_function_into_buffer(compiled_view, &machine, executable)?;
-    drop(arch_lower_function_phase);
-    Ok(artifact)
+    /// Compile one function down to MachineIR, ready for emission.
+    fn lower(
+        &self,
+        func_idx: usize,
+        state: &mut CompileState,
+    ) -> Result<(MachineFunction, MachineFunctionAbi), WasmError> {
+        let phase = phase_span_with_function("sem_decode", Some(func_idx as u32));
+        let semantic = self.decode(func_idx)?;
+        let result_count = semantic.results;
+        drop(phase);
+
+        let phase = phase_span_with_function("ssa_lower", Some(func_idx as u32));
+        let prepared = prepare_function(
+            PrepareInput {
+                config: self.backend,
+                function_index: Some(func_idx as u32),
+            },
+            ModuleFacts {
+                is_local_func: self.is_local_func,
+            },
+            semantic,
+        )?;
+        drop(phase);
+        let ssa_ops = prepared.ssa.blocks.iter().map(|block| block.ops.len());
+        let ssa_ops = ssa_ops.sum();
+
+        let phase = phase_span_with_function("machine_lower_func", Some(func_idx as u32));
+        let (mut machine, abi) = lower_single_function_with_table_dispatch_modes(
+            self.backend,
+            LowerFunctionInput {
+                id: MachineFuncId(func_idx as u32),
+                frame: prepared.frame,
+                ssa: prepared.ssa,
+                result_count,
+            },
+            &mut state.view.abi.functions,
+            self.is_local_func,
+            self.table_dispatch_modes,
+            self.self_absolute_range,
+            &mut state.const_pool,
+            #[cfg(sf_has_guard_pages)]
+            self.use_guard_pages,
+            #[cfg(sf_has_guard_pages)]
+            self.use_stack_guard_pages,
+        )?;
+        optimize_function(&mut machine, self.backend);
+        if self.backend.is_32bit_gp_target() {
+            machine
+                .program
+                .validate_32bit_gp_target(self.backend.first_fp_reg(), self.backend)?;
+        }
+        drop(phase);
+        let mir_ops = machine.program.blocks.iter().map(|block| block.ops.len());
+        state.counts += CompileCounts {
+            groups: 1,
+            ssa_ops,
+            mir_ops: mir_ops.sum(),
+        };
+        state.view.sync_consts(&state.const_pool)?;
+        Ok((machine, abi))
+    }
 }
 
 fn link_streaming_artifact(
@@ -1175,70 +871,39 @@ fn finish_native_compile_streaming(
     }
     let mut sites: collections::Vec<(usize, u8)> = collections::Vec::new();
 
-    let self_absolute_range = store.self_absolute_range();
     let decode_facts = DecodeFacts::new(store);
-    let (abi, is_local_func) = build_static_summaries(module, &decode_facts, backend)?;
-    let mut compiled_view = StreamingCompiledModule::new(backend, abi);
-    let mut const_pool = ConstPoolBuilder::new();
-    let mut groups = 0usize;
-    let mut ssa_ops = 0usize;
-    let mut mir_ops = 0usize;
+    let is_local_func = local_function_flags(module);
+    let inputs = CompileInputs {
+        backend,
+        config: module.config(),
+        decode_facts: &decode_facts,
+        is_local_func: &is_local_func,
+        table_dispatch_modes: module.table_dispatch_modes(),
+        self_absolute_range: store.self_absolute_range(),
+        #[cfg(sf_has_guard_pages)]
+        use_guard_pages: module.memories.first().is_some_and(|m| m.has_guard_pages())
+            && backend.gp_unit_bytes == 8,
+        #[cfg(sf_has_guard_pages)]
+        use_stack_guard_pages: backend.gp_unit_bytes == 8,
+    };
     let mut emitted: collections::Vec<Option<FunctionEmitSummary>> =
         collections::vec![None; module.functions.len()];
     let mut pending_direct_patches =
         collections::vec![collections::Vec::new(); module.functions.len()];
-
-    #[cfg(sf_has_guard_pages)]
-    let use_guard_pages = module
-        .memories
-        .first()
-        .map(|m| m.has_guard_pages())
-        .unwrap_or(false)
-        && backend.gp_unit_bytes == 8;
-    #[cfg(sf_has_guard_pages)]
-    let use_stack_guard_pages = backend.gp_unit_bytes == 8;
+    let mut state = CompileState::new(backend, blank_module_abi(module));
 
     let arch_lower_phase = phase_span("arch_lower");
 
+    // Functions other threads already compiled, by function index. Empty when
+    // this thread compiles each one as it links it.
+    let mut precompiled: collections::Vec<Option<FunctionArtifact>> = collections::Vec::new();
     #[cfg(sf_has_std)]
-    let mut parallel_compiled = {
-        let worker_count = parallel_eager_worker_count(module);
-        if worker_count == 0 {
-            None
-        } else {
-            let (mut functions, const_batches) = compile_full_functions_parallel(
-                backend,
-                module,
-                &decode_facts,
-                &compiled_view.abi,
-                &is_local_func,
-                self_absolute_range,
-                worker_count,
-                #[cfg(sf_has_guard_pages)]
-                use_guard_pages,
-                #[cfg(sf_has_guard_pages)]
-                use_stack_guard_pages,
-            )?;
-            for consts in const_batches {
-                compiled_view.aligned_consts.extend(consts);
-            }
-            for (func_idx, slot) in functions.iter_mut().enumerate() {
-                let Some(compiled) = slot.as_mut() else {
-                    if module.functions[func_idx].spec().is_some() {
-                        return Err(WasmError::internal(
-                            "parallel compiler omitted a local function",
-                        ));
-                    }
-                    continue;
-                };
-                compiled_view.abi.functions[func_idx] = core::mem::take(&mut compiled.abi);
-                groups += 1;
-                ssa_ops += compiled.ssa_ops;
-                mir_ops += compiled.mir_ops;
-            }
-            Some(functions)
-        }
-    };
+    if let Some(pool) = parallel::CompilePool::for_module(module) {
+        precompiled = pool.compile(&inputs, &mut state)?;
+    }
+    if precompiled.is_empty() {
+        build_static_summaries(module, &inputs, &mut state.view.abi)?;
+    }
 
     let mut executable = CodeBuffer::new(module.config()).map_err(WasmError::internal)?;
     executable.begin_write();
@@ -1258,15 +923,7 @@ fn finish_native_compile_streaming(
             arch::dispatch_emit_nop_padding(&mut executable, initial_padding);
         }
 
-        #[cfg(sf_has_std)]
-        let precompiled_artifact = parallel_compiled
-            .as_mut()
-            .and_then(|functions| functions.get_mut(func_idx))
-            .and_then(Option::take)
-            .map(|compiled| compiled.artifact.into_artifact());
-        #[cfg(not(sf_has_std))]
-        let precompiled_artifact: Option<FunctionArtifact> = None;
-
+        let precompiled_artifact = precompiled.get_mut(func_idx).and_then(Option::take);
         let template_requested = !full_optimization_for_bytecode_size(
             module.config().get_compiler_ram_budget_bytes(),
             spec.code().len(),
@@ -1276,14 +933,14 @@ fn finish_native_compile_streaming(
         } else if template_requested {
             let template_phase = phase_span_with_function("template_jit", Some(func_idx as u32));
             match template::compile_function_into_buffer(
-                &compiled_view,
+                &state.view,
                 spec,
                 func_id,
                 &mut executable,
                 !module.memories.is_empty(),
             ) {
                 Ok(artifact) => {
-                    groups += 1;
+                    state.counts.groups += 1;
                     drop(template_phase);
                     artifact
                 }
@@ -1295,27 +952,9 @@ fn finish_native_compile_streaming(
                 Err(err) => return Err(err),
             }
         } else {
-            compile_full_streaming_function(
-                backend,
-                module,
-                &decode_facts,
-                spec,
-                func_idx,
-                func_id,
-                &mut compiled_view,
-                &mut const_pool,
-                &is_local_func,
-                module.table_dispatch_modes(),
-                self_absolute_range,
-                &mut groups,
-                &mut ssa_ops,
-                &mut mir_ops,
-                &mut executable,
-                #[cfg(sf_has_guard_pages)]
-                use_guard_pages,
-                #[cfg(sf_has_guard_pages)]
-                use_stack_guard_pages,
-            )?
+            let (machine, _abi) = inputs.lower(func_idx, &mut state)?;
+            let _phase = phase_span_with_function("arch_lower_func", Some(func_idx as u32));
+            arch::dispatch_compile_function_into_buffer(&state.view, &machine, &mut executable)?
         };
 
         link_streaming_artifact(
@@ -1341,7 +980,7 @@ fn finish_native_compile_streaming(
     }
 
     let function_info_table_offset = executable.len();
-    let function_info_bytes = emit_function_info_bytes(backend, &compiled_view.abi, &emitted);
+    let function_info_bytes = emit_function_info_bytes(backend, &state.view.abi, &emitted);
     executable.emit_bytes(&function_info_bytes);
     if executable.exhausted() {
         return Err(crate::vm::jit::code_arena_exhausted());
@@ -1353,7 +992,7 @@ fn finish_native_compile_streaming(
         let base = executable.as_ptr() as usize;
         let functions = emitted
             .iter()
-            .zip(&compiled_view.abi.functions)
+            .zip(&state.view.abi.functions)
             .map(|(slot, abi)| {
                 slot.as_ref().map(|summary| {
                     let function_base = summary.entry as usize - base;
@@ -1430,7 +1069,12 @@ fn finish_native_compile_streaming(
         .iter()
         .filter_map(|slot| slot.as_ref().map(|entry| entry.text_len))
         .sum();
-    set_native_stats(groups, ssa_ops, mir_ops, bytes);
+    set_native_stats(
+        state.counts.groups,
+        state.counts.ssa_ops,
+        state.counts.mir_ops,
+        bytes,
+    );
 
     // Install the freshly-emitted buffer as the module's persistent
     // native buffer. Avoids the old swap pattern (which would allocate
@@ -1441,7 +1085,7 @@ fn finish_native_compile_streaming(
         .install_native_code_buffer(executable)
         .map_err(WasmError::internal)?;
 
-    let compiled = Rc::new(compiled_view.finish());
+    let compiled = Rc::new(state.view.finish());
     compiled.publish_local_call_infos(function_info_base);
 
     for (func_idx, func) in module.functions.iter().enumerate() {
@@ -1526,16 +1170,7 @@ fn load_code_cache(
         }
     }
 
-    let mut abi = MachineModuleAbi {
-        #[cfg(any(sf_backend_arm64, sf_backend_x64))]
-        memory0_is64: module.memories.first().map(|memory| memory.limits.is64),
-        functions: (0..module.functions.len())
-            .map(|index| MachineFunctionAbi {
-                id: MachineFuncId(index as u32),
-                ..MachineFunctionAbi::default()
-            })
-            .collect(),
-    };
+    let mut abi = blank_module_abi(module);
     let mut emitted: collections::Vec<Option<FunctionEmitSummary>> =
         collections::vec![None; module.functions.len()];
     for (index, cached) in image.functions.iter().enumerate() {
@@ -1716,16 +1351,7 @@ pub(crate) fn ensure_module_compiled(store: &JitInstance) -> Result<(), WasmErro
 
     let mut groups = 0usize;
     let mut ssa_ops = 0usize;
-    // Module facts for the middle's final-SSA cache-signal derivation. A function
-    // is local exactly when it has a spec (the same predicate
-    // `build_static_summaries` uses); the batch path derives it directly from the
-    // has-spec flags rather than re-running that scan. Table modes are the
-    // module's current dispatch modes.
-    let is_local_func: collections::Vec<bool> = module
-        .functions
-        .iter()
-        .map(|func| func.spec().is_some())
-        .collect();
+    let is_local_func = local_function_flags(module);
     let decode_facts = DecodeFacts::new(store);
     let mut prepared_functions: collections::Vec<LowerFunctionInput> = collections::Vec::new();
     for (func_idx, func) in module.functions.iter().enumerate() {
@@ -1923,15 +1549,28 @@ mod tests {
                 assert_eq!(semantic, raw);
             }
             semantic.validate().unwrap();
-            let (abi, facts) =
-                super::build_static_summaries(&module, &decode_facts, backend).unwrap();
+            let is_local_func = super::local_function_flags(module);
+            let inputs = super::CompileInputs {
+                backend,
+                config: module.config(),
+                decode_facts: &decode_facts,
+                is_local_func: &is_local_func,
+                table_dispatch_modes: module.table_dispatch_modes(),
+                self_absolute_range: store.self_absolute_range(),
+                #[cfg(sf_has_guard_pages)]
+                use_guard_pages: false,
+                #[cfg(sf_has_guard_pages)]
+                use_stack_guard_pages: false,
+            };
+            let mut abi = super::blank_module_abi(module);
+            super::build_static_summaries(module, &inputs, &mut abi).unwrap();
             let prepared = crate::vm::jit::middle::prepare_function(
                 crate::vm::jit::middle::PrepareInput {
                     config: backend,
                     function_index: Some(1),
                 },
                 crate::vm::jit::middle::ModuleFacts {
-                    is_local_func: &facts,
+                    is_local_func: &is_local_func,
                 },
                 semantic,
             )
