@@ -50,9 +50,21 @@ use crate::vm::jit::middle::{
 use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
 
 pub(crate) fn forward_bounded_counters(program: &mut SsaProgram) {
+    // Tracking address facts is the expensive part, and few blocks reload
+    // memory after storing to it.
+    let roles = program
+        .primitive_pool
+        .iter()
+        .map(MemlocRole::of)
+        .collect::<collections::Vec<_>>();
+    if !roles.contains(&MemlocRole::Store) || !roles.contains(&MemlocRole::Load) {
+        return;
+    }
     let mut rewrites: collections::Vec<Rewrite> = collections::Vec::new();
     for block_index in 0..program.blocks.len() {
-        collect_block_rewrites(program, block_index, &mut rewrites);
+        if loads_after_store(&program.blocks[block_index].ops, &roles) {
+            collect_block_rewrites(program, block_index, &mut rewrites);
+        }
     }
     if rewrites.is_empty() {
         return;
@@ -144,6 +156,44 @@ fn memloc_load(kind: &PrimitiveOpKind) -> Option<(u8, u32, u64)> {
         PrimitiveOpKind::F64Load { offset, memidx: 0 } => Some((3, *offset, 8)),
         _ => None,
     }
+}
+
+/// How a primitive can take part in a store window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemlocRole {
+    None,
+    Store,
+    Load,
+}
+
+impl MemlocRole {
+    fn of(kind: &PrimitiveOpKind) -> Self {
+        if memloc_store(kind).is_some() {
+            Self::Store
+        } else if memloc_load(kind).is_some() {
+            Self::Load
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Whether some memloc load follows a memloc store with no call in between,
+/// without which no window can close.
+fn loads_after_store(ops: &[SsaInst], roles: &[MemlocRole]) -> bool {
+    let mut stored = false;
+    for inst in ops {
+        if inst.op == SsaOp::CALL {
+            stored = false;
+        } else if let Some(pool_idx) = inst.op.as_primitive_idx() {
+            match roles[pool_idx as usize] {
+                MemlocRole::Store => stored = true,
+                MemlocRole::Load if stored => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Byte range of any store whose address resolves to `root + const`:
