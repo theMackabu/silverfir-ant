@@ -62,6 +62,11 @@ impl CellSet {
     }
 
     #[inline]
+    pub(crate) fn as_slice(&self) -> &[CellId] {
+        &self.cells
+    }
+
+    #[inline]
     pub(crate) fn iter(&self) -> core::slice::Iter<'_, CellId> {
         self.cells.iter()
     }

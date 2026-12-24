@@ -142,38 +142,42 @@ pub(super) struct BlockState {
 }
 
 impl BlockState {
-    pub(super) fn from_entry(
-        entry: TransientContract<'_>,
-        full_stack_types: &[ValueType],
-        params: &[SsaValue],
-        gp_unit_bytes: u8,
-        gp_live_budget: u8,
-        fp_live_budget: u8,
-    ) -> Result<Self, WasmError> {
-        debug_assert!(
-            full_stack_types.len() >= entry.stack_height as usize,
-            "from_entry: stack_types.len()={} < stack_height={}",
-            full_stack_types.len(),
-            entry.stack_height,
-        );
-        let window = Window::new(
-            entry.stack_height,
-            entry.spill_depth,
-            full_stack_types.to_vec().into(),
-            entry.live_types.to_vec().into(),
-            collections::vec![None; params.len()],
-        );
-        let state = Self {
+    pub(super) fn new(gp_unit_bytes: u8, gp_live_budget: u8, fp_live_budget: u8) -> Self {
+        Self {
             gp_unit_bytes,
             gp_live_budget,
             fp_live_budget,
-            window,
-            live: params.to_vec().into(),
+            window: Window::default(),
+            live: collections::Vec::new(),
             ops: collections::Vec::new(),
             extra_args: collections::Vec::new(),
-        };
-        state.ensure_live_fit("block entry")?;
-        Ok(state)
+        }
+    }
+
+    /// Start a block at its planned entry, keeping the storage of earlier ones.
+    pub(super) fn open_block(
+        &mut self,
+        entry: TransientContract<'_>,
+        full_stack_types: &[ValueType],
+        params: &[SsaValue],
+    ) -> Result<(), WasmError> {
+        debug_assert!(
+            full_stack_types.len() >= entry.stack_height as usize,
+            "open_block: stack_types.len()={} < stack_height={}",
+            full_stack_types.len(),
+            entry.stack_height,
+        );
+        self.window.reset_without_aliases(
+            entry.stack_height,
+            entry.spill_depth,
+            full_stack_types,
+            entry.live_types,
+        );
+        self.live.clear();
+        self.live.extend_from_slice(params);
+        self.ops.clear();
+        self.extra_args.clear();
+        self.ensure_live_fit("block entry")
     }
 
     pub(super) fn height(&self) -> u16 {

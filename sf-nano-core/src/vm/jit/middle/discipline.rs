@@ -252,22 +252,6 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    pub(crate) fn new(
-        stack_height: u16,
-        spill_depth: u16,
-        type_stack: collections::Vec<ValueType>,
-        live_types: collections::Vec<ValueType>,
-        live_aliases: collections::Vec<Option<CellId>>,
-    ) -> Self {
-        Self {
-            stack_height,
-            spill_depth,
-            type_stack,
-            live_types,
-            live_aliases,
-        }
-    }
-
     /// Reset this window while retaining its backing storage.
     pub(crate) fn reset_without_aliases(
         &mut self,
@@ -852,13 +836,13 @@ mod tests {
     fn cached_alias_operand_does_not_pay_for_a_new_result_lane() {
         let slot = CellId(0);
         let resident = core::iter::once(slot).collect::<CellSet>();
-        let window = Window::new(
-            1,
-            0,
-            collections::vec![ValueType::I64],
-            collections::vec![ValueType::I64],
-            collections::vec![Some(slot)],
-        );
+        let window = Window {
+            stack_height: 1,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I64],
+            live_types: collections::vec![ValueType::I64],
+            live_aliases: collections::vec![Some(slot)],
+        };
 
         assert_eq!(window.required_capacity(1, (1, 0), 8, &resident), (1, 0));
         assert_eq!(
@@ -873,13 +857,13 @@ mod tests {
         let slot1 = CellId(1);
         let mut resident = [slot0, slot1].into_iter().collect::<CellSet>();
         let frame = plan_frame_layout(2, 3, 0);
-        let mut window = Window::new(
-            3,
-            0,
-            collections::vec![ValueType::I32; 3],
-            collections::vec![ValueType::I32; 3],
-            collections::vec![None, Some(slot0), Some(slot1)],
-        );
+        let mut window = Window {
+            stack_height: 3,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I32; 3],
+            live_types: collections::vec![ValueType::I32; 3],
+            live_aliases: collections::vec![None, Some(slot0), Some(slot1)],
+        };
         let mut driver = RecordingDriver::default();
 
         apply_op_discipline(
@@ -909,13 +893,13 @@ mod tests {
         let slot1 = CellId(1);
         let mut resident = [slot0, slot1].into_iter().collect::<CellSet>();
         let frame = plan_frame_layout(2, 3, 0);
-        let mut window = Window::new(
-            3,
-            0,
-            collections::vec![ValueType::I32; 3],
-            collections::vec![ValueType::I32; 3],
-            collections::vec![None, Some(slot0), Some(slot1)],
-        );
+        let mut window = Window {
+            stack_height: 3,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I32; 3],
+            live_types: collections::vec![ValueType::I32; 3],
+            live_aliases: collections::vec![None, Some(slot0), Some(slot1)],
+        };
         let mut driver = RecordingDriver::default();
 
         apply_op_discipline(
@@ -947,13 +931,13 @@ mod tests {
         let slot = CellId(0);
         let mut resident = [slot].into_iter().collect::<CellSet>();
         let frame = plan_frame_layout(1, 2, 0);
-        let mut window = Window::new(
-            2,
-            0,
-            collections::vec![ValueType::I32; 2],
-            collections::vec![ValueType::I32; 2],
-            collections::vec![Some(slot), Some(slot)],
-        );
+        let mut window = Window {
+            stack_height: 2,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I32; 2],
+            live_types: collections::vec![ValueType::I32; 2],
+            live_aliases: collections::vec![Some(slot), Some(slot)],
+        };
         let mut driver = RecordingDriver::default();
 
         apply_op_discipline(

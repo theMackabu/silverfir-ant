@@ -293,21 +293,22 @@ pub(crate) fn rewrite_function(
     let mut extra_block_cached_slots = collections::Vec::new();
     let mut extra_block_requirement_spans = collections::Vec::new();
     let mut extra_block_exit_cached_slots = collections::Vec::new();
+    // Reused by every block; finished blocks are copied out at their exact size.
+    let mut state = BlockState::new(
+        setup.gp_unit_bytes,
+        setup.gp_dynamic_budget,
+        setup.fp_dynamic_budget,
+    );
+    let mut resident_cache = CellSet::default();
+    let mut materialized_cache = CellSet::default();
     for (block_index, cfg_block) in cfg.blocks.iter().enumerate() {
         let block_entry = planner.block_open(cfg_block.id);
         let params = block_params[block_index].clone();
-        let state = BlockState::from_entry(
-            block_entry.transient,
-            block_entry.stack_types,
-            &params,
-            setup.gp_unit_bytes,
-            setup.gp_dynamic_budget,
-            setup.fp_dynamic_budget,
-        )?;
+        state.open_block(block_entry.transient, block_entry.stack_types, &params)?;
         let lowered = lower_block_range(
             cfg_block.id,
             cfg_block.range.clone(),
-            state,
+            &mut state,
             &semantic,
             &planner,
             frame,
@@ -317,6 +318,8 @@ pub(crate) fn rewrite_function(
             // we trim unused entry residents and replay only the compact cache
             // op stream to publish the realized entry/exit rows.
             planner.planned_residents(cfg_block.id),
+            &mut resident_cache,
+            &mut materialized_cache,
             &mut values,
             &mut builder,
             original_block_count,
@@ -325,11 +328,20 @@ pub(crate) fn rewrite_function(
         )?;
         let (entry_slots, entry_requirement_span) = filter_block_entry_cached_cells(
             planner.planned_residents(cfg_block.id),
-            &lowered.hint_exit_cached_cells,
-            &lowered.ops,
+            // Admission hint used to decide which untouched planned residents
+            // were actually carried through. Unlike the resident set, this
+            // intentionally ignores evictions.
+            materialized_cache.as_slice(),
+            &state.ops,
             &mut block_entry_requirement_arena,
         );
-        let exit_slots = lowered.actual_exit_cached_cells;
+        // The resident set maintained by the authoritative lowering walk. Any
+        // planned entry cell trimmed above was necessarily killed by a call or
+        // an emitted eviction, so no second replay is needed.
+        let exit_slots = resident_cache
+            .iter()
+            .copied()
+            .collect::<collections::Vec<_>>();
         // The no-output exact walker remains a debug oracle. Release builds do
         // not execute it; these rows are empty there and the branch folds away.
         if cfg!(debug_assertions) {
@@ -347,15 +359,13 @@ pub(crate) fn rewrite_function(
         block_entry_cached_cells.push(entry_slots);
         block_entry_requirement_spans.push(entry_requirement_span);
         block_exit_cached_slots.push(exit_slots);
-        let mut block = SsaBlock {
+        blocks.push(SsaBlock {
             id: SsaTarget(block_index as u32),
             params,
-            ops: lowered.ops,
-            extra_args: lowered.extra_args,
+            ops: state.ops.iter().copied().collect(),
+            extra_args: state.extra_args.iter().copied().collect(),
             terminator: lowered.terminator,
-        };
-        shrink_ssa_block_storage(&mut block);
-        blocks.push(block);
+        });
         debug_assert_eq!(
             lowered.extra_blocks.len(),
             lowered.extra_block_cached_slots.len()
@@ -508,18 +518,9 @@ fn filter_block_entry_cached_cells(
     (cells, start..requirement_arena.len())
 }
 
-struct LoweredBlock {
-    ops: collections::Vec<SsaInst>,
-    extra_args: collections::Vec<SsaOperand>,
-    terminator: SsaTerminator,
-    actual_exit_cached_cells: collections::Vec<CellId>,
-    hint_exit_cached_cells: collections::Vec<CellId>,
-    extra_blocks: collections::Vec<SsaBlock>,
-    extra_block_cached_slots: collections::Vec<collections::Vec<CellId>>,
-    extra_block_exit_cached_slots: collections::Vec<collections::Vec<CellId>>,
-}
-
 /// Lower one CFG block exactly once from the planner-chosen entry state.
+///
+/// The block's ops stay in `state`, and the two cache sets hold its exit rows.
 ///
 /// The intended long-term algorithm is:
 /// 1. start from the tentative entry boundary
@@ -529,24 +530,26 @@ struct LoweredBlock {
 fn lower_block_range(
     block_id: CfgBlockId,
     semantic_range: core::ops::Range<usize>,
-    mut state: BlockState,
+    state: &mut BlockState,
     semantic: &SemanticProgram,
     planner: &JointPlanner,
     frame: FrameLayoutPlan,
     rewrite_cfg: &RewriteCfg,
     block_params: &[collections::Vec<SsaValue>],
     entry_cached_cells: &[CellId],
+    resident_cache: &mut CellSet,
+    materialized_cache: &mut CellSet,
     values: &mut ValueAlloc,
     builder: &mut ProgramBuilder,
     original_block_count: usize,
     extra_blocks_len: usize,
     config: BackendConfig,
-) -> Result<LoweredBlock, WasmError> {
-    let mut resident_cache = entry_cached_cells.iter().copied().collect::<CellSet>();
-    let mut materialized_cache = resident_cache.clone();
+) -> Result<LoweredTerminator, WasmError> {
+    resident_cache.replace_from_iter(entry_cached_cells.iter().copied());
+    materialized_cache.replace_from_iter(entry_cached_cells.iter().copied());
     ensure_state_fits_with_cache(
-        &state,
-        &resident_cache,
+        state,
+        resident_cache,
         &semantic.local_types,
         "block entry boundary",
     )?;
@@ -561,7 +564,7 @@ fn lower_block_range(
             canonicalize_live_window_for_target(
                 target,
                 rewrite_cfg,
-                &mut state,
+                state,
                 frame,
                 values,
                 planner,
@@ -572,27 +575,27 @@ fn lower_block_range(
             block_id,
             semantic_index,
             planner,
-            &mut state,
+            state,
             frame,
             &semantic.local_types,
-            &mut resident_cache,
-            &mut materialized_cache,
+            resident_cache,
+            materialized_cache,
             values,
             builder,
             config,
         )?;
     }
 
-    let terminator = lower_block_terminator(
+    lower_block_terminator(
         semantic,
         block_id,
         last_index,
         planner,
-        &mut state,
+        state,
         frame,
         &semantic.local_types,
-        &mut resident_cache,
-        &mut materialized_cache,
+        resident_cache,
+        materialized_cache,
         rewrite_cfg,
         block_params,
         values,
@@ -600,26 +603,7 @@ fn lower_block_range(
         original_block_count,
         extra_blocks_len,
         config,
-    )?;
-
-    Ok(LoweredBlock {
-        ops: state.ops,
-        extra_args: state.extra_args,
-        terminator: terminator.terminator,
-        // This is the actual resident set maintained by the authoritative
-        // lowering walk. Any planned entry cell trimmed above was necessarily
-        // killed by a call or an emitted eviction here, so no second replay is
-        // needed to obtain the final exit row.
-        actual_exit_cached_cells: resident_cache.iter().copied().collect(),
-        // Admission hint used to decide which untouched planned residents were
-        // actually carried through. Unlike `resident_cache`, this intentionally
-        // ignores evictions; the exact exit is replayed from emitted cache ops
-        // after the entry set has been trimmed.
-        hint_exit_cached_cells: materialized_cache.iter().copied().collect(),
-        extra_blocks: terminator.extra_blocks,
-        extra_block_cached_slots: terminator.extra_block_cached_slots,
-        extra_block_exit_cached_slots: terminator.extra_block_exit_cached_slots,
-    })
+    )
 }
 
 /// Check the central joint invariant:
