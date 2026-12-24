@@ -82,6 +82,90 @@ fn sums_preserve_inputs_and_branch_on_wrapped_result() {
 }
 
 #[test]
+fn scaled_operands_match_their_shift_and_keep_both_inputs() {
+    // Left shifts by 1 to 3 fit one scaled address in an add; every other
+    // shift, amount and operation has to compute the same value without it.
+    let shifts = [("shl", 0), ("shl", 1), ("shl", 2), ("shl", 3), ("shl", 4)]
+        .into_iter()
+        .chain([("shr_u", 2), ("shr_s", 2)]);
+    for width in [32, 64] {
+        let ty = format!("i{width}");
+        for (shift, amount) in shifts.clone() {
+            for op in ["add", "sub"] {
+                let shifted =
+                    |reg: &str| format!("({ty}.{shift} (local.get {reg}) ({ty}.const {amount}))");
+                let wasm = wat::parse_str(format!(
+                    r#"(module
+                        (func (export "fresh") (param $a {ty}) (param $b {ty})
+                            (result {ty} {ty} {ty})
+                            ({ty}.{op} (local.get $a) {b})
+                            (local.get $a) (local.get $b))
+                        (func (export "into_base") (param $a {ty}) (param $b {ty})
+                            (result {ty} {ty})
+                            (local.set $a ({ty}.{op} (local.get $a) {b}))
+                            (local.get $a) (local.get $b))
+                        (func (export "into_index") (param $a {ty}) (param $b {ty})
+                            (result {ty} {ty})
+                            (local.set $b ({ty}.{op} (local.get $a) {b}))
+                            (local.get $a) (local.get $b))
+                        (func (export "self") (param $a {ty}) (result {ty} {ty})
+                            ({ty}.{op} (local.get $a) {a})
+                            (local.get $a)))"#,
+                    a = shifted("$a"),
+                    b = shifted("$b"),
+                ))
+                .unwrap();
+                let engine = Engine::new(Config::new()).unwrap();
+                let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+                let value = |x: i64| {
+                    if width == 32 {
+                        Value::I32(x as i32)
+                    } else {
+                        Value::I64(x)
+                    }
+                };
+                let eval = |a: i64, b: i64| {
+                    let b = match (shift, width) {
+                        ("shl", _) => b.wrapping_shl(amount),
+                        ("shr_u", 32) => i64::from(b as u32 >> amount),
+                        ("shr_u", _) => (b as u64 >> amount) as i64,
+                        (_, 32) => i64::from(b as i32 >> amount),
+                        _ => b >> amount,
+                    };
+                    value(if op == "add" {
+                        a.wrapping_add(b)
+                    } else {
+                        a.wrapping_sub(b)
+                    })
+                };
+                let inputs = [0, 1, -1, 0x4000_0001, i32::MIN as i64, i64::MAX, i64::MIN];
+                for a in inputs {
+                    for b in inputs {
+                        let args = [value(a), value(b)];
+                        for (name, expected) in [
+                            ("fresh", vec![eval(a, b), value(a), value(b)]),
+                            ("into_base", vec![eval(a, b), value(b)]),
+                            ("into_index", vec![value(a), eval(a, b)]),
+                        ] {
+                            assert_eq!(
+                                instance.invoke(name, &args).unwrap().as_slice(),
+                                expected.as_slice(),
+                                "{ty}.{op} {shift} {amount} {name}({a}, {b})"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        instance.invoke("self", &[value(a)]).unwrap().as_slice(),
+                        &[eval(a, a), value(a)],
+                        "{ty}.{op} {shift} {amount} self({a})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn sum_of_wrapped_i64_inputs_discards_high_halves() {
     let wasm = wat::parse_str(
         r#"(module

@@ -261,9 +261,21 @@ fn alu_ri32(e: &mut TextEmitter, digit: u8, w: bool, dst: X86Reg, imm: i32) {
 /// LEA computes a sum without overwriting either input or changing EFLAGS.
 /// A 32-bit destination truncates the effective address and clears its high half.
 pub(crate) fn lea_sum(e: &mut TextEmitter, w64: bool, dst: X86Reg, lhs: X86Reg, rhs: X86Reg) {
-    emit_rex_idx(e, w64, dst.needs_rex_ext(), rhs, lhs);
+    lea_scaled_sum(e, w64, dst, lhs, rhs, 0);
+}
+
+/// LEA dst, [base + index * (1 << scale2)], with the same rules as lea_sum.
+pub(crate) fn lea_scaled_sum(
+    e: &mut TextEmitter,
+    w64: bool,
+    dst: X86Reg,
+    base: X86Reg,
+    index: X86Reg,
+    scale2: u8,
+) {
+    emit_rex_idx(e, w64, dst.needs_rex_ext(), index, base);
     e.emit_u8(0x8D);
-    emit_modrm_mem_idx(e, dst.idx3(), lhs, rhs, 0);
+    emit_modrm_mem_idx_scaled(e, dst.idx3(), base, index, scale2, 0);
 }
 
 /// LEA dst, [base + signed displacement], with the same width rules as lea_sum.
@@ -808,20 +820,6 @@ pub(crate) fn imul_rri(e: &mut TextEmitter, w64: bool, dst: X86Reg, src: X86Reg,
         emit_modrm_rr(e, dst, src);
         emit_i32(e, imm);
     }
-}
-
-/// LEA dst, [src + src * (1 << scale2)]: multiplies by 3, 5 or 9 in one
-/// flag-preserving operation, with lea_sum's width rules.
-pub(crate) fn lea_self_scaled(
-    e: &mut TextEmitter,
-    w64: bool,
-    dst: X86Reg,
-    src: X86Reg,
-    scale2: u8,
-) {
-    emit_rex_idx(e, w64, dst.needs_rex_ext(), src, src);
-    e.emit_u8(0x8D);
-    emit_modrm_mem_idx_scaled(e, dst.idx3(), src, src, scale2, 0);
 }
 
 /// IDIV r/m64 (signed: RDX:RAX / src -> RAX=quot, RDX=rem)
@@ -1715,10 +1713,11 @@ mod multiply_by_immediate_encoding_tests {
         imul_rri(&mut text, true, X86Reg::R9, X86Reg::R10, 100_000);
         imul_rri(&mut text, true, X86Reg::RDX, X86Reg::R13, -3);
         imul_rri(&mut text, false, X86Reg::R15, X86Reg::RAX, 0x7fff_ffff);
-        lea_self_scaled(&mut text, false, X86Reg::RAX, X86Reg::RCX, 1);
-        lea_self_scaled(&mut text, true, X86Reg::R9, X86Reg::R13, 2);
-        lea_self_scaled(&mut text, true, X86Reg::R12, X86Reg::R12, 3);
-        lea_self_scaled(&mut text, false, X86Reg::RSI, X86Reg::RBP, 1);
+        lea_scaled_sum(&mut text, false, X86Reg::RAX, X86Reg::RCX, X86Reg::RCX, 1);
+        lea_scaled_sum(&mut text, true, X86Reg::R9, X86Reg::R13, X86Reg::R13, 2);
+        lea_scaled_sum(&mut text, true, X86Reg::R12, X86Reg::R12, X86Reg::R12, 3);
+        lea_scaled_sum(&mut text, false, X86Reg::RSI, X86Reg::RBP, X86Reg::RBP, 1);
+        lea_scaled_sum(&mut text, false, X86Reg::R8, X86Reg::R9, X86Reg::RDI, 2);
         let expected: &[u8] = &[
             0x6B, 0xC1, 0x0C, // imul eax, ecx, 12
             0x4D, 0x69, 0xCA, 0xA0, 0x86, 0x01, 0x00, // imul r9, r10, 100000
@@ -1728,6 +1727,7 @@ mod multiply_by_immediate_encoding_tests {
             0x4F, 0x8D, 0x4C, 0xAD, 0x00, // lea r9, [r13+r13*4+0]
             0x4F, 0x8D, 0x24, 0xE4, // lea r12, [r12+r12*8]
             0x8D, 0x74, 0x6D, 0x00, // lea esi, [rbp+rbp*2+0]
+            0x45, 0x8D, 0x04, 0xB9, // lea r8d, [r9+rdi*4]
         ];
         assert_eq!(text.finish().as_slice(), expected);
     }

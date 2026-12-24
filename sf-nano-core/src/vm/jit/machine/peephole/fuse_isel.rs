@@ -15,7 +15,8 @@
 //! 2. **Shifted operand** (`try_fuse_shifted_binop`):
 //!    `shift(rhs, #amount) + binop(lhs, shifted)` → `IntBinaryShifted { lhs, rhs, shift, amount }`
 //!    for Add/Sub/And/Or/Xor with LSL/LSR/ASR, and logical ops with ROR.
-//!    - ARM64/arm32: barrel-shifter form (1 insn). x86_64: decomposed (no gain).
+//!    - ARM64/arm32: barrel-shifter form (1 insn). x86_64: one LEA for Add with
+//!      LSL #0-3, otherwise decomposed (no gain).
 //!
 //! 3. **Test bits** (`try_fuse_test_bits`):
 //!    `And(src, mask) + IntCompare(result, 0, Eq|Ne)` → `TestBits { src, mask, kind }`

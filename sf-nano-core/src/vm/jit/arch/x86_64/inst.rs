@@ -1508,7 +1508,7 @@ impl<'a> X86_64Backend<'a> {
             }
             3 | 5 | 9 => {
                 let scale2 = (constant - 1).trailing_zeros() as u8;
-                enc::lea_self_scaled(&mut self.core.text, w64, dst, src, scale2);
+                enc::lea_scaled_sum(&mut self.core.text, w64, dst, src, src, scale2);
             }
             c => {
                 // `mul_immediate` admits a 64-bit non-power-of-two only when
@@ -2023,7 +2023,7 @@ impl<'a> X86_64Backend<'a> {
         Ok(())
     }
 
-    // ── Shifted-register binary (decomposed to shift + op) ──────────────────
+    // ── Shifted-register binary (scaled LEA, or shift + op) ──────────────────
 
     fn lower_int_binary_shifted(
         &mut self,
@@ -2035,11 +2035,16 @@ impl<'a> X86_64Backend<'a> {
         shift: MachineShiftOp,
         amount: u8,
     ) -> Result<(), WasmError> {
-        // Decompose: dst = lhs OP (rhs SHIFT amount)
-        // Step 1: shift rhs into scratch
         let dst = self.map_gp_reg(dst)?;
         let lhs = self.map_gp_reg(lhs)?;
         let rhs = self.map_gp_reg(rhs)?;
+        if op == MachineIntBinaryOp::Add && shift == MachineShiftOp::Lsl && amount <= 3 {
+            let w64 = width == MachineIntWidth::I64;
+            enc::lea_scaled_sum(&mut self.core.text, w64, dst, lhs, rhs, amount);
+            return Ok(());
+        }
+        // Decompose: dst = lhs OP (rhs SHIFT amount)
+        // Step 1: shift rhs into scratch
         let scratch = self.gp_scratch.scoped_alloc().detach();
         if *scratch != rhs {
             self.emit_gp_move_width(width, *scratch, rhs);
