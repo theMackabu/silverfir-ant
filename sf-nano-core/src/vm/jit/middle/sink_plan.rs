@@ -38,40 +38,7 @@ pub(super) fn plan_sinks(program: &mut SsaProgram) {
 
 /// Analyze one block for sink opportunities.
 fn plan_block_sinks(block: &SsaBlock, sinks: &mut [Option<CellId>]) {
-    let ops = &block.ops;
-    if ops.is_empty() {
-        return;
-    }
-    // Step 1: Record producer positions for single-result Value/Call ops. SSA
-    // values are numbered across the whole function, but this analysis is
-    // block-local, so offset the scratch array by this block's first producer.
-    // Indexing by the absolute value number made every later block allocate and
-    // clear storage for all values produced by earlier blocks.
-    let Some((value_base, value_count)) = sinkable_result_range(ops) else {
-        return;
-    };
-    let mut cache_aliases: collections::Vec<(SsaValue, CellId)> = ops
-        .iter()
-        .filter(|inst| inst.op == SsaOp::CELL_GET_CACHE && inst.result.is_some())
-        .map(|inst| (inst.result, CellId(inst.meta)))
-        .collect();
-    cache_aliases.sort_unstable_by_key(|entry| entry.0);
-    let mut producer_pos: collections::Vec<Option<u32>> = collections::vec![None; value_count];
-
-    for (pos, inst) in ops.iter().enumerate() {
-        // A primitive op always produces at most one result in the new flat
-        // IR (tri-arg ops still have a single `result` slot), so treating
-        // any primitive with a non-NONE result as single-result matches the
-        // old `results.len() == 1` predicate.
-        if let Some(result) = sinkable_result(inst) {
-            if let Some(index) = local_value_index(value_base, result, producer_pos.len()) {
-                producer_pos[index] = Some(pos as u32);
-            }
-        }
-    }
-
-    // Step 2: For each CellSetCache, check sink legality.
-    for (set_pos, inst) in ops.iter().enumerate() {
+    for (set_pos, inst) in block.ops.iter().enumerate() {
         if inst.op != SsaOp::CELL_SET_CACHE {
             continue;
         }
@@ -79,88 +46,47 @@ fn plan_block_sinks(block: &SsaBlock, sinks: &mut [Option<CellId>]) {
         let src = inst.args[0]
             .as_value()
             .expect("CellSetCache src must be an SsaValue");
-
-        let Some(local_src_idx) = local_value_index(value_base, src, producer_pos.len()) else {
-            continue;
-        };
-        let Some(prod_pos) = producer_pos[local_src_idx] else {
-            continue;
-        };
-        let prod_pos = prod_pos as usize;
-
-        if prod_pos >= set_pos {
-            continue;
-        }
-
-        // No call barrier between producer and set.
-        let has_barrier = ops[prod_pos + 1..set_pos]
-            .iter()
-            .any(|i| i.op == SsaOp::CALL);
-        if has_barrier {
-            continue;
-        }
-
-        // Value must not already be sunk elsewhere.
-        let src_idx = src.0 as usize;
-        if sinks.get(src_idx).copied().flatten().is_some() {
-            continue;
-        }
-
-        // Old value of this local must not be read between producer and set.
-        let old_value_live = ops[prod_pos + 1..set_pos].iter().any(|i| {
-            matches!(i.op, SsaOp::CELL_GET_CACHE | SsaOp::CELL_GET_SLOT) && CellId(i.meta) == slot
-        });
-        if old_value_live {
-            continue;
-        }
-
-        // The discipline pass publishes a cached local's older live snapshots
-        // immediately before overwriting that cache lane. Sinking the producer
-        // would move the overwrite earlier than those Spill ops and destroy
-        // the value before it reaches its frame slot. Keep the ordinary
-        // transient result in this case; machine lowering can then execute the
-        // planned spills before the later CellSetCache.
-        let old_alias_spilled = ops[prod_pos + 1..set_pos].iter().any(|i| {
-            if i.op != SsaOp::SPILL {
-                return false;
+        // A value sinks into at most one local.
+        if let Some(sink @ None) = sinks.get_mut(src.0 as usize) {
+            if can_sink(&block.ops[..set_pos], src, slot) {
+                *sink = Some(slot);
             }
-            i.args[0].as_value().and_then(|value| {
-                cache_aliases
-                    .binary_search_by_key(&value, |entry| entry.0)
-                    .ok()
-                    .map(|index| cache_aliases[index].1)
-            }) == Some(slot)
-        });
-        if old_alias_spilled {
-            continue;
-        }
-
-        if src_idx < sinks.len() {
-            sinks[src_idx] = Some(slot);
         }
     }
 }
 
-#[inline]
-fn sinkable_result(inst: &SsaInst) -> Option<SsaValue> {
-    ((inst.op.is_primitive() || inst.op == SsaOp::CALL) && inst.result.is_some())
-        .then_some(inst.result)
-}
-
-fn sinkable_result_range(ops: &[SsaInst]) -> Option<(SsaValue, usize)> {
-    let mut min = u32::MAX;
-    let mut max = 0u32;
-    for result in ops.iter().filter_map(sinkable_result) {
-        min = min.min(result.0);
-        max = max.max(result.0);
+/// Whether the producer of `src` may write `slot`'s cache register directly.
+///
+/// `ops` is everything before the `CellSetCache`. Walking back from the set
+/// meets each reason not to sink before the producer; values are consumed in
+/// stack order, so the producer is close.
+fn can_sink(ops: &[SsaInst], src: SsaValue, slot: CellId) -> bool {
+    for (pos, inst) in ops.iter().enumerate().rev() {
+        if inst.result == src {
+            return inst.op.is_primitive() || inst.op == SsaOp::CALL;
+        }
+        let blocked = match inst.op {
+            SsaOp::CALL => true,
+            // The old value of this local is still read.
+            SsaOp::CELL_GET_CACHE | SsaOp::CELL_GET_SLOT => CellId(inst.meta) == slot,
+            // The discipline pass publishes a cached local's older live
+            // snapshots immediately before overwriting that cache lane. Sinking
+            // the producer would move the overwrite earlier than those Spill
+            // ops and destroy the value before it reaches its frame slot.
+            SsaOp::SPILL => inst.args[0].as_value().is_some_and(|spilled| {
+                ops[..pos].iter().rev().any(|def| {
+                    def.result == spilled
+                        && def.op == SsaOp::CELL_GET_CACHE
+                        && CellId(def.meta) == slot
+                })
+            }),
+            _ => false,
+        };
+        if blocked {
+            return false;
+        }
     }
-    (min != u32::MAX).then(|| (SsaValue(min), (max - min) as usize + 1))
-}
-
-#[inline]
-fn local_value_index(base: SsaValue, value: SsaValue, len: usize) -> Option<usize> {
-    let index = value.0.checked_sub(base.0)? as usize;
-    (index < len).then_some(index)
+    false
 }
 
 #[cfg(test)]
