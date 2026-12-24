@@ -541,6 +541,10 @@ fn lower_function(
                                 mut terminator,
                                 continuation_ops,
                             } => {
+                                // The continuation does not declare params that are
+                                // still only in their arrival registers, so nothing
+                                // would keep those alive up to here.
+                                lower.publish_register_params_to_frame()?;
                                 let continuation_params =
                                     lower.split_continuation_params(&continuation_ops, &terminator);
                                 lower.release_dead_values()?;
