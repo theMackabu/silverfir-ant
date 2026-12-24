@@ -1,10 +1,11 @@
 //! Guard-page memory allocator for the native JIT backend.
 //!
-//! Reserves a large virtual address region (8 GB + 64 KB) per wasm linear
-//! memory. The committed (RW) region tracks the current memory size; the
-//! remainder is mapped PROT_NONE so that any out-of-bounds access faults
-//! into the guard region. A signal handler converts the fault to a wasm trap
-//! without explicit per-access bounds checks in JIT code.
+//! Reserves a large virtual address region per wasm linear memory: 2 GB in
+//! front of it and 8 GB + 64 KB from its start. The committed (RW) region
+//! tracks the current memory size; the rest is mapped PROT_NONE so that any
+//! out-of-bounds access faults into a guard region. A signal handler converts
+//! the fault to a wasm trap without explicit per-access bounds checks in JIT
+//! code.
 //!
 //! This module is gated on `#[cfg(sf_has_guard_pages)]`. All OS coupling
 //! — reservation, per-page commit, release — is delegated to
@@ -20,11 +21,19 @@ use tracked_alloc::{
 
 const WASM_PAGE_SIZE: usize = crate::constants::WASM_PAGE_SIZE;
 
-/// Total virtual reservation per memory: 8 GB + 64 KB.
+/// Virtual reservation from the start of a memory: 8 GB + 64 KB.
 ///
 /// wasm32 max address (2^32 - 1) + max offset (2^32 - 1) + max access (16)
 /// fits within this range. No OOB access can escape the guard region.
 const GUARD_RESERVATION: usize = 8 * 1024 * 1024 * 1024 + 64 * 1024;
+
+/// Inaccessible reservation in front of a memory: 2 GB.
+///
+/// Correct code never addresses it, because it indexes with zero-extended
+/// addresses. If the compiler ever let a sign-extended i32 through, the lowest
+/// address that could form is 2^31 bytes below the memory, and it must not
+/// reach another mapping: Linux tends to place new ones right below old ones.
+const FRONT_GUARD: usize = 1 << 31;
 
 /// Minimum guard range after the usable wasm stack.
 ///
@@ -43,6 +52,7 @@ const fn align_up(value: usize, align: usize) -> usize {
 /// The base pointer is stable for the lifetime of the allocation (no
 /// reallocation on grow). Only the committed size changes.
 pub(crate) struct GuardPageMemory {
+    /// Start of the memory, `FRONT_GUARD` bytes into the reservation.
     base: *mut u8,
     committed: usize,
     #[cfg(feature = "memprof")]
@@ -62,12 +72,14 @@ impl GuardPageMemory {
             ));
         }
 
-        let base =
-            os::reserve_guarded(GUARD_RESERVATION).map_err(|msg| WasmError::internal(msg))?;
+        let reservation = os::reserve_guarded(FRONT_GUARD + GUARD_RESERVATION)
+            .map_err(|msg| WasmError::internal(msg))?;
+        // SAFETY: the reservation extends past its front guard.
+        let base = unsafe { reservation.add(FRONT_GUARD) };
 
         if initial_bytes > 0 {
             if let Err(msg) = os::commit_guarded(base, 0, initial_bytes) {
-                os::release_guarded(base, GUARD_RESERVATION);
+                os::release_guarded(reservation, FRONT_GUARD + GUARD_RESERVATION);
                 return Err(WasmError::internal(msg));
             }
         }
@@ -134,7 +146,9 @@ impl Drop for GuardPageMemory {
     fn drop(&mut self) {
         #[cfg(feature = "memprof")]
         self.trace.remove();
-        os::release_guarded(self.base, GUARD_RESERVATION);
+        // SAFETY: `new` placed the memory this far into its reservation.
+        let reservation = unsafe { self.base.sub(FRONT_GUARD) };
+        os::release_guarded(reservation, FRONT_GUARD + GUARD_RESERVATION);
     }
 }
 
@@ -229,5 +243,51 @@ impl core::fmt::Debug for GuardPageStack {
             .field("usable", &self.usable)
             .field("guard", &self.guard)
             .finish()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Whether every byte of `start..end` is mapped with these permissions.
+    fn mapped(start: usize, end: usize, permissions: &str) -> bool {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let mut at = start;
+        for line in maps.lines() {
+            let (range, rest) = line.split_once(' ').unwrap();
+            let (low, high) = range.split_once('-').unwrap();
+            let low = usize::from_str_radix(low, 16).unwrap();
+            let high = usize::from_str_radix(high, 16).unwrap();
+            if (low..high).contains(&at) && rest.starts_with(permissions) {
+                at = high;
+            }
+        }
+        at >= end
+    }
+
+    #[test]
+    fn memory_is_enclosed_by_inaccessible_ranges_as_it_grows() {
+        // Neighbours on either side must not end up inside a guard.
+        let _before = GuardPageMemory::new(1).unwrap();
+        let mut memory = GuardPageMemory::new(0).unwrap();
+        let _after = GuardPageMemory::new(1).unwrap();
+        for grow in [0, 1, 3] {
+            memory.grow(grow).unwrap();
+            let start = memory.base() as usize;
+            let end = start + memory.len();
+            assert!(mapped(start - FRONT_GUARD, start, "---"));
+            assert!(mapped(start, end, "rw-"));
+            assert!(mapped(end, start + GUARD_RESERVATION, "---"));
+        }
+        assert_eq!(memory.len(), 4 * WASM_PAGE_SIZE);
+    }
+
+    #[test]
+    fn dropping_a_memory_releases_its_front_guard() {
+        // Without the release, this needs more than a 47-bit address space.
+        for _ in 0..20_000 {
+            GuardPageMemory::new(1).unwrap();
+        }
     }
 }
