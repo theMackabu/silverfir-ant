@@ -76,6 +76,7 @@ mod reuse_loop_context_loads;
 mod reuse_loop_frame_values;
 mod rotate_loops;
 mod simplify_demanded_bits;
+mod unroll_memory_recurrences;
 
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
@@ -373,6 +374,10 @@ pub(crate) fn optimize(program: &mut MachineProgram, config: BackendConfig) {
     // occupy register pairs that the move-only parameter binding would split.
     if !config.is_32bit_gp_target() {
         rotate_loops::rotate_loops(&mut program.blocks, entry);
+        // After every pass that improves a loop body, so the copies need none.
+        // Store forwarding of this kind is a large-core effect; small 32-bit
+        // targets keep the smaller code.
+        unroll_memory_recurrences::unroll_memory_recurrences(&mut program.blocks, entry);
     }
     // Last, so no later rewrite can change the guarding branch or the
     // edge that carries the bounded index.
