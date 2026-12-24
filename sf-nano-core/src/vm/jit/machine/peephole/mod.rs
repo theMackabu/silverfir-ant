@@ -48,6 +48,7 @@ mod fuse_isel;
 mod fuse_smull_sign_ext;
 pub(crate) mod helpers;
 mod hoist_loop_address_bases;
+mod hoist_loop_fp_constants;
 mod promote_self_loop_globals;
 mod recognize_memmove;
 mod relax_index_extends;
@@ -330,6 +331,10 @@ pub(crate) fn optimize(program: &mut MachineProgram, config: BackendConfig) {
     // `analyze_loop_graph` rewrite instructions and conditions but never
     // CFG targets, so the loop graph is still valid.
     fold_induction_offsets::fold_induction_offsets(program, &loop_graph);
+    // After the passes that match loop shapes by their parameters, and while
+    // the loop graph still describes the program: memmove recognition below
+    // can add blocks.
+    hoist_loop_fp_constants::hoist_loop_fp_constants(&mut program.blocks, &loop_graph, config);
     // Memmove recognition deliberately matches the still-explicit
     // ZeroExtend32 memory sequence, so it must precede the irreversible
     // relaxation below.

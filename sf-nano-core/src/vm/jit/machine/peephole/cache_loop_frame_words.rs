@@ -81,11 +81,11 @@ pub(super) fn cache_loop_frame_words(
     }
 }
 
-fn reg_bit(reg: MachineReg) -> u64 {
+pub(super) fn reg_bit(reg: MachineReg) -> u64 {
     1u64.checked_shl(u32::from(reg.0)).unwrap_or(0)
 }
 
-fn block_register_mask(block: &MachineBlock) -> u64 {
+pub(super) fn block_register_mask(block: &MachineBlock) -> u64 {
     let mut mask = 0;
     let mut note = |reg| mask |= reg_bit(reg);
     for param in &block.params {
@@ -290,7 +290,7 @@ fn try_cache_word(
     }
 }
 
-fn transparent(kind: &MachineInstKind) -> bool {
+pub(super) fn transparent(kind: &MachineInstKind) -> bool {
     matches!(
         kind,
         MachineInstKind::Move { .. }
