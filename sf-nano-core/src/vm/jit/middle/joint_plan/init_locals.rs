@@ -17,10 +17,10 @@
 //! that local as needing initialization (`reads_init[i] = true`).
 //!
 //! Structured control flow is tracked with a frame stack:
-//! - **Block** scopes: branches out (`Br`/`BrIf`/`BrTable`) intersect the
-//!   current `def_set` into the frame's `branch_def_set`. At `End`, the
-//!   post-block `def_set` is the meet of the fall-through state (if reachable)
-//!   and the branch state.
+//! - **Block** and **TryTable** scopes: branches out (`Br`/`BrIf`/`BrTable`)
+//!   intersect the current `def_set` into the frame's `branch_def_set`. At
+//!   `End`, the post-block `def_set` is the meet of the fall-through state (if
+//!   reachable) and the branch state.
 //! - **If/Else** scopes: after `Else`, restore entry `def_set`; at `End`, meet
 //!   both arms (each with its own reachability) plus any branches out.
 //! - **Loop** scopes: branches out of loops target the loop header (which is
@@ -29,6 +29,9 @@
 //!   `def_set` for the first iteration; subsequent iterations would see at
 //!   least the same writes, so a single forward pass is conservatively
 //!   correct.
+//!
+//! A `try_table`'s catch clauses are not edges here: decode resolves each throw
+//! that a clause catches to a `Br`, which records the state at the throw.
 //!
 //! Reachability: `Br`/`BrTable`/`Return*`/`Unreachable` set `reachable=false`.
 //! Reads on unreachable code are not counted.
@@ -73,7 +76,7 @@ pub(crate) fn locals_reads_before_write(semantic: &SemanticProgram) -> collectio
 
     for op in &semantic.ops {
         match op.kind {
-            SemanticOpKind::Block { .. } => {
+            SemanticOpKind::Block { .. } | SemanticOpKind::TryTable { .. } => {
                 stack.push(Frame {
                     kind: FrameKind::Block,
                     entry_def_set: def_set.clone(),
