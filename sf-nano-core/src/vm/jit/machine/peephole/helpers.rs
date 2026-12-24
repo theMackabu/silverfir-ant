@@ -443,15 +443,6 @@ pub(crate) fn terminator_uses_reg(term: &MachineTerminator, reg: MachineReg) -> 
     found
 }
 
-/// Check whether a terminator reads `reg` outside its CFG edge arguments.
-pub(super) fn terminator_non_edge_uses_reg(term: &MachineTerminator, reg: MachineReg) -> bool {
-    let mut found = false;
-    visit_terminator_non_edge_source_regs(term, |source| {
-        found |= source == reg;
-    });
-    found
-}
-
 /// Visit every register a terminator reads outside its CFG edge arguments.
 ///
 /// Edge arguments carry values to successor parameters; they are dependencies

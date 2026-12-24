@@ -3,12 +3,10 @@
 
 use crate::collections;
 use crate::vm::jit::machine::machine_ir::{
-    MachineBlock, MachineReg, MachineTerminator, MachineValue,
+    MachineBlock, MachineBlockParam, MachineReg, MachineTerminator, MachineValue,
 };
 
-use super::helpers::{
-    terminator_non_edge_uses_reg, visit_source_values, visit_terminator_non_edge_source_regs,
-};
+use super::helpers::{visit_source_values, visit_terminator_non_edge_source_regs};
 use super::hoist_loop_address_bases::{block_index_for_id, visit_edges, visit_edges_mut};
 
 /// The current block's parameters whose fate is still open, by register.
@@ -26,11 +24,9 @@ impl OpenParams {
         self.node_of_reg.get(usize::from(reg.0)).copied().flatten()
     }
 
-    /// Returns the earlier binding of the same register, if there is one.
-    fn insert(&mut self, reg: MachineReg, node: usize) -> Option<usize> {
+    fn insert(&mut self, reg: MachineReg, node: usize) {
         let displaced = self.node_of_reg[usize::from(reg.0)].replace(node);
         self.count += usize::from(displaced.is_none());
-        displaced
     }
 
     fn settle(&mut self, reg: MachineReg) -> Option<usize> {
@@ -71,13 +67,11 @@ pub(super) fn eliminate_dead_params(blocks: &mut [MachineBlock]) {
 
     for (block_index, block) in blocks.iter().enumerate() {
         for (param_index, param) in block.params.iter().enumerate() {
-            // A block can bind one register twice, as a value and as its
-            // cached cell. The last binding stands for the register; an
-            // earlier one stays only if the terminator reads the register.
-            let node = param_offsets[block_index] + param_index;
-            if let Some(displaced) = open.insert(param.reg, node) {
-                useful[displaced] = terminator_non_edge_uses_reg(&block.terminator, param.reg);
-            }
+            // A call result placed in its cached cell's lane binds that
+            // register twice in the continuation, as a value and as the
+            // cell. Both arguments are the register itself, so the last
+            // binding stands for it and the earlier one is dead.
+            open.insert(param.reg, param_offsets[block_index] + param_index);
         }
 
         // Uses are visited before definitions so an instruction that reads
@@ -162,6 +156,10 @@ pub(super) fn eliminate_dead_params(blocks: &mut [MachineBlock]) {
             let Some(target_index) = block_index_for_id(blocks, edge.target) else {
                 return;
             };
+            debug_assert!(
+                rebound_params_agree(&blocks[target_index].params, &edge.args),
+                "a register bound twice must receive one value"
+            );
             let target_useful =
                 &useful[param_offsets[target_index]..param_offsets[target_index + 1]];
             retain_useful(&mut edge.args, target_useful);
@@ -172,6 +170,20 @@ pub(super) fn eliminate_dead_params(blocks: &mut [MachineBlock]) {
         let block_useful = &useful[param_offsets[block_index]..param_offsets[block_index + 1]];
         retain_useful(&mut block.params, block_useful);
     }
+}
+
+/// Whether parameters that share a register also share their argument.
+fn rebound_params_agree(params: &[MachineBlockParam], args: &[MachineValue]) -> bool {
+    params
+        .iter()
+        .zip(args)
+        .enumerate()
+        .all(|(index, (param, arg))| {
+            params[..index]
+                .iter()
+                .zip(args)
+                .all(|(earlier, earlier_arg)| earlier.reg != param.reg || earlier_arg == arg)
+        })
 }
 
 /// Drop the items whose parameter is dead. Items past the parameter list stay.
@@ -191,8 +203,8 @@ fn retain_useful<T>(items: &mut collections::Vec<T>, useful: &[bool]) {
 mod tests {
     use super::*;
     use crate::vm::jit::machine::machine_ir::{
-        MachineBlockId, MachineBlockParam, MachineBranchCond, MachineEdge, MachineInst,
-        MachineInstKind, MachineRegOwner, MachineStorageType,
+        MachineBlockId, MachineBranchCond, MachineEdge, MachineInst, MachineInstKind,
+        MachineRegOwner, MachineStorageType,
     };
 
     fn edge(target: u32, args: &[MachineReg]) -> MachineEdge {
@@ -218,6 +230,41 @@ mod tests {
             ops,
             terminator,
         }
+    }
+
+    #[test]
+    fn keeps_only_the_cell_when_a_register_is_bound_as_value_and_cell() {
+        let reg = MachineReg(4);
+        let mut blocks = collections::vec![
+            block(
+                0,
+                &[reg],
+                collections::Vec::new(),
+                MachineTerminator::Jump(edge(1, &[reg, reg])),
+            ),
+            block(
+                1,
+                &[reg, reg],
+                collections::Vec::new(),
+                MachineTerminator::Branch {
+                    cond: MachineBranchCond::Value(MachineValue::Reg(reg)),
+                    then_edge: edge(2, &[]),
+                    else_edge: edge(2, &[]),
+                },
+            ),
+            block(2, &[], collections::Vec::new(), MachineTerminator::Return),
+        ];
+        let cell = MachineBlockParam::gp_word(reg).with_owner(MachineRegOwner::CachedCell);
+        blocks[1].params[1] = cell;
+
+        eliminate_dead_params(&mut blocks);
+
+        assert_eq!(blocks[1].params, collections::vec![cell]);
+        assert_eq!(blocks[0].params.len(), 1);
+        assert_eq!(
+            blocks[0].terminator,
+            MachineTerminator::Jump(edge(1, &[reg]))
+        );
     }
 
     #[test]
