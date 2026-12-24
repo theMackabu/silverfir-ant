@@ -173,3 +173,73 @@ fn nested_expressions_keep_their_value_and_side_effects() {
         .invoke("loaded", &[Value::F64(1.0), Value::I32(-8)])
         .is_err());
 }
+
+/// Every integer-to-float conversion rounds as Rust's does, whatever the
+/// result register held before. The unsigned 64-bit ones halve large inputs.
+#[test]
+fn integer_conversions_round_correctly_over_a_stale_register() {
+    let mut module = String::from("(module");
+    for float in ["f32", "f64"] {
+        for int in ["i32", "i64"] {
+            for sign in ["s", "u"] {
+                module.push_str(&format!(
+                    r#"(func (export "{float}_{int}_{sign}") (param $x {int}) (param $y {float})
+                        (result {float} {float})
+                        ({float}.div (local.get $y) (local.get $y))
+                        ({float}.convert_{int}_{sign} (local.get $x)))"#
+                ));
+            }
+        }
+    }
+    module.push(')');
+    let wasm = wat::parse_str(module).unwrap();
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+    let mut call = |name: &str, x: Value| {
+        let stale = if name.starts_with("f32") {
+            Value::F32(3.0)
+        } else {
+            Value::F64(3.0)
+        };
+        instance.invoke(name, &[x, stale]).unwrap()[1].clone()
+    };
+    let mut inputs = vec![0u64, 1, 0x0100_0001, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    for shift in [24, 53, 63] {
+        let edge = 1u64 << shift;
+        inputs.extend([
+            edge - 1,
+            edge,
+            edge + 1,
+            edge | edge >> 24,
+            edge | edge >> 53,
+        ]);
+    }
+    // Halfway cases of the halving path, where a lost low bit rounds wrongly.
+    inputs.extend([0x8000_0080_0000_0001, 0x8000_0000_0000_0401, u64::MAX]);
+    for bits in inputs {
+        let (x32, x64) = (Value::I32(bits as i32), Value::I64(bits as i64));
+        assert_eq!(
+            call("f32_i32_s", x32.clone()),
+            Value::F32(bits as i32 as f32)
+        );
+        assert_eq!(
+            call("f32_i32_u", x32.clone()),
+            Value::F32(bits as u32 as f32)
+        );
+        assert_eq!(
+            call("f64_i32_s", x32.clone()),
+            Value::F64(bits as i32 as f64)
+        );
+        assert_eq!(call("f64_i32_u", x32), Value::F64(bits as u32 as f64));
+        assert_eq!(
+            call("f32_i64_s", x64.clone()),
+            Value::F32(bits as i64 as f32)
+        );
+        assert_eq!(call("f32_i64_u", x64.clone()), Value::F32(bits as f32));
+        assert_eq!(
+            call("f64_i64_s", x64.clone()),
+            Value::F64(bits as i64 as f64)
+        );
+        assert_eq!(call("f64_i64_u", x64), Value::F64(bits as f64));
+    }
+}

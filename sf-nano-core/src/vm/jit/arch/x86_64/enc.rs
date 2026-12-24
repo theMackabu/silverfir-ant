@@ -1785,6 +1785,27 @@ mod vex_scalar_encoding_tests {
     }
 
     #[test]
+    fn vex_int_to_float_conversions_match_gnu_as() {
+        use X86Reg::*;
+        // `vcvtsi2sd %eax, %xmm1, %xmm2` and so on: (f64, 64-bit source).
+        let cases: [(bool, bool, Xmm, Xmm, X86Reg, &[u8]); 8] = [
+            (true, false, 2, 1, RAX, &[0xC5, 0xF3, 0x2A, 0xD0]),
+            (true, false, 10, 1, R8, &[0xC4, 0x41, 0x73, 0x2A, 0xD0]),
+            (true, true, 15, 1, RAX, &[0xC4, 0x61, 0xF3, 0x2A, 0xF8]),
+            (true, true, 3, 1, R15, &[0xC4, 0xC1, 0xF3, 0x2A, 0xDF]),
+            (false, false, 8, 1, RDI, &[0xC5, 0x72, 0x2A, 0xC7]),
+            (false, false, 2, 1, R11, &[0xC4, 0xC1, 0x72, 0x2A, 0xD3]),
+            (false, true, 7, 1, RSI, &[0xC4, 0xE1, 0xF2, 0x2A, 0xFE]),
+            (false, true, 14, 9, R13, &[0xC4, 0x41, 0xB2, 0x2A, 0xF5]),
+        ];
+        for (double, wide, dst, merge, src, expected) in cases {
+            let mut text = TextEmitter::new();
+            vex_cvtsi2f(&mut text, double, wide, dst, merge, src);
+            assert_eq!(text.finish().as_slice(), expected, "{dst} {merge} {src:?}");
+        }
+    }
+
+    #[test]
     fn vex_scalar_memory_forms_match_gnu_as() {
         use X86Reg::*;
         let base = |base, disp| XmmMem::Base { base, disp };
@@ -2214,6 +2235,30 @@ pub(crate) fn vex_scalar_rrr(
     }
     e.emit_u8(op as u8);
     emit_xmm_modrm_rr(e, dst, src2);
+}
+
+/// VEX `VCVTSI2SD`/`VCVTSI2SS dst, merge, r32/r64`. The bits above the result
+/// come from `merge`, so unlike the SSE form it does not wait for the previous
+/// value of `dst`.
+pub(crate) fn vex_cvtsi2f(
+    e: &mut TextEmitter,
+    double: bool,
+    wide: bool,
+    dst: Xmm,
+    merge: Xmm,
+    src: X86Reg,
+) {
+    let r = u8::from(dst < 8) << 7;
+    let vvvv_pp = (!merge & 15) << 3 | if double { 0b11 } else { 0b10 };
+    if wide || src.needs_rex_ext() {
+        // Only the three-byte prefix has VEX.W and VEX.B.
+        let b = u8::from(!src.needs_rex_ext()) << 5;
+        e.emit_bytes(&[0xC4, r | 0x40 | b | 0x01, u8::from(wide) << 7 | vvvv_pp]);
+    } else {
+        e.emit_bytes(&[0xC5, r | vvvv_pp]);
+    }
+    e.emit_u8(0x2A);
+    emit_xmm_modrm_rr(e, dst, src.idx());
 }
 
 /// Memory source of a scalar FP instruction.

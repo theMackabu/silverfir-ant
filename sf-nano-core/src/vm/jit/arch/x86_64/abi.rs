@@ -117,6 +117,12 @@ pub(super) use super::callconv::{C_ARG0, C_ARG1, C_ARG2, C_RET0};
 pub(super) const W2W_GP_RET0: X86Reg = X86Reg::RDX;
 pub(super) const W2W_FP_RET0: u32 = REG_PLAN.fp_scratch[0];
 
+/// Merge source for VEX instructions whose upper result bits do not matter.
+/// Its last write must be cheap, or the reader waits for an unrelated result:
+/// lowering puts constants and masks here, never a quotient or square root.
+/// XMM0 will not do, since it carries call results.
+pub(super) const FP_MERGE_SOURCE: u32 = REG_PLAN.fp_scratch[1];
+
 // ── Derived config ───────────────────────────────────────────────────────────
 
 const SCALAR_CALL_SCRATCH_SLOTS: u16 = 3;

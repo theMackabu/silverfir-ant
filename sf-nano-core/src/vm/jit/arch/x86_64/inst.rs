@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::{
+    abi::FP_MERGE_SOURCE,
     backend::{FpLiteralFixup, X86_64Backend},
     enc::{self, Cc},
     fusion::map_int_cond,
@@ -2485,7 +2486,7 @@ impl<'a> X86_64Backend<'a> {
                 // CVTSI2SS xmm, r32
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F32, *fp1 as u8)?;
-                enc::cvtsi2ss_r32(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F32, false, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
             }
             MachineConvertOp::F32ConvertI32U => {
@@ -2493,13 +2494,13 @@ impl<'a> X86_64Backend<'a> {
                 enc::mov_rr_32(&mut self.core.text, *gp0, src_gp);
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F32, *fp1 as u8)?;
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, *gp0);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
             }
             MachineConvertOp::F32ConvertI64S => {
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F32, *fp1 as u8)?;
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
             }
             MachineConvertOp::F32ConvertI64U => {
@@ -2512,7 +2513,7 @@ impl<'a> X86_64Backend<'a> {
                 let large = self.core.new_label();
                 self.emit_jcc(Cc::S, large); // JS = sign flag set = bit 63 is 1
                                              // Small path: fits in i64
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, src_gp);
                 let done = self.core.new_label();
                 self.emit_jmp(done);
                 // Large path: bit 63 set
@@ -2522,7 +2523,7 @@ impl<'a> X86_64Backend<'a> {
                 enc::shr_imm_64(&mut self.core.text, *gp0, 1); // src >> 1
                 enc::and_ri_32(&mut self.core.text, *gp1, 1); // src & 1 (preserve LSB)
                 enc::or_rr_64(&mut self.core.text, *gp0, *gp1); // (src >> 1) | (src & 1)
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, *gp0);
                 enc::addss(&mut self.core.text, dst_fp, dst_fp); // double it
                 self.core.bind_label(done);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
@@ -2530,20 +2531,20 @@ impl<'a> X86_64Backend<'a> {
             MachineConvertOp::F64ConvertI32S => {
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F64, *fp1 as u8)?;
-                enc::cvtsi2sd_r32(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F64, false, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
             }
             MachineConvertOp::F64ConvertI32U => {
                 enc::mov_rr_32(&mut self.core.text, *gp0, src_gp);
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F64, *fp1 as u8)?;
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, *gp0);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
             }
             MachineConvertOp::F64ConvertI64S => {
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F64, *fp1 as u8)?;
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
             }
             MachineConvertOp::F64ConvertI64U => {
@@ -2552,7 +2553,7 @@ impl<'a> X86_64Backend<'a> {
                 enc::test_rr_64(&mut self.core.text, src_gp, src_gp);
                 let large = self.core.new_label();
                 self.emit_jcc(Cc::S, large);
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, src_gp);
                 let done = self.core.new_label();
                 self.emit_jmp(done);
                 self.core.bind_label(large);
@@ -2561,7 +2562,7 @@ impl<'a> X86_64Backend<'a> {
                 enc::shr_imm_64(&mut self.core.text, *gp0, 1);
                 enc::and_ri_32(&mut self.core.text, *gp1, 1);
                 enc::or_rr_64(&mut self.core.text, *gp0, *gp1);
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, *gp0);
                 enc::addsd(&mut self.core.text, dst_fp, dst_fp);
                 self.core.bind_label(done);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
@@ -2927,7 +2928,9 @@ impl<'a> X86_64Backend<'a> {
                 // inline minsd/addsd which both clobber dst) doesn't
                 // destroy the rhs value before we use it.
                 let actual_rhs = if result_fp == rhs_fp as u8 && result_fp != lhs_fp as u8 {
-                    let scratch = *fp1 as u8;
+                    // Keep a possibly slow operand out of `FP_MERGE_SOURCE`
+                    // unless lhs already occupies the other scratch.
+                    let scratch = if lhs_fp == *fp0 { *fp1 } else { *fp0 } as u8;
                     match width {
                         MachineFloatWidth::F32 => {
                             enc::movaps_rr(&mut self.core.text, scratch, rhs_fp as u8)
@@ -3097,6 +3100,22 @@ impl<'a> X86_64Backend<'a> {
             enc::xorps(&mut self.core.text, dst_fp, dst_fp);
         }
         Ok(dst_fp)
+    }
+
+    /// Convert the signed integer in `src`, 64-bit if `wide`, into `dst`.
+    fn emit_int_to_float(&mut self, width: MachineFloatWidth, wide: bool, dst: u8, src: X86Reg) {
+        let double = width == MachineFloatWidth::F64;
+        let text = &mut self.core.text;
+        if super::cpu::has_avx() && !super::cpu::clear_int_to_float_dst() {
+            enc::vex_cvtsi2f(text, double, wide, dst, FP_MERGE_SOURCE as u8, src);
+            return;
+        }
+        match (double, wide) {
+            (false, false) => enc::cvtsi2ss_r32(text, dst, src),
+            (false, true) => enc::cvtsi2ss_r64(text, dst, src),
+            (true, false) => enc::cvtsi2sd_r32(text, dst, src),
+            (true, true) => enc::cvtsi2sd_r64(text, dst, src),
+        }
     }
 
     /// If dst is a GP register, move float result from XMM to GP.
