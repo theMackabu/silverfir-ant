@@ -719,11 +719,15 @@ unwind path.
 ### Block layout — continuation fall-through
 
 The shared block layout pass in
-`CompilerCore::extend_block_trace`/`block_layout` treats every
+`lay_out_blocks` in `arch/common/core.rs` treats every
 `Call` continuation as a preferred fall-through target. When the layout
 pass succeeds in placing the continuation block immediately after the
 call site, the backend's compiled-call lowering elides the trailing
 `b continuation_label` (or `jmp` / `b` on other architectures).
+
+At a branch the else successor falls through, unless only the then successor
+closes a loop, that is, jumps straight back to a block already laid out. That
+one then follows the branch, so the loop runs without an extra taken jump.
 
 Arm64 direct-call veneers and their address literals must not sit in the
 fall-through path between the call and the continuation block, or they would be

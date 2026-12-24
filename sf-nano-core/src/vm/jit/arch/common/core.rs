@@ -17,7 +17,7 @@ use crate::{
 use crate::vm::jit::machine::low32_liveness::Low32DeadHiDefs;
 use crate::vm::jit::runtime::code::CodegenModuleView;
 
-use super::helpers::{trap_kind_index, MACHINE_TRAP_KIND_COUNT};
+use super::helpers::{is_identity_edge, trap_kind_index, MACHINE_TRAP_KIND_COUNT};
 use super::text_emitter::TextEmitter;
 #[cfg(sf_has_debug_regions)]
 use super::types::DebugRegion;
@@ -358,111 +358,11 @@ impl<'a> CompilerCore<'a> {
     // ── Block layout ─────────────────────────────────────────────────────
 
     pub(crate) fn block_layout(&self) -> Result<collections::Vec<MachineBlockId>, WasmError> {
-        let function = self.mir_function()?;
-        let blocks = &function.program.blocks;
-        let mut order = collections::Vec::with_capacity(blocks.len());
-        let mut seen = collections::vec![false; blocks.len()];
-        let mut worklist = collections::vec![function.program.entry];
-
-        while let Some(start) = worklist.pop() {
-            self.extend_block_trace(start, blocks, &mut seen, &mut order, &mut worklist);
-        }
-
-        for block in blocks {
-            if seen[block.id.as_usize()] {
-                continue;
-            }
-            worklist.push(block.id);
-            while let Some(start) = worklist.pop() {
-                self.extend_block_trace(start, blocks, &mut seen, &mut order, &mut worklist);
-            }
-        }
-
-        Ok(order)
-    }
-
-    fn extend_block_trace(
-        &self,
-        start: MachineBlockId,
-        blocks: &[MachineBlock],
-        seen: &mut [bool],
-        order: &mut collections::Vec<MachineBlockId>,
-        worklist: &mut collections::Vec<MachineBlockId>,
-    ) {
-        let mut current = Some(start);
-        while let Some(block_id) = current {
-            let Some(block) = blocks.get(block_id.as_usize()) else {
-                break;
-            };
-            if seen[block_id.as_usize()] {
-                break;
-            }
-            seen[block_id.as_usize()] = true;
-            order.push(block_id);
-
-            let mut fallthrough = None;
-            match &block.terminator {
-                MachineTerminator::Jump(edge) => {
-                    if self.is_identity_edge(blocks, edge.target, &edge.args) {
-                        fallthrough = Some(edge.target);
-                    } else {
-                        worklist.push(edge.target);
-                    }
-                }
-                MachineTerminator::Branch {
-                    then_edge,
-                    else_edge,
-                    ..
-                } => {
-                    if self.is_identity_edge(blocks, else_edge.target, &else_edge.args) {
-                        fallthrough = Some(else_edge.target);
-                        worklist.push(then_edge.target);
-                    } else {
-                        worklist.push(else_edge.target);
-                        worklist.push(then_edge.target);
-                    }
-                }
-                MachineTerminator::JumpTable { entries, .. } => {
-                    for edge in entries.iter().rev() {
-                        worklist.push(edge.target);
-                    }
-                }
-                MachineTerminator::Call { success, .. } => {
-                    fallthrough = Some(success.target);
-                }
-                MachineTerminator::TailCall { .. }
-                | MachineTerminator::Return
-                | MachineTerminator::ReturnScalar { .. }
-                | MachineTerminator::Trap { .. } => {}
-            }
-
-            current = fallthrough.filter(|target| !seen[target.as_usize()]);
-        }
+        let program = &self.mir_function()?.program;
+        Ok(lay_out_blocks(&program.blocks, program.entry))
     }
 
     // ── Edge management ──────────────────────────────────────────────────
-
-    pub(crate) fn is_identity_edge(
-        &self,
-        blocks: &[MachineBlock],
-        target: MachineBlockId,
-        args: &[MachineValue],
-    ) -> bool {
-        let Some(block) = blocks.get(target.as_usize()) else {
-            return false;
-        };
-        if block.params.len() != args.len() {
-            return false;
-        }
-        block
-            .params
-            .iter()
-            .zip(args.iter())
-            .all(|(param, arg)| match arg {
-                MachineValue::Reg(r) | MachineValue::ReservedReg(r) => *r == param.reg,
-                MachineValue::Imm64(_) => false,
-            })
-    }
 
     /// Returns a label for the edge. If the edge is an identity mapping
     /// (no copies needed), returns the target block's label directly.
@@ -473,7 +373,7 @@ impl<'a> CompilerCore<'a> {
         args: &[MachineValue],
     ) -> Result<usize, WasmError> {
         let blocks = self.mir_blocks()?;
-        if self.is_identity_edge(blocks, target, args) {
+        if is_identity_edge(blocks, target, args) {
             return self.block_label(target);
         }
         self.add_edge_stub(target, args)
@@ -627,5 +527,201 @@ impl<'a> CompilerCore<'a> {
             #[cfg(sf_has_debug_regions)]
             debug_regions,
         })
+    }
+}
+
+/// Order the blocks so that likely successors follow each other.
+fn lay_out_blocks(
+    blocks: &[MachineBlock],
+    entry: MachineBlockId,
+) -> collections::Vec<MachineBlockId> {
+    let mut order = collections::Vec::with_capacity(blocks.len());
+    let mut seen = collections::vec![false; blocks.len()];
+    let mut worklist = collections::vec![entry];
+
+    while let Some(start) = worklist.pop() {
+        extend_block_trace(start, blocks, &mut seen, &mut order, &mut worklist);
+    }
+
+    for block in blocks {
+        if seen[block.id.as_usize()] {
+            continue;
+        }
+        worklist.push(block.id);
+        while let Some(start) = worklist.pop() {
+            extend_block_trace(start, blocks, &mut seen, &mut order, &mut worklist);
+        }
+    }
+
+    order
+}
+
+fn extend_block_trace(
+    start: MachineBlockId,
+    blocks: &[MachineBlock],
+    seen: &mut [bool],
+    order: &mut collections::Vec<MachineBlockId>,
+    worklist: &mut collections::Vec<MachineBlockId>,
+) {
+    let mut current = Some(start);
+    while let Some(block_id) = current {
+        let Some(block) = blocks.get(block_id.as_usize()) else {
+            break;
+        };
+        if seen[block_id.as_usize()] {
+            break;
+        }
+        seen[block_id.as_usize()] = true;
+        order.push(block_id);
+
+        let mut fallthrough = None;
+        match &block.terminator {
+            MachineTerminator::Jump(edge) => {
+                if is_identity_edge(blocks, edge.target, &edge.args) {
+                    fallthrough = Some(edge.target);
+                } else {
+                    worklist.push(edge.target);
+                }
+            }
+            MachineTerminator::Branch {
+                then_edge,
+                else_edge,
+                ..
+            } => {
+                // A successor that jumps straight back to a placed block
+                // closes a loop. Keep it next to the branch: laid out
+                // later, it would cost every iteration an extra jump.
+                let closes_loop = |target: MachineBlockId| {
+                    !seen[target.as_usize()]
+                        && matches!(
+                            &blocks[target.as_usize()].terminator,
+                            MachineTerminator::Jump(back) if seen[back.target.as_usize()]
+                        )
+                };
+                if closes_loop(then_edge.target)
+                    && !closes_loop(else_edge.target)
+                    && is_identity_edge(blocks, then_edge.target, &then_edge.args)
+                {
+                    fallthrough = Some(then_edge.target);
+                    worklist.push(else_edge.target);
+                } else if is_identity_edge(blocks, else_edge.target, &else_edge.args) {
+                    fallthrough = Some(else_edge.target);
+                    worklist.push(then_edge.target);
+                } else {
+                    worklist.push(else_edge.target);
+                    worklist.push(then_edge.target);
+                }
+            }
+            MachineTerminator::JumpTable { entries, .. } => {
+                for edge in entries.iter().rev() {
+                    worklist.push(edge.target);
+                }
+            }
+            MachineTerminator::Call { success, .. } => {
+                fallthrough = Some(success.target);
+            }
+            MachineTerminator::TailCall { .. }
+            | MachineTerminator::Return
+            | MachineTerminator::ReturnScalar { .. }
+            | MachineTerminator::Trap { .. } => {}
+        }
+
+        current = fallthrough.filter(|target| !seen[target.as_usize()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::jit::machine::machine_ir::{MachineBlockParam, MachineBranchCond, MachineEdge};
+
+    const COND: MachineReg = MachineReg(4);
+
+    fn edge(target: u32) -> MachineEdge {
+        MachineEdge {
+            target: MachineBlockId(target),
+            args: collections::Vec::new(),
+        }
+    }
+
+    fn jump(target: u32) -> MachineTerminator {
+        MachineTerminator::Jump(edge(target))
+    }
+
+    fn branch(then_target: u32, else_target: u32) -> MachineTerminator {
+        MachineTerminator::Branch {
+            cond: MachineBranchCond::Value(MachineValue::Reg(COND)),
+            then_edge: edge(then_target),
+            else_edge: edge(else_target),
+        }
+    }
+
+    fn blocks(terminators: collections::Vec<MachineTerminator>) -> collections::Vec<MachineBlock> {
+        terminators
+            .into_iter()
+            .enumerate()
+            .map(|(id, terminator)| MachineBlock {
+                id: MachineBlockId(id as u32),
+                params: collections::Vec::new(),
+                ops: collections::Vec::new(),
+                terminator,
+            })
+            .collect()
+    }
+
+    fn layout(blocks: &[MachineBlock]) -> collections::Vec<u32> {
+        lay_out_blocks(blocks, MachineBlockId(0))
+            .into_iter()
+            .map(|id| id.0)
+            .collect()
+    }
+
+    #[test]
+    fn loop_closing_successor_follows_its_branch() {
+        // b1 is the loop header; b4 returns to it and b3 carries on.
+        let blocks = blocks(collections::vec![
+            jump(1),
+            jump(2),
+            branch(4, 3),
+            MachineTerminator::Return,
+            jump(1),
+        ]);
+        assert_eq!(layout(&blocks), collections::vec![0, 1, 2, 4, 3]);
+    }
+
+    #[test]
+    fn else_successor_follows_when_both_close_a_loop() {
+        let blocks = blocks(collections::vec![jump(1), branch(3, 2), jump(1), jump(1),]);
+        assert_eq!(layout(&blocks), collections::vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn placed_then_successor_leaves_the_else_successor_next() {
+        // b1 jumps to the placed entry, but is itself placed already.
+        let blocks = blocks(collections::vec![
+            branch(1, 2),
+            jump(0),
+            branch(1, 3),
+            MachineTerminator::Return,
+        ]);
+        assert_eq!(layout(&blocks), collections::vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn loop_closing_successor_needs_an_identity_edge() {
+        // Entering b4 takes a register move, so the edge needs its own code
+        // and b4 cannot be fallen into.
+        let mut blocks = blocks(collections::vec![
+            jump(1),
+            jump(2),
+            branch(4, 3),
+            MachineTerminator::Return,
+            jump(1),
+        ]);
+        blocks[4].params = collections::vec![MachineBlockParam::gp_word(MachineReg(5))];
+        if let MachineTerminator::Branch { then_edge, .. } = &mut blocks[2].terminator {
+            then_edge.args = collections::vec![MachineValue::Reg(COND)];
+        }
+        assert_eq!(layout(&blocks), collections::vec![0, 1, 2, 3, 4]);
     }
 }

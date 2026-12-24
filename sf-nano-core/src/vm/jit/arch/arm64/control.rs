@@ -13,8 +13,8 @@ use super::fusion::map_int_cond;
 use super::inst::{materialize_u64_into, prepare_gp};
 use super::reg::{Arm64FpReg, Arm64Reg};
 use super::{abi, enc};
-use crate::vm::jit::arch::common::helpers::is_fallthrough_edge;
 use crate::vm::jit::arch::common::helpers::trap_code;
+use crate::vm::jit::arch::common::helpers::{is_fallthrough_edge, is_identity_edge};
 use crate::vm::jit::arch::common::pipeline::emit_call_arg_lanes;
 use crate::vm::jit::arch::common::pipeline::emit_parallel_moves;
 use crate::vm::jit::arch::common::template::{
@@ -239,10 +239,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
                 ) {
                     return Ok(());
                 }
-                if !self
-                    .core
-                    .is_identity_edge(self.core.mir_blocks()?, edge.target, &edge.args)
-                {
+                if !is_identity_edge(self.core.mir_blocks()?, edge.target, &edge.args) {
                     return self.lower_inline_edge(edge, fallthrough);
                 }
                 let label = self.core.emit_edge(edge.target, &edge.args)?;
@@ -296,11 +293,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
         // natural fallthrough. Sending a one- or two-move hot edge through the
         // function-wide tail stub adds a second taken branch and disrupts
         // I-cache locality in tight loops.
-        if else_fallthrough
-            && !self
-                .core
-                .is_identity_edge(blocks, then_edge.target, &then_edge.args)
-        {
+        if else_fallthrough && !is_identity_edge(blocks, then_edge.target, &then_edge.args) {
             let skip = self.core.new_label();
             self.lower_branch_on_false(cond, skip)?;
             self.lower_inline_edge(then_edge, None)?;

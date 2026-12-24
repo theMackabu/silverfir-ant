@@ -21,8 +21,8 @@ use super::{
 };
 
 use crate::collections;
-use crate::vm::jit::arch::common::helpers::is_fallthrough_edge;
 use crate::vm::jit::arch::common::helpers::trap_code;
+use crate::vm::jit::arch::common::helpers::{is_fallthrough_edge, is_identity_edge};
 use crate::vm::jit::arch::common::pipeline::{emit_call_arg_lanes, emit_parallel_moves};
 use crate::vm::jit::arch::common::template::{
     decode_template_chain_next, encode_template_chain_next, TemplateBranchSense,
@@ -188,7 +188,7 @@ impl<'a> X86_64Backend<'a> {
         // Identity first, before any width lookup: identity edges emit no
         // moves and their FP args may legitimately carry values (v128)
         // outside the scalar width tracking. This mirrors `emit_edge`.
-        if !self.core.is_identity_edge(blocks, edge.target, &edge.args) {
+        if !is_identity_edge(blocks, edge.target, &edge.args) {
             let block = blocks
                 .get(edge.target.as_usize())
                 .ok_or_else(|| WasmError::internal("jump edge target block is out of range"))?;
