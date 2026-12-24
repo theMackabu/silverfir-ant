@@ -232,15 +232,9 @@ impl<'a> OpcodeHandler for FunctionValidator<'a> {
     ) -> Result<(), WasmError> {
         while let Some(decoded) = stream.next()? {
             match decoded.wasm_op {
-                WasmOpcode::OP(op) => {
-                    self.on_op(op, decoded.op_offset, decoded.next_op_offset, &decoded.imm)?
-                }
-                WasmOpcode::FC(op) => {
-                    self.on_op_fc(op, decoded.op_offset, decoded.next_op_offset, &decoded.imm)?
-                }
-                WasmOpcode::FB(op) => {
-                    self.on_op_fb(op, decoded.op_offset, decoded.next_op_offset, &decoded.imm)?
-                }
+                WasmOpcode::OP(op) => self.on_op(op, &decoded.imm)?,
+                WasmOpcode::FC(op) => self.on_op_fc(op, &decoded.imm)?,
+                WasmOpcode::FB(op) => self.on_op_fb(op, &decoded.imm)?,
                 #[cfg(sf_has_simd)]
                 WasmOpcode::FD(op) => self.on_op_fd(op, &decoded.imm)?,
             }
@@ -534,13 +528,7 @@ impl<'a> FunctionValidator<'a> {
         Ok(())
     }
 
-    fn on_op(
-        &mut self,
-        op: Opcode,
-        _op_offset: usize,
-        _next_op_offset: usize,
-        imm: &Immediate,
-    ) -> Result<(), WasmError> {
+    fn on_op(&mut self, op: Opcode, imm: &Immediate) -> Result<(), WasmError> {
         use Opcode::*;
         use ValueType::*;
         match op {
@@ -1177,13 +1165,7 @@ impl<'a> FunctionValidator<'a> {
         }
     }
 
-    fn on_op_fc(
-        &mut self,
-        op: OpcodeFC,
-        _op_offset: usize,
-        _next_op_offset: usize,
-        imm: &Immediate,
-    ) -> Result<(), WasmError> {
+    fn on_op_fc(&mut self, op: OpcodeFC, imm: &Immediate) -> Result<(), WasmError> {
         use OpcodeFC::*;
         use ValueType::*;
         match op {
@@ -1412,13 +1394,7 @@ impl<'a> FunctionValidator<'a> {
         }
     }
 
-    fn on_op_fb(
-        &mut self,
-        op: OpcodeFB,
-        _op_offset: usize,
-        _next_op_offset: usize,
-        imm: &Immediate,
-    ) -> Result<(), WasmError> {
+    fn on_op_fb(&mut self, op: OpcodeFB, imm: &Immediate) -> Result<(), WasmError> {
         use crate::{
             module::type_defs::CompositeType,
             value_type::{AbstractHeapType, HeapType, RefType},
