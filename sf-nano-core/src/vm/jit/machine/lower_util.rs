@@ -26,73 +26,55 @@ pub(super) fn cache_op_cell(inst: &SsaInst) -> Option<CellId> {
     .then_some(CellId(inst.meta))
 }
 
-#[derive(Clone, Copy)]
-struct UseCount {
-    value: SsaValue,
-    count: u32,
-}
-
-/// Compact, read-mostly use counts for one SSA block.
+/// How many uses each value has left in the block being lowered.
 ///
-/// SSA value ids are integers and the lowering pass only needs point lookups
-/// and decrements. A sorted flat vector avoids a separately allocated B-tree
-/// node for nearly every value while retaining logarithmic lookup.
+/// Value ids are dense within a function, so the counts are a table indexed by
+/// id. One table serves every block: `counted` lists the entries to clear.
 #[derive(Default)]
 pub(super) struct RemainingUses {
-    entries: collections::Vec<UseCount>,
+    counts: collections::Vec<u32>,
+    counted: collections::Vec<SsaValue>,
 }
 
 impl RemainingUses {
-    fn from_unsorted(mut entries: collections::Vec<UseCount>) -> Self {
-        entries.sort_unstable_by_key(|entry| entry.value);
-
-        let mut write = 0usize;
-        for read in 0..entries.len() {
-            let entry = entries[read];
-            if write != 0 && entries[write - 1].value == entry.value {
-                entries[write - 1].count += entry.count;
-            } else {
-                entries[write] = entry;
-                write += 1;
-            }
+    /// Forgets the previous block.
+    fn clear(&mut self) {
+        for value in self.counted.drain(..) {
+            self.counts[value.0 as usize] = 0;
         }
-        entries.truncate(write);
-        Self { entries }
     }
 
     #[inline]
-    fn index_of(&self, value: SsaValue) -> Option<usize> {
-        self.entries
-            .binary_search_by_key(&value, |entry| entry.value)
-            .ok()
+    fn record(&mut self, value: SsaValue) {
+        let index = value.0 as usize;
+        if index >= self.counts.len() {
+            self.counts.resize(index + 1, 0);
+        }
+        let count = &mut self.counts[index];
+        if *count == 0 {
+            self.counted.push(value);
+        }
+        *count += 1;
     }
 
     #[inline]
     pub(super) fn count(&self, value: SsaValue) -> u32 {
-        self.index_of(value)
-            .map(|index| self.entries[index].count)
-            .unwrap_or(0)
+        self.counts.get(value.0 as usize).copied().unwrap_or(0)
     }
 
     #[inline]
     pub(super) fn consume(&mut self, value: SsaValue) -> u32 {
-        let Some(index) = self.index_of(value) else {
+        let Some(count) = self.counts.get_mut(value.0 as usize) else {
             return 0;
         };
-        let entry = &mut self.entries[index];
-        entry.count = entry.count.saturating_sub(1);
-        entry.count
+        *count = count.saturating_sub(1);
+        *count
     }
 }
 
-#[inline]
-fn record_use(value: SsaValue, uses: &mut collections::Vec<UseCount>) {
-    uses.push(UseCount { value, count: 1 });
-}
-
-fn count_operand_use(operand: SsaOperand, uses: &mut collections::Vec<UseCount>) {
+fn count_operand_use(operand: SsaOperand, uses: &mut RemainingUses) {
     if let DecodedOperand::Value(v) = operand.decode() {
-        record_use(v, uses);
+        uses.record(v);
     }
     // Const / None operands have no SsaValue reference to track.
 }
@@ -103,14 +85,14 @@ pub(super) fn compute_remaining_uses(
     program: &SsaProgram,
     reuse: RemainingUses,
 ) -> RemainingUses {
-    let mut uses = reuse.entries;
+    let mut uses = reuse;
     uses.clear();
     for inst_idx in 0..block.ops.len() {
         match block.view(inst_idx, program) {
             SsaInstView::Spill { src, .. }
             | SsaInstView::CellSetSlot { src, .. }
             | SsaInstView::CellSetCache { src, .. } => {
-                record_use(src, &mut uses);
+                uses.record(src);
             }
             SsaInstView::Value { args, .. } => {
                 for operand in args.iter() {
@@ -127,6 +109,14 @@ pub(super) fn compute_remaining_uses(
         }
     }
 
+    // Linear SSA: ops use each value once. Only the terminator's edges may use
+    // a value again.
+    debug_assert!(
+        uses.counted.iter().all(|&value| uses.count(value) == 1),
+        "an SSA-IR value has several uses within the ops of block {:?}",
+        block.id,
+    );
+
     match &block.terminator {
         SsaTerminator::Goto(edge) => count_edge_uses(edge, &mut uses),
         SsaTerminator::Branch {
@@ -134,12 +124,12 @@ pub(super) fn compute_remaining_uses(
             then_edge,
             else_edge,
         } => {
-            record_use(*cond, &mut uses);
+            uses.record(*cond);
             count_edge_uses(then_edge, &mut uses);
             count_edge_uses(else_edge, &mut uses);
         }
         SsaTerminator::BrTable { index, entries } => {
-            record_use(*index, &mut uses);
+            uses.record(*index);
             for edge in entries {
                 count_edge_uses(edge, &mut uses);
             }
@@ -164,51 +154,16 @@ pub(super) fn compute_remaining_uses(
         }
     }
 
-    // Linear-SSA invariant: within the op stream, every SsaValue operand is
-    // used exactly once.  Const operands are not counted.  Edge bindings
-    // (terminators) may add additional uses for values that are live across
-    // block boundaries.
-    #[cfg(debug_assertions)]
-    {
-        let mut op_uses = collections::Vec::new();
-        for inst_idx in 0..block.ops.len() {
-            match block.view(inst_idx, program) {
-                SsaInstView::Spill { src, .. }
-                | SsaInstView::CellSetSlot { src, .. }
-                | SsaInstView::CellSetCache { src, .. } => {
-                    record_use(src, &mut op_uses);
-                }
-                SsaInstView::Value { args, .. } => {
-                    for operand in args.iter() {
-                        if let DecodedOperand::Value(v) = operand.decode() {
-                            record_use(v, &mut op_uses);
-                        }
-                    }
-                }
-                SsaInstView::Call(call) => count_call_uses(call, &mut op_uses),
-                _ => {}
-            }
-        }
-        let op_uses = RemainingUses::from_unsorted(op_uses);
-        for entry in &op_uses.entries {
-            debug_assert_eq!(
-                entry.count, 1,
-                "SSA-IR value {:?} has {} uses within ops (linear SSA requires exactly 1)",
-                entry.value, entry.count,
-            );
-        }
-    }
-
-    RemainingUses::from_unsorted(uses)
+    uses
 }
 
-fn count_edge_uses(edge: &SsaEdge, uses: &mut collections::Vec<UseCount>) {
+fn count_edge_uses(edge: &SsaEdge, uses: &mut RemainingUses) {
     for binding in &edge.bindings {
-        record_use(binding.value, uses);
+        uses.record(binding.value);
     }
 }
 
-fn count_call_uses(call: &SsaCallOp, uses: &mut collections::Vec<UseCount>) {
+fn count_call_uses(call: &SsaCallOp, uses: &mut RemainingUses) {
     match call {
         SsaCallOp::CallDirect { args, .. } => count_call_args_uses(args, uses),
         SsaCallOp::CallIndirect { args, index, .. } => {
@@ -224,21 +179,21 @@ fn count_call_uses(call: &SsaCallOp, uses: &mut collections::Vec<UseCount>) {
     }
 }
 
-fn count_call_args_uses(args: &SsaCallArgs, uses: &mut collections::Vec<UseCount>) {
+fn count_call_args_uses(args: &SsaCallArgs, uses: &mut RemainingUses) {
     for arg in &args.live_suffix {
-        record_use(arg.value, uses);
+        uses.record(arg.value);
     }
 }
 
-fn count_call_operand_loc_use(loc: &SsaCallOperandLoc, uses: &mut collections::Vec<UseCount>) {
+fn count_call_operand_loc_use(loc: &SsaCallOperandLoc, uses: &mut RemainingUses) {
     if let SsaCallOperandLoc::Live { value, .. } = loc {
-        record_use(*value, uses);
+        uses.record(*value);
     }
 }
 
-fn count_scalar_result_loc_use(loc: &SsaScalarResultLoc, uses: &mut collections::Vec<UseCount>) {
+fn count_scalar_result_loc_use(loc: &SsaScalarResultLoc, uses: &mut RemainingUses) {
     if let SsaScalarResultLoc::Live { value, .. } = loc {
-        record_use(*value, uses);
+        uses.record(*value);
     }
 }
 
