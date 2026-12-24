@@ -23,22 +23,24 @@ pub(crate) struct Sha256 {
     pending: [u8; 64],
     pending_len: usize,
     total_len: u64,
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
-    accelerated: bool,
+    compress: Compress,
 }
+
+/// Folds whole 64-byte blocks into the state.
+type Compress = fn(&mut [u32; 8], &[u8]);
 
 impl Sha256 {
     pub(crate) fn new() -> Self {
-        Self::with_acceleration(accelerated())
+        Self::with_compress(fastest_compress())
     }
 
-    fn with_acceleration(accelerated: bool) -> Self {
+    fn with_compress(compress: Compress) -> Self {
         Self {
             state: INITIAL,
             pending: [0; 64],
             pending_len: 0,
             total_len: 0,
-            accelerated,
+            compress,
         }
     }
 
@@ -79,30 +81,28 @@ impl Sha256 {
     }
 
     fn compress(&mut self, blocks: &[u8]) {
-        #[cfg(target_arch = "aarch64")]
-        if self.accelerated {
-            unsafe { compress_sha2(&mut self.state, blocks) };
-            return;
-        }
-        compress_portable(&mut self.state, blocks);
+        (self.compress)(&mut self.state, blocks);
     }
 }
 
-fn accelerated() -> bool {
-    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
-    {
-        true
+fn fastest_compress() -> Compress {
+    #[cfg(target_arch = "aarch64")]
+    if has_sha2() {
+        // SAFETY: the CPU has just been shown to implement the extension.
+        return |state, blocks| unsafe { compress_sha2(state, blocks) };
     }
-    #[cfg(all(target_arch = "aarch64", not(target_feature = "sha2"), sf_has_std))]
+    compress_portable
+}
+
+#[cfg(target_arch = "aarch64")]
+fn has_sha2() -> bool {
+    #[cfg(sf_has_std)]
     {
         std::arch::is_aarch64_feature_detected!("sha2")
     }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "sha2"),
-        all(target_arch = "aarch64", sf_has_std)
-    )))]
+    #[cfg(not(sf_has_std))]
     {
-        false
+        cfg!(target_feature = "sha2")
     }
 }
 
@@ -200,8 +200,8 @@ mod tests {
             .collect()
     }
 
-    fn digest(bytes: &[u8], accelerated: bool, step: usize) -> [u8; 32] {
-        let mut hasher = Sha256::with_acceleration(accelerated);
+    fn digest(bytes: &[u8], compress: Compress, step: usize) -> [u8; 32] {
+        let mut hasher = Sha256::with_compress(compress);
         for chunk in bytes.chunks(step.max(1)) {
             hasher.update(chunk);
         }
@@ -230,12 +230,15 @@ mod tests {
             ),
         ];
         for (input, expected) in cases {
-            for accelerated in [false, accelerated()] {
+            for (name, compress) in [
+                ("portable", compress_portable as Compress),
+                ("fastest", fastest_compress()),
+            ] {
                 for step in [1, 7, 63, 64, 65, 4096, usize::MAX] {
                     assert_eq!(
-                        hex(digest(input, accelerated, step)),
+                        hex(digest(input, compress, step)),
                         expected,
-                        "accelerated={accelerated} step={step}"
+                        "{name} step={step}"
                     );
                 }
             }
@@ -247,8 +250,8 @@ mod tests {
         let data: alloc::vec::Vec<u8> = (0..300u32).map(|i| (i * 31 + 7) as u8).collect();
         for len in 0..data.len() {
             assert_eq!(
-                digest(&data[..len], false, usize::MAX),
-                digest(&data[..len], accelerated(), 13),
+                digest(&data[..len], compress_portable, usize::MAX),
+                digest(&data[..len], fastest_compress(), 13),
                 "length {len}"
             );
         }
