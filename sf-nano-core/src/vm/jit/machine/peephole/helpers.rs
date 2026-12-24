@@ -1,5 +1,7 @@
 //! Shared helper functions for peephole optimization passes.
 
+use core::ops::Range;
+
 use crate::collections;
 
 use crate::vm::jit::backend::BackendConfig;
@@ -10,6 +12,26 @@ use crate::vm::jit::machine::machine_ir::{
     MachineResultSrc, MachineReturnValue, MachineStorageType, MachineTerminator, MachineValue,
     MACHINE_CTX_REG, MACHINE_FP_REG,
 };
+
+// --- Instruction rewriting ---
+
+/// `Vec::retain_mut` limited to the instructions in `range`.
+pub(super) fn retain_mut_in(
+    ops: &mut collections::Vec<MachineInst>,
+    range: Range<usize>,
+    mut keep: impl FnMut(&mut MachineInst) -> bool,
+) {
+    let mut write = range.start;
+    for read in range.clone() {
+        if keep(&mut ops[read]) {
+            if write != read {
+                ops.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    ops.drain(write..range.end);
+}
 
 // --- Instruction analysis ---
 
