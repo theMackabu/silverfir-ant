@@ -12,8 +12,11 @@ use crate::vm::jit::arch::common::backend::ArchBackend;
     sf_backend_riscv64,
     sf_backend_x64
 ))]
-use crate::vm::jit::machine::machine_ir::{MachineBlock, MachineBlockId, MachineReg, MachineValue};
-use crate::vm::jit::machine::machine_ir::{MachineConvertOp, MachineFloatWidth, MachineTrapKind};
+use crate::vm::jit::machine::machine_ir::MachineReg;
+use crate::vm::jit::machine::machine_ir::{
+    MachineBlock, MachineBlockId, MachineConvertOp, MachineFloatWidth, MachineTrapKind,
+    MachineValue,
+};
 
 // ── Trap code mapping ────────────────────────────────────────────────────────
 
