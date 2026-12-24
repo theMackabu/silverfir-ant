@@ -34,7 +34,7 @@ fn total_gp_budget_for_allocatable(allocatable_gp_budget: u8, gp_unit_bytes: u8)
 
 pub(super) struct PlannedPipeline {
     pub cfg: SemanticCfg,
-    pub planner: JointPlanner,
+    pub planner: JointPlanner<'static>,
 }
 
 #[inline]
