@@ -26,9 +26,18 @@ use crate::{
 };
 
 pub(crate) fn optimize_program(program: &mut SsaProgram) {
+    let mut scratch = FoldScratch::default();
     for block_idx in 0..program.blocks.len() {
-        fold_constants_into_operands(program, block_idx);
+        fold_constants_into_operands(program, block_idx, &mut scratch);
     }
+}
+
+/// Per-value facts of the block being folded, reused across blocks.
+#[derive(Default)]
+struct FoldScratch {
+    known_const: collections::Vec<Option<u64>>,
+    used_in_terminator: collections::Vec<bool>,
+    still_used: collections::Vec<bool>,
 }
 
 /// Absorb single-use const producers into later leaf operands and fold fully
@@ -37,7 +46,19 @@ pub(crate) fn optimize_program(program: &mut SsaProgram) {
 /// This is intentionally block-local. Once cleanup has merged trivial CFG
 /// structure, the profitable constant chains we care about are visible within
 /// one prepared SSA block.
-fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
+fn fold_constants_into_operands(
+    program: &mut SsaProgram,
+    block_idx: usize,
+    scratch: &mut FoldScratch,
+) {
+    let has_const = program.blocks[block_idx]
+        .ops
+        .iter()
+        .any(|inst| const_producer_bits(&program.primitive_pool, inst).is_some());
+    if !has_const {
+        return;
+    }
+
     // Detach the mutable block pieces so we can freely borrow the rest of the
     // program (const_pool, primitive_pool) while rewriting them.
     let mut ops = core::mem::take(&mut program.blocks[block_idx].ops);
@@ -59,34 +80,31 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
         return;
     };
 
-    let mut known_const: collections::Vec<Option<u64>> = collections::vec![None; value_count];
-    let mut used_in_terminator = collections::vec![false; value_count];
+    let FoldScratch {
+        known_const,
+        used_in_terminator,
+        still_used,
+    } = scratch;
+    known_const.clear();
+    known_const.resize(value_count, None);
+    used_in_terminator.clear();
+    used_in_terminator.resize(value_count, false);
+    still_used.clear();
+    still_used.resize(value_count, false);
 
     // Pass 1: collect Const producers.
     for inst in &ops {
-        if !inst.op.is_primitive() {
-            continue;
-        }
-        if !inst.args[0].is_none() || !inst.args[1].is_none() {
-            continue;
-        }
-        if inst.result.is_none() {
-            continue;
-        }
-        let pool_idx = inst.op.as_primitive_idx().expect("primitive op") as usize;
-        let kind = &program.primitive_pool[pool_idx];
-        if let Some(bits) = const_bits_of_primitive(kind) {
-            let value = inst.result;
-            if let Some(slot) = value_slot_mut(&mut known_const, value_base, value) {
+        if let Some(bits) = const_producer_bits(&program.primitive_pool, inst) {
+            if let Some(slot) = value_slot_mut(known_const, value_base, inst.result) {
                 *slot = Some(bits);
             }
         }
     }
-    mark_terminator_uses(&terminator, value_base, &mut used_in_terminator);
+    mark_terminator_uses(&terminator, value_base, used_in_terminator);
     for inst in &ops {
         if inst.op == SsaOp::CALL {
             if let Some(call) = program.call_ops.get(inst.meta as usize) {
-                mark_call_op_uses(call, value_base, &mut used_in_terminator);
+                mark_call_op_uses(call, value_base, used_in_terminator);
             }
         }
     }
@@ -97,13 +115,13 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
             continue;
         };
 
-        let current_kind = program.primitive_pool[pool_idx as usize].clone();
+        let kind = &program.primitive_pool[pool_idx as usize];
+        if !can_accept_const_operand(kind) {
+            continue;
+        }
         let args_len = inline_arg_count(inst);
 
-        if args_len > 0
-            && primitive_op::stack_effect(&current_kind).0 <= 2
-            && can_accept_const_operand(&current_kind)
-        {
+        if args_len > 0 && primitive_op::stack_effect(kind).0 <= 2 {
             // Gather const bit values for each arg. Fully evaluating an op is
             // restricted to one- and two-input primitives; three-input select
             // may still absorb constants from its two inline value operands
@@ -114,7 +132,7 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
             for operand in inst.args.iter().take(args_len) {
                 let bits = match operand.decode() {
                     super::ssa_ir::ir::DecodedOperand::Value(value) => {
-                        value_slot(&known_const, value_base, value)
+                        value_slot(known_const, value_base, value)
                             .copied()
                             .flatten()
                     }
@@ -136,7 +154,7 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
             }
             if all_const && const_args_len == args_len {
                 if let Some((result_bits, const_primitive)) =
-                    try_eval(&current_kind, &const_args[..const_args_len])
+                    try_eval(kind, &const_args[..const_args_len])
                 {
                     // Folding is best-effort: if the primitive pool is full
                     // (a u16-encoded SsaOp cannot address more entries), we
@@ -144,8 +162,7 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
                     if let Ok(new_pool_idx) = program.intern_primitive(const_primitive) {
                         let result = inst.result;
                         if result.is_some() {
-                            if let Some(slot) = value_slot_mut(&mut known_const, value_base, result)
-                            {
+                            if let Some(slot) = value_slot_mut(known_const, value_base, result) {
                                 *slot = Some(result_bits);
                             }
                         }
@@ -158,21 +175,19 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
             }
         }
 
-        if can_accept_const_operand(&current_kind) {
-            for operand in inst.args.iter_mut() {
-                let Some(value) = operand.as_value() else {
-                    continue;
-                };
-                if let Some(bits) = value_slot(&known_const, value_base, value)
+        for operand in inst.args.iter_mut() {
+            let Some(value) = operand.as_value() else {
+                continue;
+            };
+            if let Some(bits) = value_slot(known_const, value_base, value)
+                .copied()
+                .flatten()
+            {
+                if !value_slot(used_in_terminator, value_base, value)
                     .copied()
-                    .flatten()
+                    .unwrap_or(true)
                 {
-                    if !value_slot(&used_in_terminator, value_base, value)
-                        .copied()
-                        .unwrap_or(true)
-                    {
-                        *operand = program.intern_const(bits);
-                    }
+                    *operand = program.intern_const(bits);
                 }
             }
         }
@@ -180,12 +195,11 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
 
     // Pass 3: compute which SSA values are still used, including terminator,
     // then drop dead Const producers.
-    let mut still_used = collections::vec![false; value_count];
     for inst in &ops {
         if inst.op.is_primitive() {
             for operand in inst.args.iter() {
                 if let Some(value) = operand.as_value() {
-                    mark_value_use(value, value_base, &mut still_used);
+                    mark_value_use(value, value_base, still_used);
                 }
             }
             let pool_idx = inst.op.as_primitive_idx().expect("primitive op") as usize;
@@ -199,7 +213,7 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
                 if let Some(operands) = extra_args.get(start..end) {
                     for operand in operands {
                         if let Some(value) = operand.as_value() {
-                            mark_value_use(value, value_base, &mut still_used);
+                            mark_value_use(value, value_base, still_used);
                         }
                     }
                 }
@@ -208,12 +222,12 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
             match inst.op {
                 SsaOp::SPILL | SsaOp::CELL_SET_SLOT | SsaOp::CELL_SET_CACHE => {
                     if let Some(value) = inst.args[0].as_value() {
-                        mark_value_use(value, value_base, &mut still_used);
+                        mark_value_use(value, value_base, still_used);
                     }
                 }
                 SsaOp::CALL => {
                     if let Some(call) = program.call_ops.get(inst.meta as usize) {
-                        mark_call_op_uses(call, value_base, &mut still_used);
+                        mark_call_op_uses(call, value_base, still_used);
                     }
                 }
                 _ => {}
@@ -227,28 +241,11 @@ fn fold_constants_into_operands(program: &mut SsaProgram, block_idx: usize) {
     }
 
     ops.retain(|inst| {
-        let Some(pool_idx) = inst.op.as_primitive_idx() else {
-            return true;
-        };
-        // Candidate for removal only if this is a 0-arg 1-result op.
-        if !inst.args[0].is_none() || !inst.args[1].is_none() {
-            return true;
-        }
-        if inst.result.is_none() {
-            return true;
-        }
-        let kind = &program.primitive_pool[pool_idx as usize];
-        if !matches!(
-            kind,
-            PrimitiveOpKind::I32Const { .. }
-                | PrimitiveOpKind::I64Const { .. }
-                | PrimitiveOpKind::F32Const { .. }
-                | PrimitiveOpKind::F64Const { .. }
-        ) {
+        if const_producer_bits(&program.primitive_pool, inst).is_none() {
             return true;
         }
         // Keep the producer if the value is still consumed anywhere.
-        value_slot(&still_used, value_base, inst.result)
+        value_slot(still_used, value_base, inst.result)
             .copied()
             .unwrap_or(true)
     });
@@ -277,6 +274,15 @@ fn inline_arg_count(inst: &SsaInst) -> usize {
         }
     }
     n
+}
+
+/// The constant an op materializes, when that is all it does.
+#[inline]
+fn const_producer_bits(primitive_pool: &[PrimitiveOpKind], inst: &SsaInst) -> Option<u64> {
+    if inst.result.is_none() || !inst.args[0].is_none() || !inst.args[1].is_none() {
+        return None;
+    }
+    const_bits_of_primitive(&primitive_pool[inst.op.as_primitive_idx()? as usize])
 }
 
 #[inline]
@@ -1109,7 +1115,7 @@ fn mark_scalar_result_uses(loc: &SsaScalarResultLoc, base: SsaValue, used: &mut 
 mod tests {
     use crate::collections;
 
-    use super::{fold_constants_into_operands, SsaProgram};
+    use super::{optimize_program, SsaProgram};
     use crate::vm::{
         jit::middle::frame::{FrameSlot, FrameSpan},
         jit::middle::ssa_ir::{
@@ -1179,7 +1185,7 @@ mod tests {
             .block_entry_cache_requirements
             .push(collections::Vec::new());
 
-        fold_constants_into_operands(&mut program, 0);
+        optimize_program(&mut program);
 
         let block = &program.blocks[0];
         assert_eq!(
@@ -1239,7 +1245,7 @@ mod tests {
             .block_entry_cache_requirements
             .push(collections::Vec::new());
 
-        fold_constants_into_operands(&mut program, 0);
+        optimize_program(&mut program);
 
         let block = &program.blocks[0];
         assert_eq!(block.ops.len(), 1, "the zero producer should be removed");
@@ -1291,7 +1297,7 @@ mod tests {
             .block_entry_cache_requirements
             .push(collections::Vec::new());
 
-        fold_constants_into_operands(&mut program, 0);
+        optimize_program(&mut program);
 
         let block = &program.blocks[0];
         assert_eq!(
@@ -1354,7 +1360,7 @@ mod tests {
             .block_entry_cache_requirements
             .push(collections::Vec::new());
 
-        fold_constants_into_operands(&mut program, 0);
+        optimize_program(&mut program);
 
         let block = &program.blocks[0];
         assert_eq!(
