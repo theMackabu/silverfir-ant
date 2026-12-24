@@ -2732,6 +2732,60 @@ fn compare_spill_branch_program(spill: MachineValue) -> MachineProgram {
 }
 
 #[test]
+fn keeps_compare_read_by_an_overwriting_successor() {
+    let result = MachineReg(11);
+    let compare = MachineInst {
+        kind: MachineInstKind::IntCompare {
+            width: MachineIntWidth::I32,
+            kind: MachineCompareKind::Eq,
+            sign: MachineSign::Unsigned,
+            dst: result,
+            lhs: MachineValue::Reg(MachineReg(4)),
+            rhs: MachineValue::Imm64(0),
+        },
+    };
+    // Reads the compare result and overwrites it in one instruction.
+    let increment = MachineInst {
+        kind: MachineInstKind::IntBinary {
+            width: MachineIntWidth::I32,
+            op: MachineIntBinaryOp::Add,
+            dst: result,
+            lhs: MachineValue::Reg(result),
+            rhs: MachineValue::Imm64(1),
+        },
+    };
+    let edge = |target| MachineEdge {
+        target: MachineBlockId(target),
+        args: collections::Vec::new(),
+    };
+    let block = |id, ops, terminator| MachineBlock {
+        id: MachineBlockId(id),
+        params: collections::Vec::new(),
+        ops,
+        terminator,
+    };
+    let branch = MachineTerminator::Branch {
+        cond: MachineBranchCond::Value(MachineValue::Reg(result)),
+        then_edge: edge(1),
+        else_edge: edge(2),
+    };
+    let mut program = MachineProgram {
+        entry: MachineBlockId(0),
+        fp_reg_init_widths: collections::vec![],
+        blocks: collections::vec![
+            block(0, collections::vec![compare.clone()], branch.clone()),
+            block(1, collections::vec![increment], MachineTerminator::Return),
+            block(2, collections::Vec::new(), MachineTerminator::Return),
+        ],
+    };
+
+    optimize(&mut program, test_config(7, 8, 12, 14, 0));
+
+    assert_eq!(program.blocks[0].ops, collections::vec![compare]);
+    assert_eq!(program.blocks[0].terminator, branch);
+}
+
+#[test]
 fn fuses_compare_branch_across_a_trailing_spill() {
     let mut program = compare_spill_branch_program(MachineValue::Reg(MachineReg(7)));
 
