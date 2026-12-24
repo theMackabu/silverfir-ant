@@ -27,7 +27,7 @@
 //! Only back edges are rotated, so straight-line code keeps its layout.
 //! The parameter binding is a parallel copy written out as moves; only
 //! acyclic copies of general-purpose values qualify, so no move needs a
-//! temporary or an FP width.
+//! temporary or an FP width. FP values the loop leaves in place need no move.
 
 use crate::collections;
 use crate::vm::jit::machine::block_lists::BlockLists;
@@ -133,11 +133,9 @@ fn sequential_copies(
     }
     let mut pending: collections::Vec<(MachineBlockParam, MachineValue)> = collections::Vec::new();
     for (&param, &arg) in params.iter().zip(args) {
-        if param.ty.is_fp() {
-            return None;
-        }
         match arg {
             MachineValue::Reg(reg) if reg == param.reg => {}
+            _ if param.ty.is_fp() => return None,
             MachineValue::Reg(_) | MachineValue::Imm64(_) => pending.push((param, arg)),
             MachineValue::ReservedReg(_) => return None,
         }
@@ -318,6 +316,17 @@ mod tests {
         let before = blocks.clone();
         rotate_loops(&mut blocks, MachineBlockId(2));
         assert_eq!(blocks, before);
+    }
+
+    #[test]
+    fn rotates_past_an_fp_param_left_in_place() {
+        let mut blocks = fib_loop(&[reg(7), reg(5), reg(6)], MachineStorageType::GpI64);
+        for block in &mut blocks[1..] {
+            block.params[2].ty = MachineStorageType::Fp64;
+        }
+        rotate_loops(&mut blocks, MachineBlockId(2));
+        assert_eq!(moves(&blocks[1]), [(4, reg(7))]);
+        assert_eq!(blocks[1].terminator, blocks[2].terminator);
     }
 
     #[test]
