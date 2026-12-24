@@ -116,3 +116,60 @@ fn scalar_arithmetic_preserves_live_operands_and_ieee_results() {
         }
     }
 }
+
+/// Nested expressions keep their exact value whatever order their terms are
+/// computed in, a local written midway is read at the right time, and an
+/// out-of-bounds load still traps.
+#[test]
+fn nested_expressions_keep_their_value_and_side_effects() {
+    let wasm = wat::parse_str(
+        r#"(module
+            (memory (export "m") 1)
+            (func (export "nested") (param $a f64) (param $b f64) (param $c f64) (param $d f64)
+                (result f64)
+                (f64.add (f64.mul (local.get $a) (local.get $a))
+                    (f64.add (f64.mul (local.get $b) (local.get $c))
+                        (f64.sub (f64.mul (local.get $c) (local.get $d))
+                            (f64.add (local.get $a)
+                                (f64.mul (local.get $d)
+                                    (f64.sub (local.get $a) (local.get $b))))))))
+            (func (export "written") (param $a f64) (param $b f64) (result f64)
+                (f64.add (local.get $a)
+                    (f64.mul (local.tee $a (local.get $b))
+                        (f64.add (local.get $a) (local.get $b)))))
+            (func (export "loaded") (param $a f64) (param $p i32) (result f64)
+                (f64.add (local.get $a)
+                    (f64.mul (f64.load (local.get $p)) (local.get $a)))))"#,
+    )
+    .unwrap();
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+    let values = [0.1, -0.0, 1e300, -3.7, f64::MIN_POSITIVE, 1e16];
+    for a in values {
+        for b in values {
+            for (c, d) in [(0.3, 7.0), (1e16, -1.0), (-0.0, 0.0)] {
+                let args = [a, b, c, d].map(Value::F64);
+                let expected = a * a + (b * c + (c * d - (a + d * (a - b))));
+                assert_eq!(
+                    instance.invoke("nested", &args).unwrap(),
+                    [Value::F64(expected)]
+                );
+            }
+            assert_eq!(
+                instance
+                    .invoke("written", &[Value::F64(a), Value::F64(b)])
+                    .unwrap(),
+                [Value::F64(a + b * (b + b))]
+            );
+        }
+        assert_eq!(
+            instance
+                .invoke("loaded", &[Value::F64(a), Value::I32(8)])
+                .unwrap(),
+            [Value::F64(a + 0.0 * a)]
+        );
+    }
+    assert!(instance
+        .invoke("loaded", &[Value::F64(1.0), Value::I32(-8)])
+        .is_err());
+}

@@ -17,6 +17,7 @@ mod discipline;
 mod final_signals;
 mod joint_plan;
 mod optimize;
+mod order_fp_operands;
 mod rewrite;
 mod sink_plan;
 
@@ -70,10 +71,11 @@ pub(crate) struct PreparedFunction {
 pub(crate) fn prepare_function(
     input: PrepareInput,
     facts: ModuleFacts<'_>,
-    semantic: SemanticProgram,
+    mut semantic: SemanticProgram,
 ) -> Result<PreparedFunction, WasmError> {
     semantic.validate()?;
     semantic.ensure_prepare_supported()?;
+    order_fp_operands::order_fp_operands(&mut semantic);
 
     let frame = plan_frame_layout(
         semantic.local_count,
