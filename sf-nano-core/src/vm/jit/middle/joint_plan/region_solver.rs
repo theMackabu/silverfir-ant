@@ -16,7 +16,7 @@ use crate::{
         jit::middle::{
             budget::gp_value_budget_units,
             cell::CellId,
-            cfg::{CfgBlock, CfgTerminator, SemanticCfg},
+            cfg::{block_traps, CfgBlock, SemanticCfg},
             joint_plan::facts::{BlockCellSummary, RowSpan},
         },
         jit::wasm::semantic_ir::{SemanticOpKind, SemanticProgram},
@@ -1075,7 +1075,7 @@ fn compute_block_call_counts(
         // resident locals. Pricing these panic/bounds-check slow paths as if
         // every loop iteration crossed the call systematically evicts the hot
         // loop locals they guard.
-        if matches!(block.terminator, CfgTerminator::TrapUnreachable { .. }) {
+        if block_traps(semantic, block) {
             continue;
         }
         for semantic_index in block.range.clone() {
@@ -1297,29 +1297,29 @@ mod tests {
     #[test]
     fn calls_on_statically_trapping_paths_do_not_tax_cache_residency() {
         use crate::vm::{
-            jit::middle::cfg::{CfgBlockFlags, CfgBlockId},
-            jit::wasm::semantic_ir::SemanticOp,
+            jit::middle::cfg::CfgBlockId,
+            jit::wasm::{primitive_op::PrimitiveOpKind, semantic_ir::SemanticOp},
         };
 
         let semantic = SemanticProgram {
-            ops: collections::vec![SemanticOp {
-                kind: SemanticOpKind::CallDirect {
+            ops: [
+                SemanticOpKind::CallDirect {
                     callee: 0,
                     params: 0,
                     results: 0,
                 },
-            }],
+                SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable),
+            ]
+            .into_iter()
+            .map(|kind| SemanticOp { kind })
+            .collect(),
             ..SemanticProgram::default()
         };
         let cfg = SemanticCfg {
             entry: CfgBlockId(0),
             blocks: collections::vec![CfgBlock {
                 id: CfgBlockId(0),
-                range: 0..1,
-                preds: collections::Vec::new(),
-                succs: collections::Vec::new(),
-                terminator: CfgTerminator::TrapUnreachable { op_index: 0 },
-                flags: CfgBlockFlags::default(),
+                range: 0..2,
             }],
         };
 

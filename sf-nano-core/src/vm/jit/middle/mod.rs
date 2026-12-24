@@ -104,15 +104,12 @@ pub(crate) fn prepare_function(
         planner.preferred_preserved().iter().copied().collect();
     drop(joint_plan_phase);
 
-    let rewrite_cfg = rewrite::RewriteCfg::from_semantic_cfg(&semantic_cfg);
-    drop(semantic_cfg);
-
     let ssa_emit_phase = phase_span_with_function("ssa_emit", input.function_index);
-    let mut ssa = rewrite::rewrite_function(semantic, &rewrite_cfg, planner, frame, input.config)?;
+    let mut ssa = rewrite::rewrite_function(semantic, &semantic_cfg, planner, frame, input.config)?;
     drop(ssa_emit_phase);
-    // Nothing past rewrite_function reads semantic_cfg, so release the compact
-    // rewrite CFG before running cleanup / optimize / sink / validate.
-    drop(rewrite_cfg);
+    // Nothing past rewrite_function reads semantic_cfg, so release it before
+    // running cleanup / optimize / sink / validate.
+    drop(semantic_cfg);
 
     let ssa_cleanup_phase = phase_span_with_function("ssa_cleanup", input.function_index);
     cleanup::cleanup_program(&mut ssa);

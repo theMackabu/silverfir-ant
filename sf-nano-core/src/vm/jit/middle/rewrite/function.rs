@@ -46,50 +46,6 @@ use super::{
     state::{make_block_params, BlockState, ValueAlloc},
 };
 
-pub(crate) struct RewriteCfg {
-    entry: CfgBlockId,
-    blocks: collections::Vec<RewriteCfgBlock>,
-}
-
-struct RewriteCfgBlock {
-    id: CfgBlockId,
-    range: core::ops::Range<usize>,
-}
-
-impl RewriteCfg {
-    pub(crate) fn from_semantic_cfg(cfg: &SemanticCfg) -> Self {
-        let mut blocks = cfg
-            .blocks
-            .iter()
-            .map(|block| RewriteCfgBlock {
-                id: block.id,
-                range: block.range.clone(),
-            })
-            .collect::<collections::Vec<_>>();
-        blocks.shrink_to_fit();
-        Self {
-            entry: cfg.entry,
-            blocks,
-        }
-    }
-
-    fn block_for_semantic_index(&self, semantic_index: usize) -> Option<CfgBlockId> {
-        let mut lo = 0usize;
-        let mut hi = self.blocks.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.blocks[mid].range.end <= semantic_index {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        self.blocks
-            .get(lo)
-            .and_then(|block| block.range.contains(&semantic_index).then_some(block.id))
-    }
-}
-
 /// Scratch accumulator for the program-level pools during rewrite.
 ///
 /// The rewriter only constructs `SsaProgram` at the very end, but the
@@ -237,7 +193,7 @@ fn insert_primitive_index(index: &mut [u32], pool_idx: u32, hash: u64) {
 
 pub(crate) fn rewrite_function(
     mut semantic: SemanticProgram,
-    cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     planner: JointPlanner,
     frame: FrameLayoutPlan,
     config: BackendConfig,
@@ -533,7 +489,7 @@ fn lower_block_range(
     semantic: &SemanticProgram,
     planner: &JointPlanner,
     frame: FrameLayoutPlan,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     entry_cached_cells: &[CellId],
     resident_cache: &mut CellSet,
@@ -560,14 +516,7 @@ fn lower_block_range(
     for semantic_index in semantic_range.start..last_index {
         if matches!(semantic.ops[semantic_index].kind, SemanticOpKind::End) {
             let target = fallthrough_target(semantic_index, semantic.ops.len())?;
-            canonicalize_live_window_for_target(
-                target,
-                rewrite_cfg,
-                state,
-                frame,
-                values,
-                planner,
-            )?;
+            canonicalize_live_window_for_target(target, cfg, state, frame, values, planner)?;
         }
         lower_block_body_op(
             semantic,
@@ -595,7 +544,7 @@ fn lower_block_range(
         &semantic.local_types,
         resident_cache,
         materialized_cache,
-        rewrite_cfg,
+        cfg,
         block_params,
         values,
         builder,
@@ -1466,7 +1415,7 @@ fn lower_block_terminator(
     cell_types: &[ValueType],
     resident_cache: &mut CellSet,
     materialized_cache: &mut CellSet,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     values: &mut ValueAlloc,
     builder: &mut ProgramBuilder,
@@ -1500,7 +1449,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1511,7 +1460,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1529,7 +1478,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1540,7 +1489,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1557,7 +1506,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1568,7 +1517,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1586,7 +1535,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1597,7 +1546,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1616,7 +1565,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1627,7 +1576,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1637,7 +1586,7 @@ fn lower_block_terminator(
         | SemanticOpKind::TryTable { .. } => {
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1648,7 +1597,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1675,7 +1624,7 @@ fn lower_block_terminator(
                     fallthrough_target(semantic_index, semantic.ops.len())?,
                     *else_target,
                 ],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1686,7 +1635,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1696,7 +1645,7 @@ fn lower_block_terminator(
                 EdgeMapping::Identity,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1707,20 +1656,14 @@ fn lower_block_terminator(
             }))
         }
         SemanticOpKind::Else { end_target } => {
-            maybe_publish_live_window_for_targets(
-                &[*end_target],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[*end_target], cfg, state, frame, planner);
             Ok(LoweredTerminator::new(SsaTerminator::Goto(edge_to_target(
                 *end_target,
                 state,
                 EdgeMapping::Identity,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?)))
@@ -1728,7 +1671,7 @@ fn lower_block_terminator(
         SemanticOpKind::End => {
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1739,7 +1682,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1749,8 +1692,7 @@ fn lower_block_terminator(
             arity,
             target,
         } => {
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
+            if target_expects_canonical_payload(*target, *stack_drop, cfg, state, planner)? {
                 publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
             }
             Ok(LoweredTerminator::new(SsaTerminator::Goto(edge_to_target(
@@ -1762,7 +1704,7 @@ fn lower_block_terminator(
                 },
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?)))
@@ -1774,21 +1716,11 @@ fn lower_block_terminator(
         } => {
             let cond = state.pop_one()?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            let needs_then_bridge = target_expects_canonical_payload(
-                *target,
-                *stack_drop,
-                rewrite_cfg,
-                state,
-                planner,
-            )? && *arity != 0;
+            let needs_then_bridge =
+                target_expects_canonical_payload(*target, *stack_drop, cfg, state, planner)?
+                    && *arity != 0;
             if needs_then_bridge {
-                maybe_publish_live_window_for_targets(
-                    &[fallthrough],
-                    rewrite_cfg,
-                    state,
-                    frame,
-                    planner,
-                );
+                maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
                 let payload = state.top_values(*arity as usize)?;
                 let then_block_id = SsaTarget((original_block_count + extra_blocks_len) as u32);
                 let payload_types = payload
@@ -1802,7 +1734,7 @@ fn lower_block_terminator(
                             "taken br_if with payload must have payload span".into(),
                         )
                     })?;
-                let target_block = rewrite_cfg
+                let target_block = cfg
                     .block_for_semantic_index(target.index().as_usize())
                     .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
                 let target_params = &block_params[target_block.as_usize()];
@@ -1836,7 +1768,7 @@ fn lower_block_terminator(
                     },
                     frame,
                     values,
-                    rewrite_cfg,
+                    cfg,
                     block_params,
                     planner,
                 )?;
@@ -1846,7 +1778,7 @@ fn lower_block_terminator(
                     state,
                     frame,
                     values,
-                    rewrite_cfg,
+                    cfg,
                     block_params,
                     planner,
                 )?;
@@ -1874,22 +1806,10 @@ fn lower_block_terminator(
                         .collect()],
                 })
             } else {
-                if target_expects_canonical_payload(
-                    *target,
-                    *stack_drop,
-                    rewrite_cfg,
-                    state,
-                    planner,
-                )? {
+                if target_expects_canonical_payload(*target, *stack_drop, cfg, state, planner)? {
                     publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
                 }
-                maybe_publish_live_window_for_targets(
-                    &[fallthrough],
-                    rewrite_cfg,
-                    state,
-                    frame,
-                    planner,
-                );
+                maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
                 let then_edge = edge_to_target(
                     *target,
                     state,
@@ -1899,7 +1819,7 @@ fn lower_block_terminator(
                     },
                     frame,
                     values,
-                    rewrite_cfg,
+                    cfg,
                     block_params,
                     planner,
                 )?;
@@ -1909,7 +1829,7 @@ fn lower_block_terminator(
                     state,
                     frame,
                     values,
-                    rewrite_cfg,
+                    cfg,
                     block_params,
                     planner,
                 )?;
@@ -1937,8 +1857,7 @@ fn lower_block_terminator(
                 values,
             );
             let cond = emit_ref_is_null_condition(cond_ref, state, builder, values)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
+            if target_expects_canonical_payload(*target, *stack_drop, cfg, state, planner)? {
                 publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
             }
             let then_edge = edge_to_target(
@@ -1950,26 +1869,20 @@ fn lower_block_terminator(
                 },
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
             state.push_result(refined, *ref_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let else_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1997,26 +1910,19 @@ fn lower_block_terminator(
             );
             let cond = emit_ref_is_null_condition(cond_ref, state, builder, values)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let then_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
             state.push_result(refined, *ref_type)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
+            if target_expects_canonical_payload(*target, *stack_drop, cfg, state, planner)? {
                 publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
             }
             let else_edge = edge_to_target(
@@ -2028,7 +1934,7 @@ fn lower_block_terminator(
                 },
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -2058,8 +1964,7 @@ fn lower_block_terminator(
             );
             let cond = emit_ref_test_condition(cond_ref, *cast_type, state, builder, values)?;
             state.push_result(cast_ref, *cast_type)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
+            if target_expects_canonical_payload(*target, *stack_drop, cfg, state, planner)? {
                 publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
             }
             let then_edge = edge_to_target(
@@ -2071,27 +1976,21 @@ fn lower_block_terminator(
                 },
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
             state.consume_top(1)?;
             state.push_result(source_ref, *fail_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let else_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -2122,27 +2021,20 @@ fn lower_block_terminator(
             let cond = emit_ref_test_condition(cond_ref, *cast_type, state, builder, values)?;
             state.push_result(cast_ref, *cast_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let then_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
             state.consume_top(1)?;
             state.push_result(source_ref, *fail_type)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
+            if target_expects_canonical_payload(*target, *stack_drop, cfg, state, planner)? {
                 publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
             }
             let else_edge = edge_to_target(
@@ -2154,7 +2046,7 @@ fn lower_block_terminator(
                 },
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -2166,7 +2058,7 @@ fn lower_block_terminator(
         }
         SemanticOpKind::BrTable { entries } => {
             let index = state.pop_one()?;
-            maybe_publish_taken_branch_payloads(entries, rewrite_cfg, state, frame, planner)?;
+            maybe_publish_taken_branch_payloads(entries, cfg, state, frame, planner)?;
             let entries = entries
                 .iter()
                 .map(|entry| {
@@ -2176,7 +2068,7 @@ fn lower_block_terminator(
                         state,
                         frame,
                         values,
-                        rewrite_cfg,
+                        cfg,
                         block_params,
                         planner,
                     )
@@ -2213,7 +2105,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -2224,7 +2116,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -2258,7 +2150,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -2269,7 +2161,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -2299,7 +2191,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -2310,7 +2202,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -2372,7 +2264,7 @@ fn fallthrough_target(
 
 fn maybe_publish_live_window_for_targets(
     targets: &[SemanticTarget],
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     planner: &JointPlanner,
@@ -2383,8 +2275,7 @@ fn maybe_publish_live_window_for_targets(
     let max_target_spill_depth = targets
         .iter()
         .filter_map(|target| {
-            rewrite_cfg
-                .block_for_semantic_index(target.index().as_usize())
+            cfg.block_for_semantic_index(target.index().as_usize())
                 .map(|block| planner.target_entry(block))
         })
         .filter(|entry| entry.stack_height == state.height())
@@ -2406,13 +2297,13 @@ fn maybe_publish_live_window_for_targets(
 
 fn canonicalize_live_window_for_target(
     target: SemanticTarget,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
     planner: &JointPlanner,
 ) -> Result<(), WasmError> {
-    let target_block = rewrite_cfg
+    let target_block = cfg
         .block_for_semantic_index(target.index().as_usize())
         .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
     let target_entry = planner.target_entry(target_block);
@@ -2437,7 +2328,7 @@ fn goto_next(
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     planner: &JointPlanner,
 ) -> Result<SsaTerminator, WasmError> {
@@ -2447,7 +2338,7 @@ fn goto_next(
         state,
         frame,
         values,
-        rewrite_cfg,
+        cfg,
         block_params,
         planner,
     )?))
@@ -2459,7 +2350,7 @@ fn next_edge(
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     planner: &JointPlanner,
 ) -> Result<SsaEdge, WasmError> {
@@ -2473,7 +2364,7 @@ fn next_edge(
         EdgeMapping::Identity,
         frame,
         values,
-        rewrite_cfg,
+        cfg,
         block_params,
         planner,
     )
@@ -2494,11 +2385,11 @@ fn edge_to_target(
     mapping: EdgeMapping,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     planner: &JointPlanner,
 ) -> Result<SsaEdge, WasmError> {
-    let target_block = rewrite_cfg
+    let target_block = cfg
         .block_for_semantic_index(target.index().as_usize())
         .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
     let target_entry = planner.target_entry(target_block);
@@ -2609,7 +2500,7 @@ fn br_table_edge(
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     planner: &JointPlanner,
 ) -> Result<SsaEdge, WasmError> {
@@ -2622,7 +2513,7 @@ fn br_table_edge(
         },
         frame,
         values,
-        rewrite_cfg,
+        cfg,
         block_params,
         planner,
     )
@@ -2648,11 +2539,11 @@ fn bind_values(
 fn target_expects_canonical_payload(
     target: SemanticTarget,
     stack_drop: u32,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     state: &BlockState,
     planner: &JointPlanner,
 ) -> Result<bool, WasmError> {
-    let target_block = rewrite_cfg
+    let target_block = cfg
         .block_for_semantic_index(target.index().as_usize())
         .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
     let entry = planner.target_entry(target_block);
@@ -2686,20 +2577,14 @@ fn publish_taken_branch_payload_at(
 
 fn maybe_publish_taken_branch_payloads(
     entries: &[BrTableEntry],
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     planner: &JointPlanner,
 ) -> Result<(), WasmError> {
     let mut published = collections::Vec::<u32>::new();
     for entry in entries {
-        if !target_expects_canonical_payload(
-            entry.target,
-            entry.stack_drop,
-            rewrite_cfg,
-            state,
-            planner,
-        )? {
+        if !target_expects_canonical_payload(entry.target, entry.stack_drop, cfg, state, planner)? {
             continue;
         }
         if published.contains(&entry.stack_drop) {

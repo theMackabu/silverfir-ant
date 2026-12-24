@@ -31,7 +31,7 @@ use crate::{
         jit::backend::BackendConfig,
         jit::middle::{
             cell::{CellId, CellSet},
-            cfg::{CfgBlockId, CfgTerminator, SemanticCfg},
+            cfg::SemanticCfg,
             discipline::{
                 apply_op_discipline, cached_cell_get_can_source_alias, BankBudget, NoEmit, Window,
             },
@@ -142,7 +142,7 @@ pub(crate) fn compute_exact_plan(
     for (block_index, cfg_block) in cfg.blocks.iter().enumerate() {
         let pred_exit = &row_arena[exit_spans[block_index].range()];
         let repair_start = repair_index_arena.len() as u32;
-        for target in terminator_edge_targets(&cfg_block.terminator) {
+        for target in cfg.successors(semantic, cfg_block) {
             let t = target.as_usize();
             let succ_entry = &row_arena[entry_spans[t].range()];
             let succ_requirement = &requirement_arena[req_spans[t].range()];
@@ -705,21 +705,4 @@ fn replay_hint(seed: &[CellId], events: &[CacheEvent], plan: &FunctionPlan) -> C
         }
     }
     hint
-}
-
-/// The out-edge targets of a semantic terminator in fixed edge order
-/// (Goto | BranchThen, BranchElse | BrTable(idx)).
-fn terminator_edge_targets(terminator: &CfgTerminator) -> collections::Vec<CfgBlockId> {
-    match terminator {
-        CfgTerminator::Goto { edge, .. } => collections::vec![edge.target],
-        CfgTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => collections::vec![then_edge.target, else_edge.target],
-        CfgTerminator::BrTable { edges, .. } => edges.iter().map(|edge| edge.target).collect(),
-        CfgTerminator::Return { .. } | CfgTerminator::TrapUnreachable { .. } => {
-            collections::Vec::new()
-        }
-    }
 }
