@@ -74,6 +74,7 @@ struct BlockFeatures {
     has_move: bool,
     has_address_add: bool,
     may_fuse_isel: bool,
+    i32_const_add_count: usize,
     has_bitwise: bool,
 }
 
@@ -89,6 +90,7 @@ impl BlockFeatures {
                     MachineIntBinaryOp::And | MachineIntBinaryOp::Or | MachineIntBinaryOp::Xor
                 );
                 self.has_address_add |= *op == MachineIntBinaryOp::Add;
+                self.i32_const_add_count += usize::from(fuse_isel::i32_const_add(kind).is_some());
                 self.may_fuse_isel |= matches!(
                     op,
                     MachineIntBinaryOp::And
@@ -196,7 +198,7 @@ pub(crate) fn optimize_block(ctx: &mut BlockOptCtx, block: &mut MachineBlock) {
     if may_forward_store {
         forward_stored_values::forward_stored_values(block, ctx.config, &mut ctx.tracked_stores);
     }
-    if features.may_fuse_isel {
+    if features.may_fuse_isel || features.i32_const_add_count > 1 {
         fuse_isel::fuse_isel(block, ctx.config);
     }
     // Earlier local passes can remove stores or rewrite their addresses,

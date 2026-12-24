@@ -3072,6 +3072,104 @@ fn fuses_rotate_then_xor_into_rotated_register_operand() {
     ));
 }
 
+fn const_add(width: MachineIntWidth, dst: u16, src: u16, imm: u64) -> MachineInst {
+    MachineInst {
+        kind: MachineInstKind::IntBinary {
+            width,
+            op: MachineIntBinaryOp::Add,
+            dst: MachineReg(dst),
+            lhs: MachineValue::Reg(MachineReg(src)),
+            rhs: MachineValue::Imm64(imm),
+        },
+    }
+}
+
+fn optimized_ops(
+    ops: collections::Vec<MachineInst>,
+    terminator: MachineTerminator,
+) -> collections::Vec<MachineInst> {
+    let mut program = MachineProgram {
+        entry: MachineBlockId(0),
+        fp_reg_init_widths: collections::vec![],
+        blocks: collections::vec![MachineBlock {
+            id: MachineBlockId(0),
+            params: collections::Vec::new(),
+            ops,
+            terminator,
+        }],
+    };
+    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    program.blocks.swap_remove(0).ops
+}
+
+#[test]
+fn merges_i32_constant_add_chains() {
+    let i32 = MachineIntWidth::I32;
+    let minus_four = u64::from(-4i32 as u32);
+    for (chain, merged) in [
+        (
+            collections::vec![const_add(i32, 7, 4, 8), const_add(i32, 7, 7, 40)],
+            const_add(i32, 7, 4, 48),
+        ),
+        (
+            collections::vec![
+                const_add(i32, 7, 4, 8),
+                const_add(i32, 7, 7, 40),
+                const_add(i32, 8, 7, 16),
+            ],
+            const_add(i32, 8, 4, 64),
+        ),
+        // The sum wraps at 32 bits and stays a zero-extended immediate.
+        (
+            collections::vec![const_add(i32, 7, 4, 8), const_add(i32, 7, 7, minus_four)],
+            const_add(i32, 7, 4, 4),
+        ),
+        (
+            collections::vec![const_add(i32, 7, 7, 4), const_add(i32, 7, 7, 0xffff_fff0)],
+            const_add(i32, 7, 7, 0xffff_fff4),
+        ),
+    ] {
+        assert_eq!(
+            optimized_ops(chain, MachineTerminator::Return),
+            collections::vec![merged]
+        );
+    }
+}
+
+#[test]
+fn keeps_constant_adds_that_are_not_a_private_i32_chain() {
+    let (i32, i64) = (MachineIntWidth::I32, MachineIntWidth::I64);
+    for ops in [
+        // The intermediate sum has another reader.
+        collections::vec![
+            const_add(i32, 7, 4, 8),
+            const_add(i32, 8, 7, 40),
+            clz_use(MachineReg(7)),
+        ],
+        // The second add does not read the first.
+        collections::vec![const_add(i32, 7, 4, 8), const_add(i32, 8, 4, 40)],
+        // Widths differ, or both are i64.
+        collections::vec![const_add(i32, 7, 4, 8), const_add(i64, 7, 7, 40)],
+        collections::vec![const_add(i64, 7, 4, 8), const_add(i64, 7, 7, 40)],
+    ] {
+        assert_eq!(optimized_ops(ops.clone(), MachineTerminator::Return), ops);
+    }
+}
+
+#[test]
+fn keeps_a_constant_add_the_terminator_reads() {
+    let i32 = MachineIntWidth::I32;
+    let ops = collections::vec![const_add(i32, 7, 4, 8), const_add(i32, 8, 7, 40)];
+    let kept = optimized_ops(
+        ops.clone(),
+        MachineTerminator::Jump(MachineEdge {
+            target: MachineBlockId(0),
+            args: collections::vec![MachineValue::Reg(MachineReg(7))],
+        }),
+    );
+    assert_eq!(kept, ops);
+}
+
 #[test]
 fn skips_i64_pair_sign_ext_analysis_on_64_bit_targets() {
     let mut program = MachineProgram {
