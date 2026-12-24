@@ -926,22 +926,18 @@ fn simulate_block_exit_layout(
     mut occupied: &mut [bool],
 ) -> Result<(), WasmError> {
     let layout = exit_layout;
-    occupied.fill(false);
-    occupied[..prefix_occupied.min(lane_count)].fill(true);
-    for (cell_index, meta) in cell_meta.iter().enumerate() {
-        if meta.bank != bank {
-            continue;
-        }
-        let start = entry_layout[cell_index];
-        layout[cell_index] = start;
-        if start != LANE_UNASSIGNED {
-            occupy_segment(occupied, start as usize, meta.width, true);
-        }
-    }
+    load_bank_layout(
+        entry_layout,
+        cell_meta,
+        bank,
+        prefix_occupied,
+        layout,
+        occupied,
+    );
 
     for inst in &block.ops {
         match inst.op {
-            SsaOp::CELL_ENSURE_CACHE => {
+            SsaOp::CELL_ENSURE_CACHE | SsaOp::CELL_RESERVE_CACHE | SsaOp::CELL_SET_CACHE => {
                 let cell = CellId(inst.meta);
                 let Some(cell_index) = cached_cells.index_of(cell) else {
                     continue;
@@ -982,101 +978,11 @@ fn simulate_block_exit_layout(
                         call_preserve_preferences,
                         preserved_lanes,
                     )?;
-                    for (cached_index, meta) in cell_meta.iter().enumerate() {
-                        if meta.bank == bank {
-                            layout[cached_index] = exact[cached_index];
-                        }
-                    }
-                    occupied.fill(false);
-                    for lane in 0..prefix_occupied.min(lane_count) {
-                        occupied[lane] = true;
-                    }
-                    for (cached_index, start) in layout.iter().copied().enumerate() {
-                        if cell_meta.get(cached_index).map(|meta| meta.bank) != Some(bank) {
-                            continue;
-                        }
-                        if start != LANE_UNASSIGNED {
-                            occupy_segment(
-                                &mut occupied,
-                                start as usize,
-                                cell_meta[cached_index].width,
-                                true,
-                            );
-                        }
-                    }
+                    load_bank_layout(&exact, cell_meta, bank, prefix_occupied, layout, occupied);
                 } else {
                     return Err(WasmError::internal(
                         "FP cache exit layout unexpectedly failed without a feasible hole".into(),
                     ));
-                }
-            }
-            SsaOp::CELL_RESERVE_CACHE | SsaOp::CELL_SET_CACHE => {
-                let cell = CellId(inst.meta);
-                let Some(cell_index) = cached_cells.index_of(cell) else {
-                    continue;
-                };
-                if cell_meta[cell_index].bank != bank {
-                    continue;
-                }
-                if layout[cell_index] == LANE_UNASSIGNED {
-                    let width = cell_meta[cell_index].width;
-                    let prefer_preserved = call_preserve_preferences
-                        .get(cell_index)
-                        .copied()
-                        .unwrap_or(false);
-                    if let Some(start) =
-                        choose_hole_start(&occupied, width, preserved_lanes, prefer_preserved)
-                    {
-                        occupy_segment(&mut occupied, start, width, true);
-                        layout[cell_index] = start as Lane;
-                    } else if bank == LayoutBank::Gp {
-                        let preserve: collections::Vec<Lane> = layout.to_vec().into();
-                        let mut active = layout
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(cached_index, start)| {
-                                (cell_meta[cached_index].bank == bank && *start != LANE_UNASSIGNED)
-                                    .then_some(cached_index)
-                            })
-                            .collect::<collections::Vec<_>>();
-                        active.push(cell_index);
-                        let exact = exact_gp_layout(
-                            &active,
-                            Some(&preserve),
-                            cell_meta,
-                            lane_count,
-                            prefix_occupied,
-                            call_preserve_preferences,
-                            preserved_lanes,
-                        )?;
-                        for (cached_index, meta) in cell_meta.iter().enumerate() {
-                            if meta.bank == bank {
-                                layout[cached_index] = exact[cached_index];
-                            }
-                        }
-                        occupied.fill(false);
-                        for lane in 0..prefix_occupied.min(lane_count) {
-                            occupied[lane] = true;
-                        }
-                        for (cached_index, start) in layout.iter().copied().enumerate() {
-                            if cell_meta.get(cached_index).map(|meta| meta.bank) != Some(bank) {
-                                continue;
-                            }
-                            if start != LANE_UNASSIGNED {
-                                occupy_segment(
-                                    &mut occupied,
-                                    start as usize,
-                                    cell_meta[cached_index].width,
-                                    true,
-                                );
-                            }
-                        }
-                    } else {
-                        return Err(WasmError::internal(
-                            "FP cache exit layout unexpectedly failed without a feasible hole"
-                                .into(),
-                        ));
-                    }
                 }
             }
             SsaOp::CELL_DROP_CACHE => {
@@ -1136,6 +1042,31 @@ fn simulate_block_exit_layout(
     }
 
     Ok(())
+}
+
+/// Copies one bank's lanes from `source` to `layout` and marks them, and the
+/// lanes of the block's parameters, as the occupied ones.
+fn load_bank_layout(
+    source: &[Lane],
+    cell_meta: &[CellLayoutMeta],
+    bank: LayoutBank,
+    prefix_occupied: usize,
+    layout: &mut [Lane],
+    occupied: &mut [bool],
+) {
+    let prefix = prefix_occupied.min(occupied.len());
+    occupied.fill(false);
+    occupied[..prefix].fill(true);
+    for (cell_index, meta) in cell_meta.iter().enumerate() {
+        if meta.bank != bank {
+            continue;
+        }
+        let start = source[cell_index];
+        layout[cell_index] = start;
+        if start != LANE_UNASSIGNED {
+            occupy_segment(occupied, start as usize, meta.width, true);
+        }
+    }
 }
 
 fn build_block_bank_layout(
