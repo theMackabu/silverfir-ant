@@ -76,6 +76,7 @@ impl TextEmitter {
         }
     }
 
+    #[cfg(sf_backend_arm64)]
     #[inline]
     pub(crate) fn mark_addr_site(&mut self) {
         self.addr_sites.push(self.len() as u32);

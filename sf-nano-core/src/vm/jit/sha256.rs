@@ -23,6 +23,7 @@ pub(crate) struct Sha256 {
     pending: [u8; 64],
     pending_len: usize,
     total_len: u64,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     accelerated: bool,
 }
 
