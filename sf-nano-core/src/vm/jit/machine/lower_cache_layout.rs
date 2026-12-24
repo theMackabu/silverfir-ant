@@ -925,27 +925,17 @@ fn simulate_block_exit_layout(
     exit_layout: &mut [Lane],
     mut occupied: &mut [bool],
 ) -> Result<(), WasmError> {
-    for (cell_index, meta) in cell_meta.iter().enumerate() {
-        if meta.bank == bank {
-            exit_layout[cell_index] = entry_layout[cell_index];
-        }
-    }
     let layout = exit_layout;
     occupied.fill(false);
-    for lane in 0..prefix_occupied.min(lane_count) {
-        occupied[lane] = true;
-    }
-    for (cell_index, start) in layout.iter().copied().enumerate() {
-        if cell_meta.get(cell_index).map(|meta| meta.bank) != Some(bank) {
+    occupied[..prefix_occupied.min(lane_count)].fill(true);
+    for (cell_index, meta) in cell_meta.iter().enumerate() {
+        if meta.bank != bank {
             continue;
         }
+        let start = entry_layout[cell_index];
+        layout[cell_index] = start;
         if start != LANE_UNASSIGNED {
-            occupy_segment(
-                &mut occupied,
-                start as usize,
-                cell_meta[cell_index].width,
-                true,
-            );
+            occupy_segment(occupied, start as usize, meta.width, true);
         }
     }
 
