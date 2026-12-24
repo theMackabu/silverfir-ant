@@ -1480,10 +1480,6 @@ fn materialize_element_init(
     }
 }
 
-// NOTE: Old debug_coremark_direct_coverage test removed — it referenced the
-// legacy native::ir types (NativeProgram, NativeInstKind, etc.) that no longer
-// exist after the native/ → machine/ + arch/ + runtime/ restructuring.
-
 #[cfg(test)]
 mod tests {
     use super::*;

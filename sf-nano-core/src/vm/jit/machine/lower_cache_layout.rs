@@ -793,8 +793,7 @@ fn edge_preferred_gp_layout(
         // lane, which the survivable-call carry treats as a broken plan
         // contract. Within each preference class, wider cells still place
         // first so pairs seat before singletons fragment the run. On 64-bit
-        // targets every width is 1, so this order is identical to the old
-        // width-first key.
+        // targets every width is 1 and does not affect the order.
         (
             Reverse(
                 call_preserve_preferences
@@ -1126,8 +1125,7 @@ fn build_block_bank_layout(
         // lane, which the survivable-call carry treats as a broken plan
         // contract. Within each preference class, wider cells still place
         // first so pairs seat before singletons fragment the run. On 64-bit
-        // targets every width is 1, so this order is identical to the old
-        // width-first key.
+        // targets every width is 1 and does not affect the order.
         (
             Reverse(
                 call_preserve_preferences

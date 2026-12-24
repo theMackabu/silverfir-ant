@@ -233,10 +233,8 @@ fn lower_function_runtime(
     input: BorrowedLowerFunctionInput<'_>,
     config: BackendConfig,
 ) -> Result<MachineFunctionAbi, WasmError> {
-    // Under the new local-call ABI, the dead "call_link" half of
-    // `call_scratch` is gone — `FrameLayoutPlan::call_scratch` now only
-    // carries helper-scratch slots (the live half). Expose the whole region
-    // as the `helper_scratch`.
+    // `FrameLayoutPlan::call_scratch` holds helper-scratch slots only, so the
+    // whole region is the `helper_scratch`.
     let helper_scratch = input.frame.call_scratch.map(frame_span_region);
     let mut return_results = derive_return_results(input.ssa)?;
     // Fallback: if no Return terminators exist (all paths trap/unreachable),
@@ -4067,13 +4065,3 @@ fn indexed_const_addr(
         .map_err(|_| WasmError::internal("runtime view byte offset exceeds i32"))?;
     Ok(MachineAddr { base, offset })
 }
-
-// ---------------------------------------------------------------------------
-// Cross-block dirty-flag dataflow analysis
-// ---------------------------------------------------------------------------
-//
-// Entry dirty bits are solved on the final explicit SSA program after edge
-// repair blocks have been inserted. Each block carries one canonical entry
-// cache state; dirty bits are propagated conservatively by OR-ing predecessor
-// exit dirtiness for the slots that must already be resident on block entry.
-//

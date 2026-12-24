@@ -7,11 +7,7 @@
 //! narrower load from a wider store.
 //!
 //! Tracking both widths is required on 32-bit GP backends, where an i64
-//! wasm local spill/fill lowers to a *pair* of `U32` store/load ops — the
-//! `U64`-only tracker from earlier versions was structurally blind to this
-//! shape, so the self-reload pattern around gp32 i64 muls survived to the
-//! emitted code. See `docs/jit_cycle_cost_study.md` §"Evidence-based causal
-//! chain for P1".
+//! wasm local spill/fill lowers to a *pair* of `U32` store/load ops.
 
 use crate::collections;
 

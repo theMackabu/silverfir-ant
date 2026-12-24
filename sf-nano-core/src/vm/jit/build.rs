@@ -1119,11 +1119,9 @@ fn finish_native_compile_streaming(
         bytes,
     );
 
-    // Install the freshly-emitted buffer as the module's persistent
-    // native buffer. Avoids the old swap pattern (which would allocate
-    // a second CodeBuffer inside `native_code_buffer()` just to throw
-    // it away after the swap) — significant on MCU targets where the
-    // OS layer serves a fixed executable arena.
+    // Install the freshly-emitted buffer as the module's persistent native
+    // buffer. Going through `native_code_buffer()` instead would allocate a
+    // second one, and MCU targets serve them from a fixed executable arena.
     module
         .install_native_code_buffer(executable)
         .map_err(WasmError::internal)?;
@@ -1802,8 +1800,7 @@ mod tests {
         // - a live F32 value carried through the block right up to the
         //   terminator
         //
-        // Native ARM64 compilation was previously failing here with:
-        // "missing float-width tracking for machine reg ... at bN terminator".
+        // The backend must know the width of that value at the terminator.
         let ty = Rc::new(FunctionType::new(
             collections::vec![ValueType::I32, ValueType::I32],
             collections::vec![ValueType::F32],

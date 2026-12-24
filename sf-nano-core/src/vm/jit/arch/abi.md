@@ -728,6 +728,7 @@ call site, the backend's compiled-call lowering elides the trailing
 At a branch the else successor falls through, unless only the then successor
 closes a loop, that is, jumps straight back to a block already laid out. That
 one then follows the branch, so the loop runs without an extra taken jump.
+Either can follow only if its edge needs no register moves.
 
 Arm64 direct-call veneers and their address literals must not sit in the
 fall-through path between the call and the continuation block, or they would be

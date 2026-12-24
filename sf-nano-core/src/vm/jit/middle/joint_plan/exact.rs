@@ -296,7 +296,7 @@ fn walk_block(
     };
     let local_types = semantic.local_types.as_slice();
 
-    // Seed exactly as `BlockState::from_entry`: full stack types, the live
+    // Seed exactly as `BlockState::open_block`: full stack types, the live
     // suffix above the spilled prefix, and all-`None` alias tags on that suffix.
     let WalkScratch {
         events,

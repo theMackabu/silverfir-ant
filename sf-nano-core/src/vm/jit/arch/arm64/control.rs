@@ -846,8 +846,8 @@ impl<'a> super::backend::Arm64Backend<'a> {
         // Continuation: branch only if the next emitted block is not the
         // continuation block. The block layout pass already prefers placing
         // the continuation immediately after the call (see
-        // `CompilerCore::extend_block_trace`), so adjacency is the common
-        // case and the explicit `b` is dead code we can elide.
+        // `lay_out_blocks` in `arch/common/core.rs`), so adjacency is the
+        // common case and the explicit `b` is dead code we can elide.
         if !continuation_is_fallthrough {
             self.lower_b(continuation_label);
         }

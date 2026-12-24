@@ -84,11 +84,8 @@ pub(crate) struct CompilerCore<'a> {
     /// as the body-local error tail (pop link save, pop call record,
     /// restore fp_reg, native return) — does NOT touch `C_RET0` so the
     /// caller's status check sees the propagated error code.
-    ///
-    /// Replaces the old function-wide `return_error_label` whose body was
-    /// `lower_epilogue()` + `ret`. That old label assumed the C-ABI
-    /// prologue had run, which is no longer true for locally-entered
-    /// callees. See `docs/ABI_PLAN.md` §9.
+    /// It cannot run `lower_epilogue()`: a locally-entered callee never ran
+    /// the C-ABI prologue. See `arch/abi.md`.
     pub body_local_error_label: usize,
     /// Label bound to the function's internal entry point — i.e. the first
     /// instruction of the body prelude that local SF→SF calls patch
