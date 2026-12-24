@@ -85,7 +85,7 @@ impl DecodeContext<'_> {
                 self.handle_load(imm, |offset, memidx| PrimitiveOpKind::V128Load {
                     offset,
                     memidx,
-                });
+                })?;
             }
             op_ext
                 if matches!(
@@ -108,13 +108,13 @@ impl DecodeContext<'_> {
                     opcode: op_ext as u32,
                     offset,
                     memidx,
-                });
+                })?;
             }
             OpcodeFD::V128_STORE => {
                 self.handle_store(imm, |offset, memidx| PrimitiveOpKind::V128Store {
                     offset,
                     memidx,
-                });
+                })?;
             }
             OpcodeFD::V128_NOT => self.handle_primitive(PrimitiveOpKind::V128Not),
             OpcodeFD::V128_AND => self.handle_primitive(PrimitiveOpKind::V128And),
@@ -270,11 +270,11 @@ impl DecodeContext<'_> {
                 ) =>
             {
                 let (offset, memidx, lane) = expect_memarg_lane_immediate(imm)?;
+                let offset = self.fold_wide_offset(offset, true)?;
                 self.handle_primitive(PrimitiveOpKind::SimdMemLoadLaneV128 {
                     opcode: op_ext as u32,
                     lane,
-                    offset: u32::try_from(offset)
-                        .map_err(|_| WasmError::invalid("simd memarg offset exceeds u32"))?,
+                    offset,
                     memidx,
                 });
             }
@@ -288,11 +288,11 @@ impl DecodeContext<'_> {
                 ) =>
             {
                 let (offset, memidx, lane) = expect_memarg_lane_immediate(imm)?;
+                let offset = self.fold_wide_offset(offset, true)?;
                 self.handle_primitive(PrimitiveOpKind::SimdMemStoreLaneV128 {
                     opcode: op_ext as u32,
                     lane,
-                    offset: u32::try_from(offset)
-                        .map_err(|_| WasmError::invalid("simd memarg offset exceeds u32"))?,
+                    offset,
                     memidx,
                 });
             }
