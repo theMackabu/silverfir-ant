@@ -14,7 +14,6 @@ pub(crate) fn optimize_function(function: &mut MachineFunction, config: BackendC
     // remove definitions, so a pre-optimization scan would be both stale and
     // redundant.
     function.preserved_clobbers = collect_preserved_clobbers(&function.program, config);
-    shrink_machine_function_storage(function);
 }
 
 /// Run ISA-agnostic MachineIR optimization passes on every function in a
@@ -24,6 +23,9 @@ pub(crate) fn optimize_module(module: &mut MachineModule) {
     let config = module.config;
     for func in &mut module.functions {
         optimize_function(func, config);
+        // The whole module stays in memory until emission, so give back the
+        // slack. A function compiled on its own is emitted and freed at once.
+        shrink_machine_function_storage(func);
     }
     module.functions.shrink_to_fit();
     module.consts.shrink_to_fit();
