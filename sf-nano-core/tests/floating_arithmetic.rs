@@ -286,3 +286,42 @@ fn copysign_keeps_the_sign_of_a_computed_operand() {
         }
     }
 }
+
+/// The first value past each integer range traps, also when it is a constant.
+#[test]
+fn truncating_a_constant_just_out_of_range_traps() {
+    for (int, limit) in [
+        ("i32.trunc_{f}_s", 2147483648.0f64),
+        ("i32.trunc_{f}_u", 4294967296.0),
+        ("i64.trunc_{f}_s", 9223372036854775808.0),
+        ("i64.trunc_{f}_u", 18446744073709551616.0),
+    ] {
+        for float in ["f32", "f64"] {
+            let op = int.replace("{f}", float);
+            let result = &op[..3];
+            let below = if float == "f32" {
+                f64::from((limit as f32).next_down())
+            } else {
+                limit.next_down()
+            };
+            let source = format!(
+                r#"(module
+                    (func (export "in_range") (result {result}) ({op} ({float}.const {below})))
+                    (func (export "limit") (result {result}) ({op} ({float}.const {limit}))))"#
+            );
+            let wasm = wat::parse_str(source).unwrap();
+            for &tier in sf_nano_core::Tier::ALL {
+                let engine = Engine::new(Config::new().tier(tier)).unwrap();
+                let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+                assert!(
+                    instance.invoke("in_range", &[]).is_ok(),
+                    "{tier:?} {op}({below})"
+                );
+                assert!(
+                    instance.invoke("limit", &[]).is_err(),
+                    "{tier:?} {op}({limit})"
+                );
+            }
+        }
+    }
+}
