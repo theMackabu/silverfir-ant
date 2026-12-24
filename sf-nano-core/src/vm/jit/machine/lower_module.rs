@@ -48,7 +48,9 @@ use super::{
     call_abi::INDIRECT_DISPATCH_CONTROL_GP_LANES,
     gp32::Gp32Lowering,
     lower_cache_dirty::compute_block_entry_cache_dirty,
-    lower_cache_layout::{compute_block_entry_cache_params, preferred_preserved_for_cached},
+    lower_cache_layout::{
+        compute_block_entry_cache_params, for_each_block_successor, preferred_preserved_for_cached,
+    },
     lower_cached_cells::{CachedCell, CachedCells},
     lower_const_pool::ConstPoolBuilder,
     lower_context::{BlockLowerContext, BlockLowerScratch, EntryCacheParam, ValueRegs},
@@ -417,6 +419,19 @@ fn lower_function(
     )?;
     let call_preserved_cache_candidates =
         preferred_preserved_for_cached(&explicit_cache, &input.ssa.preferred_preserved);
+    // The entry block zeroes locals and publishes register parameters, which
+    // must happen once per call.
+    debug_assert!(
+        input.ssa.blocks.iter().all(|block| {
+            let mut enters = false;
+            for_each_block_successor(&block.terminator, |target| {
+                enters |= target == input.ssa.entry.as_usize();
+            });
+            !enters
+        }),
+        "a block branches back to the entry block of function {}",
+        input.id.0,
+    );
     let has_direct_self_tail_call = input.ssa.blocks.iter().any(|block| {
         matches!(
             block.terminator,

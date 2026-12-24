@@ -419,6 +419,16 @@ fn thread_empty_goto_blocks(program: &mut SsaProgram) -> bool {
             {
                 continue;
             }
+            // Lowering puts the function's one-time setup in the entry block,
+            // so a block that is also reached another way, such as a loop
+            // header, cannot become the entry.
+            if incoming_by_block[target.as_usize()]
+                .iter()
+                .map(|location| edge_location_block(*location))
+                .any(|source| source != block_index && !removed[source])
+            {
+                continue;
+            }
             program.entry = target;
             removed[block_index] = true;
             removed_indices.push(block_index);
