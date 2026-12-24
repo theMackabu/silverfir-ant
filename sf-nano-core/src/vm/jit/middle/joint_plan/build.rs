@@ -188,7 +188,7 @@ impl PrepareState {
     }
 
     fn mark_unreachable(&mut self) {
-        if let Some(frame) = self.control.last().cloned() {
+        if let Some(frame) = self.control.last() {
             self.height = frame.start_height.saturating_add(frame.results);
             self.spill_depth = self.height;
             self.type_stack.truncate(frame.start_height as usize);
@@ -224,13 +224,12 @@ impl PrepareState {
         }
     }
 
-    /// Count a typed stack range without materializing a temporary type list.
+    /// GP/FP budget units of the live window (everything above `spill_depth`).
     /// The fallback to `i64` matches `types_at` for a malformed/short stack.
-    fn budget_units_at(&self, start: u16, count: u16, gp_unit_bytes: u8) -> (usize, usize) {
-        let start = start as usize;
+    fn live_budget_units(&self, gp_unit_bytes: u8) -> (usize, usize) {
         let mut gp = 0usize;
         let mut fp = 0usize;
-        for index in start..start.saturating_add(count as usize) {
+        for index in self.spill_depth as usize..self.height as usize {
             let ty = self
                 .type_stack
                 .get(index)
@@ -353,7 +352,7 @@ fn apply_semantic_effect(
             });
         }
         SemanticOpKind::Else { .. } => {
-            if let Some(frame) = state.control.last().cloned() {
+            if let Some(frame) = state.control.last() {
                 if frame.entered_unreachable {
                     state.height = frame.start_height;
                     state.spill_depth = state.height;
@@ -662,16 +661,28 @@ pub(crate) fn compute_lightweight_plan(
     let mut peak_fp = collections::vec![0usize; cfg.blocks.len()];
     let mut block_entries = collections::vec![EntryState::default(); cfg.blocks.len()];
 
+    // Blocks are sorted by range, so one cursor follows the op walk. Ops outside
+    // every block are unreachable; their pressure is charged to block 0.
+    let mut cursor = 0usize;
+    let mut live_units = state.live_budget_units(gp_unit_bytes);
+
     for (op_index, semantic_op) in semantic.ops.iter().enumerate() {
+        while cfg
+            .blocks
+            .get(cursor)
+            .is_some_and(|block| block.range.end <= op_index)
+        {
+            cursor += 1;
+        }
         let block_index = cfg
-            .block_for_semantic_index(op_index)
-            .map(|id| id.as_usize())
-            .unwrap_or(0);
+            .blocks
+            .get(cursor)
+            .filter(|block| block.range.start <= op_index)
+            .map_or(0, |_| cursor);
         let is_block_start = cfg
             .blocks
             .get(block_index)
-            .map(|block| block.range.start == op_index)
-            .unwrap_or(false);
+            .is_some_and(|block| block.range.start == op_index);
         if is_block_start {
             // Capture block entry state with full stack_types for spilled value fills.
             let spill = state.spill_depth.min(state.height);
@@ -693,28 +704,25 @@ pub(crate) fn compute_lightweight_plan(
         // Apply structural prefix: fill operands, spill at control flow boundaries.
         // Skip ensure_capacity — it depends on cache state and only further reduces
         // the live window, so omitting it gives a conservative upper bound on pressure.
+        let spill_depth = state.spill_depth;
         apply_structural_prefix(semantic_op, &mut state);
 
         // Measure live-window pressure after prefix (= "before" the op executes).
-        let (bg, bf) = state.budget_units_at(
-            state.spill_depth,
-            state.height.saturating_sub(state.spill_depth),
-            gp_unit_bytes,
-        );
-        peak_gp[block_index] = peak_gp[block_index].max(bg);
-        peak_fp[block_index] = peak_fp[block_index].max(bf);
+        // The prefix moves only the spill depth; if it did not, the window is
+        // still the one measured after the previous op.
+        if state.spill_depth != spill_depth {
+            live_units = state.live_budget_units(gp_unit_bytes);
+        }
+        peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
+        peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
 
         // Apply semantic effect (stack height + type changes).
         apply_semantic_effect(semantic_op, op_index, &semantic.op_result_types, &mut state);
 
         // Measure "after" pressure.
-        let (ag, af) = state.budget_units_at(
-            state.spill_depth,
-            state.height.saturating_sub(state.spill_depth),
-            gp_unit_bytes,
-        );
-        peak_gp[block_index] = peak_gp[block_index].max(ag);
-        peak_fp[block_index] = peak_fp[block_index].max(af);
+        live_units = state.live_budget_units(gp_unit_bytes);
+        peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
+        peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
     }
 
     LightweightPlanOutput {
@@ -782,7 +790,7 @@ fn measure_spill_except_top(state: &mut PrepareState, keep_top: u16) {
 /// `else`: fill the enclosing frame's result arity, control-stack aware. Unlike
 /// the other fills, this ignores `state.unreachable` — the frame checks guard it.
 fn measure_else_fill(state: &mut PrepareState) {
-    if let Some(frame_state) = state.control.last().cloned() {
+    if let Some(frame_state) = state.control.last() {
         if frame_state.entered_unreachable || matches!(frame_state.kind, ControlFrameKind::Function)
         {
             return;
