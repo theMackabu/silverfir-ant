@@ -272,6 +272,8 @@ impl<'a> X86_64Backend<'a> {
         Ok(())
     }
 
+    /// Branches on purpose. MINSD/MAXSD and VBLENDVPD forms made c-ray 1.6% to
+    /// 2.3% slower on Zen 5 in every one of 16 code layouts.
     pub(super) fn lower_fused_float_compare_select(
         &mut self,
         fusion: &FloatCompareSelect,
