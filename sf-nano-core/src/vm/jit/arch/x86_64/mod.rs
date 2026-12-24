@@ -4,6 +4,7 @@ mod bulk;
 mod callconv;
 mod control;
 mod cpu;
+mod div_const;
 pub(crate) mod enc;
 mod entry_guard;
 mod float_cond;

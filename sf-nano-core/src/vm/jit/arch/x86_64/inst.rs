@@ -1695,6 +1695,15 @@ impl<'a> X86_64Backend<'a> {
         let rax = self.gp_scratch.claim_rax().detach();
         let rdx = self.gp_scratch.claim_rdx().detach();
 
+        if let (MachineValue::Reg(lhs), MachineValue::Imm64(divisor)) = (lhs, rhs) {
+            if !self.core.is_fp_reg(lhs) && lhs != MACHINE_MEM0_SIZE_REG {
+                let lhs = self.map_gp_reg(lhs)?;
+                if self.try_lower_div_rem_const(width, op, dst, lhs, divisor)? {
+                    return Ok(());
+                }
+            }
+        }
+
         let lhs_gp = self.materialize_value(*rax, lhs)?;
         if lhs_gp != *rax {
             enc::mov_rr_64(&mut self.core.text, *rax, lhs_gp);

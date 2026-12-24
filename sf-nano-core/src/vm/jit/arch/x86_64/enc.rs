@@ -852,6 +852,27 @@ pub(crate) fn div_rm_32(e: &mut TextEmitter, src: X86Reg) {
     e.emit_u8(modrm(0b11, 6, src.idx3()));
 }
 
+/// MUL r/m64 (unsigned: RDX:RAX = RAX * src)
+pub(crate) fn mul_rm_64(e: &mut TextEmitter, src: X86Reg) {
+    emit_rex_b(e, true, src);
+    e.emit_u8(0xF7);
+    e.emit_u8(modrm(0b11, 4, src.idx3()));
+}
+
+/// IMUL r/m64 (one-operand signed: RDX:RAX = RAX * src)
+pub(crate) fn imul_rm_64(e: &mut TextEmitter, src: X86Reg) {
+    emit_rex_b(e, true, src);
+    e.emit_u8(0xF7);
+    e.emit_u8(modrm(0b11, 5, src.idx3()));
+}
+
+/// NEG r/m
+pub(crate) fn neg_r(e: &mut TextEmitter, w64: bool, dst: X86Reg) {
+    emit_rex_b(e, w64, dst);
+    e.emit_u8(0xF7);
+    e.emit_u8(modrm(0b11, 3, dst.idx3()));
+}
+
 /// CQO: sign-extend RAX into RDX:RAX (64-bit)
 pub(crate) fn cqo(e: &mut TextEmitter) {
     e.emit_u8(REX_W);
