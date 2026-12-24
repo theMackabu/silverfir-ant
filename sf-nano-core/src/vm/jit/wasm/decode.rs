@@ -22,16 +22,16 @@ use crate::{
     error::WasmError,
     op_decoder::{CatchClauseKind, Decoder, Immediate, OpStream, OpcodeHandler},
     opcodes::{Opcode, OpcodeFB, OpcodeFC, WasmOpcode},
-    utils::payload::Payload,
     value_type::{HeapType, RefType, ValueType},
-    vm::{jit::entities::FunctionInst, tag::TagIdentity},
+    vm::tag::TagIdentity,
 };
 
 use super::{
     common::{BrTableEntry, SemanticIndex, SemanticTarget},
-    context::CompileContext,
+    context::{CompileContext, TypeFacts},
     primitive_op::{self, PrimitiveOpKind},
     semantic_ir::{SemanticCatchClause, SemanticOp, SemanticOpKind, SemanticProgram},
+    throw_wrapper::{ConditionalThrow, ThrowPayload, ThrowPayloadOp, ThrowWrapper},
 };
 
 /// Semantic IR builder used by Wasm decode.
@@ -189,29 +189,6 @@ struct StaticCatchMatch {
 }
 
 #[derive(Clone, Debug)]
-enum InlineThrowPayloadOp {
-    I32Const(u32),
-    I64Const(u64),
-    F32Const(u32),
-    F64Const(u64),
-    RefFunc(u32),
-}
-
-#[derive(Clone, Debug)]
-struct InlineThrowWrapper {
-    tag_idx: Option<u32>,
-    tag_identity: TagIdentity,
-    payload_ops: collections::Vec<InlineThrowPayloadOp>,
-}
-
-#[derive(Clone, Debug)]
-struct InlineConditionalThrowWrapper {
-    tag_idx: u32,
-    compare_const: u32,
-    result_const: u32,
-}
-
-#[derive(Clone, Debug)]
 struct DecodeControlFrame {
     kind: DecodeBlockKind,
     start_height: usize,
@@ -270,207 +247,6 @@ fn is_exn_ref_type(ty: ValueType) -> bool {
         ref_ty.heap_type,
         HeapType::Abstract(crate::value_type::AbstractHeapType::Exn)
     )
-}
-
-fn inline_throw_tag(
-    compile: CompileContext<'_>,
-    owner_store: &crate::vm::jit::instance::JitInstance,
-    tag_idx: u32,
-) -> Option<(Option<u32>, TagIdentity, usize)> {
-    let tag_inst = owner_store.module().tags.get(tag_idx as usize).copied()?;
-    let tag_arity = owner_store
-        .module()
-        .types
-        .get_function_type(tag_inst.type_index)?
-        .params()
-        .len();
-    let caller_tag_idx = compile
-        .store
-        .module()
-        .tags
-        .iter()
-        .position(|tag| tag.handle == tag_inst.handle)
-        .map(|idx| idx as u32);
-    Some((caller_tag_idx, tag_inst.handle, tag_arity))
-}
-
-fn with_inline_local_spec<R>(
-    compile: CompileContext<'_>,
-    func_idx: u32,
-    analyze: impl for<'owner> FnOnce(
-        &'owner crate::module::entities::FunctionSpec,
-        &'owner crate::vm::jit::instance::JitInstance,
-    ) -> Option<R>,
-) -> Option<R> {
-    match compile.store.function(func_idx as usize) {
-        FunctionInst::Local { spec, .. } => analyze(spec, compile.store),
-        FunctionInst::Linked { handle, .. } => {
-            let entry = compile.store.function_entry_for_handle(*handle)?;
-            if entry.owner == compile.store.instance_backref().self_id() {
-                let FunctionInst::Local { spec, .. } =
-                    compile.store.function(entry.local_index as usize)
-                else {
-                    return None;
-                };
-                return analyze(spec, compile.store);
-            }
-
-            let owner = compile.store.instance_backref().checkout(entry.owner)?;
-            let owner_store = owner.jit()?;
-            let FunctionInst::Local { spec, .. } = owner_store.function(entry.local_index as usize)
-            else {
-                return None;
-            };
-            analyze(spec, owner_store)
-        }
-        FunctionInst::Host { .. } => None,
-    }
-}
-
-fn analyze_simple_inline_throw_wrapper(
-    compile: CompileContext<'_>,
-    spec: &crate::module::entities::FunctionSpec,
-    owner_store: &crate::vm::jit::instance::JitInstance,
-) -> Option<InlineThrowWrapper> {
-    let params = spec.func_type().params().len() as u32;
-    let bytes: &[u8] = spec.code();
-    let mut code: Payload = bytes.into();
-    let mut next_param = 0u32;
-    let mut payload_ops = collections::Vec::new();
-    let mut tag_idx = None;
-
-    while !code.is_empty() {
-        let op: Opcode = code.read_u8().ok()?.try_into().ok()?;
-        match op {
-            Opcode::LOCAL_GET => {
-                let idx = code.read_leb128_u32().ok()?;
-                if idx != next_param || idx >= params {
-                    return None;
-                }
-                next_param = next_param.saturating_add(1);
-            }
-            Opcode::I32_CONST => {
-                payload_ops.push(InlineThrowPayloadOp::I32Const(
-                    code.read_leb128_i32().ok()? as u32
-                ));
-            }
-            Opcode::I64_CONST => {
-                payload_ops.push(InlineThrowPayloadOp::I64Const(
-                    code.read_leb128_i64().ok()? as u64
-                ));
-            }
-            Opcode::F32_CONST => {
-                payload_ops.push(InlineThrowPayloadOp::F32Const(
-                    code.read_f32().ok()?.to_bits(),
-                ));
-            }
-            Opcode::F64_CONST => {
-                payload_ops.push(InlineThrowPayloadOp::F64Const(
-                    code.read_f64().ok()?.to_bits(),
-                ));
-            }
-            Opcode::REF_FUNC => {
-                payload_ops.push(InlineThrowPayloadOp::RefFunc(code.read_leb128_u32().ok()?));
-            }
-            Opcode::THROW => {
-                tag_idx = Some(code.read_leb128_u32().ok()?);
-                break;
-            }
-            _ => return None,
-        }
-    }
-
-    let tag_idx = tag_idx?;
-    while !code.is_empty() {
-        let op: Opcode = code.read_u8().ok()?.try_into().ok()?;
-        if op != Opcode::END {
-            return None;
-        }
-    }
-
-    let (caller_tag_idx, tag_identity, tag_arity) =
-        inline_throw_tag(compile, owner_store, tag_idx)?;
-    let payload_arity = next_param as usize + payload_ops.len();
-    if payload_arity != tag_arity {
-        return None;
-    }
-
-    Some(InlineThrowWrapper {
-        tag_idx: caller_tag_idx,
-        tag_identity,
-        payload_ops,
-    })
-}
-
-fn simple_inline_throw_wrapper(
-    compile: CompileContext<'_>,
-    func_idx: u32,
-) -> Option<InlineThrowWrapper> {
-    with_inline_local_spec(compile, func_idx, |spec, owner_store| {
-        analyze_simple_inline_throw_wrapper(compile, spec, owner_store)
-    })
-}
-
-fn analyze_simple_inline_conditional_throw_wrapper(
-    compile: CompileContext<'_>,
-    spec: &crate::module::entities::FunctionSpec,
-    owner_store: &crate::vm::jit::instance::JitInstance,
-) -> Option<InlineConditionalThrowWrapper> {
-    if spec.func_type().params() != [ValueType::I32]
-        || spec.func_type().results() != [ValueType::I32]
-    {
-        return None;
-    }
-
-    let bytes: &[u8] = spec.code();
-    let mut code: Payload = bytes.into();
-
-    if Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::LOCAL_GET
-        || code.read_leb128_u32().ok()? != 0
-        || Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::I32_CONST
-    {
-        return None;
-    }
-    let compare_const = code.read_leb128_i32().ok()? as u32;
-    if Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::I32_NE
-        || Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::IF
-        || code.read_u8().ok()? != 0x40
-        || Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::THROW
-    {
-        return None;
-    }
-    let raw_tag_idx = code.read_leb128_u32().ok()?;
-    if Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::END
-        || Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::I32_CONST
-    {
-        return None;
-    }
-    let result_const = code.read_leb128_i32().ok()? as u32;
-    while !code.is_empty() {
-        if Opcode::try_from(code.read_u8().ok()?).ok()? != Opcode::END {
-            return None;
-        }
-    }
-
-    let (caller_tag_idx, _tag_handle, tag_arity) =
-        inline_throw_tag(compile, owner_store, raw_tag_idx)?;
-    if tag_arity != 0 {
-        return None;
-    }
-    Some(InlineConditionalThrowWrapper {
-        tag_idx: caller_tag_idx?,
-        compare_const,
-        result_const,
-    })
-}
-
-fn simple_inline_conditional_throw_wrapper(
-    compile: CompileContext<'_>,
-    func_idx: u32,
-) -> Option<InlineConditionalThrowWrapper> {
-    with_inline_local_spec(compile, func_idx, |spec, owner_store| {
-        analyze_simple_inline_conditional_throw_wrapper(compile, spec, owner_store)
-    })
 }
 
 /// Decode-time semantic context.
@@ -845,7 +621,7 @@ impl<'a> DecodeContext<'a> {
                             continue;
                         };
                         let Some(catch_tag_inst) =
-                            self.compile.store.module().tags.get(catch_tag_idx as usize)
+                            self.compile.facts.tags.get(catch_tag_idx as usize)
                         else {
                             continue;
                         };
@@ -901,13 +677,7 @@ impl<'a> DecodeContext<'a> {
     }
 
     fn match_throw_to_catch(&self, tag_idx: u32) -> Option<StaticCatchMatch> {
-        let throw_tag_identity = self
-            .compile
-            .store
-            .module()
-            .tags
-            .get(tag_idx as usize)?
-            .handle;
+        let throw_tag_identity = self.compile.facts.tags.get(tag_idx as usize)?.handle;
         self.match_throw_handle_to_catch(throw_tag_identity)
     }
 
@@ -958,14 +728,17 @@ impl<'a> DecodeContext<'a> {
     }
 
     fn handle_call(&mut self, func_idx: u32) {
-        if let Some(wrapper) = simple_inline_throw_wrapper(self.compile, func_idx) {
-            if self.handle_inline_throw_wrapper(wrapper) {
+        match self.compile.facts.throw_wrappers.get(&func_idx) {
+            Some(ThrowWrapper::Throw(wrapper)) => {
+                if self.handle_inline_throw_wrapper(wrapper) {
+                    return;
+                }
+            }
+            Some(ThrowWrapper::Conditional(wrapper)) => {
+                self.handle_inline_conditional_throw_wrapper(wrapper);
                 return;
             }
-        }
-        if let Some(wrapper) = simple_inline_conditional_throw_wrapper(self.compile, func_idx) {
-            self.handle_inline_conditional_throw_wrapper(wrapper);
-            return;
+            None => {}
         }
 
         let (params, results) = self.compile.resolve_func_type(func_idx);
@@ -975,18 +748,17 @@ impl<'a> DecodeContext<'a> {
             results,
         };
         let idx = self.push_op(kind);
-        if results > 0 {
-            let func = self.compile.store.function(func_idx as usize);
-            self.record_result_types(idx, func.func_type().results());
-        }
+        let result_types = self.compile.facts.functions[func_idx as usize]
+            .func_type
+            .results();
+        self.record_result_types(idx, result_types);
         self.pop_typed_values(params as usize);
-        let func = self.compile.store.function(func_idx as usize);
-        self.push_typed_values(func.func_type().results());
+        self.push_typed_values(result_types);
     }
 
-    fn handle_inline_throw_wrapper(&mut self, wrapper: InlineThrowWrapper) -> bool {
+    fn handle_inline_throw_wrapper(&mut self, wrapper: &ThrowPayload) -> bool {
         if let Some(tag_idx) = wrapper.tag_idx {
-            for payload_op in wrapper.payload_ops {
+            for payload_op in &wrapper.payload_ops {
                 self.handle_inline_throw_payload_op(payload_op);
             }
             self.handle_throw(tag_idx);
@@ -1017,7 +789,7 @@ impl<'a> DecodeContext<'a> {
         true
     }
 
-    fn handle_inline_conditional_throw_wrapper(&mut self, wrapper: InlineConditionalThrowWrapper) {
+    fn handle_inline_conditional_throw_wrapper(&mut self, wrapper: &ConditionalThrow) {
         self.handle_primitive(PrimitiveOpKind::I32Const {
             value: wrapper.compare_const,
         });
@@ -1038,24 +810,24 @@ impl<'a> DecodeContext<'a> {
         });
     }
 
-    fn handle_inline_throw_payload_op(&mut self, payload_op: InlineThrowPayloadOp) {
-        match payload_op {
-            InlineThrowPayloadOp::I32Const(value) => {
+    fn handle_inline_throw_payload_op(&mut self, payload_op: &ThrowPayloadOp) {
+        match *payload_op {
+            ThrowPayloadOp::I32Const(value) => {
                 self.handle_primitive(PrimitiveOpKind::I32Const { value });
             }
-            InlineThrowPayloadOp::I64Const(value) => {
+            ThrowPayloadOp::I64Const(value) => {
                 self.handle_primitive(PrimitiveOpKind::I64Const { value });
             }
-            InlineThrowPayloadOp::F32Const(value) => {
+            ThrowPayloadOp::F32Const(value) => {
                 self.handle_primitive(PrimitiveOpKind::F32Const { value });
             }
-            InlineThrowPayloadOp::F64Const(value) => {
+            ThrowPayloadOp::F64Const(value) => {
                 self.handle_primitive(PrimitiveOpKind::F64Const { value });
             }
-            InlineThrowPayloadOp::RefFunc(func_idx) => {
+            ThrowPayloadOp::RefFunc(func_idx) => {
                 let op_idx = self.current_index();
                 self.handle_primitive(PrimitiveOpKind::RefFunc { func_idx });
-                let func_type_idx = self.compile.store.function(func_idx as usize).type_index();
+                let func_type_idx = self.compile.facts.functions[func_idx as usize].type_index;
                 let ty = ValueType::Ref(RefType::new(false, HeapType::Concrete(func_type_idx)));
                 self.record_result_types(op_idx, &[ty]);
                 if !self.unreachable {
@@ -1109,7 +881,7 @@ impl<'a> DecodeContext<'a> {
     fn handle_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
         let (params, results) = self.compile.resolve_type_index(type_idx);
         self.pop_typed_values(1);
-        let index64 = self.compile.store.table(table_idx as usize).limits.is64;
+        let index64 = self.compile.facts.tables[table_idx as usize].is64;
         let idx = self.push_op(SemanticOpKind::CallIndirect {
             type_idx,
             table_idx,
@@ -1118,12 +890,12 @@ impl<'a> DecodeContext<'a> {
             results,
         });
         if results > 0 {
-            if let Some(ty) = self.compile.types.get_function_type(type_idx) {
+            if let Some(ty) = self.compile.facts.function_type(type_idx) {
                 self.record_result_types(idx, ty.results());
             }
         }
         self.pop_typed_values(params as usize);
-        if let Some(ty) = self.compile.types.get_function_type(type_idx) {
+        if let Some(ty) = self.compile.facts.function_type(type_idx) {
             self.push_typed_values(ty.results());
         } else {
             self.push_values(results as usize);
@@ -1144,7 +916,7 @@ impl<'a> DecodeContext<'a> {
     fn handle_return_call_indirect(&mut self, type_idx: u32, table_idx: u32) {
         let (params, results) = self.compile.resolve_type_index(type_idx);
         self.pop_typed_values(1);
-        let index64 = self.compile.store.table(table_idx as usize).limits.is64;
+        let index64 = self.compile.facts.tables[table_idx as usize].is64;
         self.push_op(SemanticOpKind::ReturnCallIndirect {
             type_idx,
             table_idx,
@@ -1175,12 +947,12 @@ impl<'a> DecodeContext<'a> {
             results,
         });
         if results > 0 {
-            if let Some(ty) = self.compile.types.get_function_type(type_idx) {
+            if let Some(ty) = self.compile.facts.function_type(type_idx) {
                 self.record_result_types(idx, ty.results());
             }
         }
         self.pop_typed_values(params.saturating_add(1) as usize);
-        if let Some(ty) = self.compile.types.get_function_type(type_idx) {
+        if let Some(ty) = self.compile.facts.function_type(type_idx) {
             self.push_typed_values(ty.results());
         } else {
             self.push_values(results as usize);
@@ -1518,7 +1290,7 @@ impl<'a> DecodeContext<'a> {
                 if let Immediate::MemoryIndex(mem_idx) = imm {
                     let op_idx = self.current_index();
                     self.handle_primitive(PrimitiveOpKind::MemorySize { mem_idx: *mem_idx });
-                    let is_mem64 = self.compile.store.memory(*mem_idx as usize).limits.is64;
+                    let is_mem64 = self.compile.facts.memory_is64[*mem_idx as usize];
                     self.record_result_types(
                         op_idx,
                         &[if is_mem64 {
@@ -1533,7 +1305,7 @@ impl<'a> DecodeContext<'a> {
                 if let Immediate::MemoryIndex(mem_idx) = imm {
                     let op_idx = self.current_index();
                     self.handle_primitive(PrimitiveOpKind::MemoryGrow { mem_idx: *mem_idx });
-                    let is_mem64 = self.compile.store.memory(*mem_idx as usize).limits.is64;
+                    let is_mem64 = self.compile.facts.memory_is64[*mem_idx as usize];
                     self.record_result_types(
                         op_idx,
                         &[if is_mem64 {
@@ -1568,7 +1340,7 @@ impl<'a> DecodeContext<'a> {
                 if let Immediate::GlobalIndex(idx) = imm {
                     let op_idx = self.current_index();
                     self.handle_primitive(PrimitiveOpKind::GlobalGet { idx: *idx });
-                    let gty = self.compile.store.global(*idx as usize).value_type;
+                    let gty = self.compile.facts.globals[*idx as usize].value_type;
                     self.record_result_types(op_idx, &[gty]);
                 }
             }
@@ -1576,11 +1348,7 @@ impl<'a> DecodeContext<'a> {
                 if let Immediate::GlobalIndex(idx) = imm {
                     self.handle_primitive(PrimitiveOpKind::GlobalSet {
                         idx: *idx,
-                        retag: self
-                            .compile
-                            .store
-                            .module()
-                            .global_needs_funcref_retag(*idx as usize),
+                        retag: self.compile.facts.globals[*idx as usize].needs_funcref_retag,
                     });
                 }
             }
@@ -1591,7 +1359,7 @@ impl<'a> DecodeContext<'a> {
                     self.handle_primitive(PrimitiveOpKind::TableGet {
                         table_idx: *table_idx,
                     });
-                    let tty = self.compile.store.table(*table_idx as usize).value_type;
+                    let tty = self.compile.facts.tables[*table_idx as usize].value_type;
                     self.record_result_types(op_idx, &[tty]);
                 }
             }
@@ -1599,11 +1367,7 @@ impl<'a> DecodeContext<'a> {
                 if let Immediate::TableIndex(table_idx) = imm {
                     self.handle_primitive(PrimitiveOpKind::TableSet {
                         table_idx: *table_idx,
-                        retag: self
-                            .compile
-                            .store
-                            .module()
-                            .table_is_reachable(*table_idx as usize),
+                        retag: self.compile.facts.tables[*table_idx as usize].reachable,
                     });
                 }
             }
@@ -1613,7 +1377,7 @@ impl<'a> DecodeContext<'a> {
                     self.handle_primitive(PrimitiveOpKind::TableSize {
                         table_idx: *table_idx,
                     });
-                    let is_table64 = self.compile.store.table(*table_idx as usize).limits.is64;
+                    let is_table64 = self.compile.facts.tables[*table_idx as usize].is64;
                     self.record_result_types(
                         op_idx,
                         &[if is_table64 {
@@ -1630,7 +1394,7 @@ impl<'a> DecodeContext<'a> {
                     self.handle_primitive(PrimitiveOpKind::TableGrow {
                         table_idx: *table_idx,
                     });
-                    let is_table64 = self.compile.store.table(*table_idx as usize).limits.is64;
+                    let is_table64 = self.compile.facts.tables[*table_idx as usize].is64;
                     self.record_result_types(
                         op_idx,
                         &[if is_table64 {
@@ -1692,8 +1456,7 @@ impl<'a> DecodeContext<'a> {
                     self.handle_primitive(PrimitiveOpKind::RefFunc {
                         func_idx: *func_idx,
                     });
-                    let func_type_idx =
-                        self.compile.store.function(*func_idx as usize).type_index();
+                    let func_type_idx = self.compile.facts.functions[*func_idx as usize].type_index;
                     let ty = ValueType::Ref(RefType::new(false, HeapType::Concrete(func_type_idx)));
                     self.record_result_types(op_idx, &[ty]);
                     if !self.unreachable {
@@ -2192,12 +1955,14 @@ impl<'a> DecodeContext<'a> {
             }
             FB(OpcodeFB::STRUCT_NEW) => {
                 if let Immediate::TypeIndex(type_idx) = imm {
-                    let def_type =
-                        self.compile.types.get(*type_idx).ok_or_else(|| {
-                            WasmError::invalid("struct.new type index out of bounds")
-                        })?;
-                    let struct_type = match &def_type.composite {
-                        crate::module::type_defs::CompositeType::Struct(struct_type) => struct_type,
+                    let def_type = self
+                        .compile
+                        .facts
+                        .types
+                        .get(*type_idx as usize)
+                        .ok_or_else(|| WasmError::invalid("struct.new type index out of bounds"))?;
+                    let struct_type = match def_type {
+                        TypeFacts::Struct(struct_type) => struct_type,
                         _ => return Err(WasmError::invalid("struct.new expected struct type")),
                     };
                     let field_count = u32::try_from(struct_type.fields.len()).map_err(|_| {
@@ -2236,12 +2001,14 @@ impl<'a> DecodeContext<'a> {
             }
             FB(OpcodeFB::STRUCT_GET) => {
                 if let Immediate::StructFieldArgs { typeidx, fieldidx } = imm {
-                    let def_type =
-                        self.compile.types.get(*typeidx).ok_or_else(|| {
-                            WasmError::invalid("struct.get type index out of bounds")
-                        })?;
-                    let struct_type = match &def_type.composite {
-                        crate::module::type_defs::CompositeType::Struct(struct_type) => struct_type,
+                    let def_type = self
+                        .compile
+                        .facts
+                        .types
+                        .get(*typeidx as usize)
+                        .ok_or_else(|| WasmError::invalid("struct.get type index out of bounds"))?;
+                    let struct_type = match def_type {
+                        TypeFacts::Struct(struct_type) => struct_type,
                         _ => return Err(WasmError::invalid("struct.get expected struct type")),
                     };
                     let field_type = struct_type
@@ -2261,11 +2028,16 @@ impl<'a> DecodeContext<'a> {
             }
             FB(OpcodeFB::STRUCT_GET_S) => {
                 if let Immediate::StructFieldArgs { typeidx, fieldidx } = imm {
-                    let def_type = self.compile.types.get(*typeidx).ok_or_else(|| {
-                        WasmError::invalid("struct.get_s type index out of bounds")
-                    })?;
-                    let struct_type = match &def_type.composite {
-                        crate::module::type_defs::CompositeType::Struct(struct_type) => struct_type,
+                    let def_type =
+                        self.compile
+                            .facts
+                            .types
+                            .get(*typeidx as usize)
+                            .ok_or_else(|| {
+                                WasmError::invalid("struct.get_s type index out of bounds")
+                            })?;
+                    let struct_type = match def_type {
+                        TypeFacts::Struct(struct_type) => struct_type,
                         _ => return Err(WasmError::invalid("struct.get_s expected struct type")),
                     };
                     let field_type = struct_type
@@ -2285,11 +2057,16 @@ impl<'a> DecodeContext<'a> {
             }
             FB(OpcodeFB::STRUCT_GET_U) => {
                 if let Immediate::StructFieldArgs { typeidx, fieldidx } = imm {
-                    let def_type = self.compile.types.get(*typeidx).ok_or_else(|| {
-                        WasmError::invalid("struct.get_u type index out of bounds")
-                    })?;
-                    let struct_type = match &def_type.composite {
-                        crate::module::type_defs::CompositeType::Struct(struct_type) => struct_type,
+                    let def_type =
+                        self.compile
+                            .facts
+                            .types
+                            .get(*typeidx as usize)
+                            .ok_or_else(|| {
+                                WasmError::invalid("struct.get_u type index out of bounds")
+                            })?;
+                    let struct_type = match def_type {
+                        TypeFacts::Struct(struct_type) => struct_type,
                         _ => return Err(WasmError::invalid("struct.get_u expected struct type")),
                     };
                     let field_type = struct_type
@@ -2349,12 +2126,14 @@ impl<'a> DecodeContext<'a> {
             }
             FB(OpcodeFB::ARRAY_GET) => {
                 if let Immediate::TypeIndex(type_idx) = imm {
-                    let def_type =
-                        self.compile.types.get(*type_idx).ok_or_else(|| {
-                            WasmError::invalid("array.get type index out of bounds")
-                        })?;
-                    let array_type = match &def_type.composite {
-                        crate::module::type_defs::CompositeType::Array(array_type) => array_type,
+                    let def_type = self
+                        .compile
+                        .facts
+                        .types
+                        .get(*type_idx as usize)
+                        .ok_or_else(|| WasmError::invalid("array.get type index out of bounds"))?;
+                    let array_type = match def_type {
+                        TypeFacts::Array(array_type) => array_type,
                         _ => return Err(WasmError::invalid("array.get expected array type")),
                     };
                     if matches!(
@@ -2380,11 +2159,16 @@ impl<'a> DecodeContext<'a> {
             }
             FB(OpcodeFB::ARRAY_GET_S) => {
                 if let Immediate::TypeIndex(type_idx) = imm {
-                    let def_type = self.compile.types.get(*type_idx).ok_or_else(|| {
-                        WasmError::invalid("array.get_s type index out of bounds")
-                    })?;
-                    let array_type = match &def_type.composite {
-                        crate::module::type_defs::CompositeType::Array(array_type) => array_type,
+                    let def_type = self
+                        .compile
+                        .facts
+                        .types
+                        .get(*type_idx as usize)
+                        .ok_or_else(|| {
+                            WasmError::invalid("array.get_s type index out of bounds")
+                        })?;
+                    let array_type = match def_type {
+                        TypeFacts::Array(array_type) => array_type,
                         _ => return Err(WasmError::invalid("array.get_s expected array type")),
                     };
                     if matches!(
@@ -2410,11 +2194,16 @@ impl<'a> DecodeContext<'a> {
             }
             FB(OpcodeFB::ARRAY_GET_U) => {
                 if let Immediate::TypeIndex(type_idx) = imm {
-                    let def_type = self.compile.types.get(*type_idx).ok_or_else(|| {
-                        WasmError::invalid("array.get_u type index out of bounds")
-                    })?;
-                    let array_type = match &def_type.composite {
-                        crate::module::type_defs::CompositeType::Array(array_type) => array_type,
+                    let def_type = self
+                        .compile
+                        .facts
+                        .types
+                        .get(*type_idx as usize)
+                        .ok_or_else(|| {
+                            WasmError::invalid("array.get_u type index out of bounds")
+                        })?;
+                    let array_type = match def_type {
+                        TypeFacts::Array(array_type) => array_type,
                         _ => return Err(WasmError::invalid("array.get_u expected array type")),
                     };
                     if matches!(

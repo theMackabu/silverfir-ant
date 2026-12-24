@@ -5,6 +5,7 @@ use tracked_alloc::{phase_span, phase_span_with_function};
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::config::Config;
 use crate::module::entities::FunctionSpec;
 
 /// Minimal native stats surface for CLI/debug output.
@@ -86,7 +87,11 @@ use crate::{
             },
         },
         jit::template,
-        jit::wasm::{context::CompileContext, decode, semantic_ir::SemanticProgram},
+        jit::wasm::{
+            context::{CompileContext, DecodeFacts, FunctionBody},
+            decode,
+            semantic_ir::SemanticProgram,
+        },
     },
 };
 
@@ -117,33 +122,34 @@ fn over_budget_template_unsupported() -> WasmError {
 }
 
 fn decode_function_semantic(
-    module: &ModuleInst,
-    store: &JitInstance,
-    spec: &FunctionSpec,
+    config: &Config,
+    facts: &DecodeFacts<'_>,
+    func_idx: usize,
     backend: BackendConfig,
 ) -> Result<SemanticProgram, WasmError> {
-    let mut semantic = decode_function_semantic_raw(module, store, spec)?;
+    let body = facts
+        .body(func_idx as u32)
+        .ok_or_else(|| WasmError::internal("function to decode has no body"))?;
+    let mut semantic = decode_function_semantic_raw(facts, body)?;
     // The bounded-memory template decision is priced from the original body.
     // Keep that input unchanged with a finite budget. The inliner's footprint
     // model covers single-word scalar GP lowering only: 32-bit MCU backends
     // (including configurations with an unlimited compiler budget) retain
     // their ordinary function boundaries and pair-lowering costs.
-    if module.config().get_compiler_ram_budget_bytes() == u32::MAX
+    if config.get_compiler_ram_budget_bytes() == u32::MAX
         && backend.gp_unit_bytes == 8
-        && spec.code().len() <= 256
+        && body.code.len() <= 256
     {
         crate::vm::jit::wasm::inline::inline_small_calls(
             &mut semantic,
             backend.call_scratch_slots,
             |callee| {
-                let spec = module.functions.get(callee as usize)?.spec()?;
+                let body = facts.body(callee)?;
                 // Avoid decoding large callees just to reject their expansion.
-                if spec.code().len() > 128
-                    || spec.locals().len() + spec.func_type().params().len() > 8
-                {
+                if body.code.len() > 128 || body.locals.len() + body.func_type.params().len() > 8 {
                     return None;
                 }
-                decode_function_semantic_raw(module, store, spec).ok()
+                decode_function_semantic_raw(facts, body).ok()
             },
         );
     }
@@ -151,26 +157,23 @@ fn decode_function_semantic(
 }
 
 fn decode_function_semantic_raw(
-    module: &ModuleInst,
-    store: &JitInstance,
-    spec: &FunctionSpec,
+    facts: &DecodeFacts<'_>,
+    body: FunctionBody<'_>,
 ) -> Result<SemanticProgram, WasmError> {
-    let params = spec.func_type().params().len() as u16;
-    let local_count = params.saturating_add(spec.locals().len() as u16);
-    let results = spec.func_type().results().len() as u16;
+    let (params, results) = (body.func_type.params(), body.func_type.results());
+    let local_count = (params.len() as u16).saturating_add(body.locals.len() as u16);
     let mut local_types = collections::Vec::with_capacity(local_count as usize);
-    local_types.extend_from_slice(spec.func_type().params());
-    local_types.extend_from_slice(spec.locals());
+    local_types.extend_from_slice(params);
+    local_types.extend_from_slice(body.locals);
     decode::decode_to_semantic_ir(
-        spec.code(),
+        body.code,
         CompileContext::with_value_types(
-            &module.types,
-            store,
-            params,
+            facts,
+            params.len() as u16,
             local_count,
-            results,
+            results.len() as u16,
             &local_types,
-            spec.func_type().results(),
+            results,
         ),
     )
     .map_err(|_err| WasmError::internal("native decode failed for function"))
@@ -517,7 +520,7 @@ fn arm64_branch_delta_words(from_addr: usize, to_addr: usize) -> Result<i32, Was
 
 fn build_static_summaries(
     module: &ModuleInst,
-    store: &JitInstance,
+    decode_facts: &DecodeFacts<'_>,
     backend: BackendConfig,
 ) -> Result<(MachineModuleAbi, collections::Vec<bool>), WasmError> {
     let mut abi = MachineModuleAbi {
@@ -579,7 +582,7 @@ fn build_static_summaries(
             }
         }
         let sem_scan_function_phase = phase_span_with_function("sem_scan", Some(func_idx as u32));
-        let semantic = decode_function_semantic(module, store, spec, backend)?;
+        let semantic = decode_function_semantic(module.config(), decode_facts, func_idx, backend)?;
         let frame = plan_frame_layout(
             semantic.local_count,
             semantic.max_stack_height,
@@ -789,7 +792,7 @@ fn compile_semantic_function_owned(
 fn compile_full_functions_parallel(
     backend: BackendConfig,
     module: &ModuleInst,
-    store: &JitInstance,
+    decode_facts: &DecodeFacts<'_>,
     abi: &MachineModuleAbi,
     is_local_func: &[bool],
     self_absolute_range: SelfAbsoluteFunctionRange,
@@ -872,7 +875,8 @@ fn compile_full_functions_parallel(
             };
             let sem_decode_function_phase =
                 phase_span_with_function("sem_decode", Some(func_idx as u32));
-            let semantic = decode_function_semantic(module, store, spec, backend)?;
+            let semantic =
+                decode_function_semantic(module.config(), decode_facts, func_idx, backend)?;
             drop(sem_decode_function_phase);
 
             job_tx
@@ -922,7 +926,7 @@ fn compile_full_functions_parallel(
 fn compile_full_streaming_function(
     backend: BackendConfig,
     module: &ModuleInst,
-    store: &JitInstance,
+    decode_facts: &DecodeFacts<'_>,
     spec: &FunctionSpec,
     func_idx: usize,
     func_id: MachineFuncId,
@@ -939,7 +943,7 @@ fn compile_full_streaming_function(
     #[cfg(sf_has_guard_pages)] use_stack_guard_pages: bool,
 ) -> Result<arch::common::types::FunctionArtifact, WasmError> {
     let sem_decode_function_phase = phase_span_with_function("sem_decode", Some(func_idx as u32));
-    let semantic = decode_function_semantic(module, store, spec, backend)?;
+    let semantic = decode_function_semantic(module.config(), decode_facts, func_idx, backend)?;
     drop(sem_decode_function_phase);
 
     let ssa_lower_function_phase = phase_span_with_function("ssa_lower", Some(func_idx as u32));
@@ -1172,7 +1176,8 @@ fn finish_native_compile_streaming(
     let mut sites: collections::Vec<(usize, u8)> = collections::Vec::new();
 
     let self_absolute_range = store.self_absolute_range();
-    let (abi, is_local_func) = build_static_summaries(module, store, backend)?;
+    let decode_facts = DecodeFacts::new(store);
+    let (abi, is_local_func) = build_static_summaries(module, &decode_facts, backend)?;
     let mut compiled_view = StreamingCompiledModule::new(backend, abi);
     let mut const_pool = ConstPoolBuilder::new();
     let mut groups = 0usize;
@@ -1204,7 +1209,7 @@ fn finish_native_compile_streaming(
             let (mut functions, const_batches) = compile_full_functions_parallel(
                 backend,
                 module,
-                store,
+                &decode_facts,
                 &compiled_view.abi,
                 &is_local_func,
                 self_absolute_range,
@@ -1293,7 +1298,7 @@ fn finish_native_compile_streaming(
             compile_full_streaming_function(
                 backend,
                 module,
-                store,
+                &decode_facts,
                 spec,
                 func_idx,
                 func_id,
@@ -1721,6 +1726,7 @@ pub(crate) fn ensure_module_compiled(store: &JitInstance) -> Result<(), WasmErro
         .iter()
         .map(|func| func.spec().is_some())
         .collect();
+    let decode_facts = DecodeFacts::new(store);
     let mut prepared_functions: collections::Vec<LowerFunctionInput> = collections::Vec::new();
     for (func_idx, func) in module.functions.iter().enumerate() {
         let Some(spec) = func.spec() else {
@@ -1728,7 +1734,7 @@ pub(crate) fn ensure_module_compiled(store: &JitInstance) -> Result<(), WasmErro
         };
         let sem_decode_function_phase =
             phase_span_with_function("sem_decode", Some(func_idx as u32));
-        let semantic = decode_function_semantic(module, store, spec, backend)?;
+        let semantic = decode_function_semantic(module.config(), &decode_facts, func_idx, backend)?;
         drop(sem_decode_function_phase);
 
         let ssa_lower_function_phase = phase_span_with_function("ssa_lower", Some(func_idx as u32));
@@ -1888,8 +1894,10 @@ mod tests {
             }
             let store = test_store(module);
             let module = store.module();
-            let spec = module.functions[1].spec().unwrap();
-            let raw = super::decode_function_semantic_raw(&module, &store, spec).unwrap();
+            let decode_facts = super::DecodeFacts::new(&store);
+            let raw =
+                super::decode_function_semantic_raw(&decode_facts, decode_facts.body(1).unwrap())
+                    .unwrap();
             assert!(raw
                 .ops
                 .iter()
@@ -1898,10 +1906,13 @@ mod tests {
             let mut pair_backend = backend;
             pair_backend.gp_unit_bytes = 4;
             assert_eq!(
-                super::decode_function_semantic(&module, &store, spec, pair_backend).unwrap(),
+                super::decode_function_semantic(module.config(), &decode_facts, 1, pair_backend)
+                    .unwrap(),
                 raw
             );
-            let semantic = super::decode_function_semantic(&module, &store, spec, backend).unwrap();
+            let semantic =
+                super::decode_function_semantic(module.config(), &decode_facts, 1, backend)
+                    .unwrap();
             if backend.gp_unit_bytes == 8 && budget == u32::MAX {
                 assert_eq!(semantic.local_count, 2);
                 assert!(!semantic
@@ -1912,7 +1923,8 @@ mod tests {
                 assert_eq!(semantic, raw);
             }
             semantic.validate().unwrap();
-            let (abi, facts) = super::build_static_summaries(&module, &store, backend).unwrap();
+            let (abi, facts) =
+                super::build_static_summaries(&module, &decode_facts, backend).unwrap();
             let prepared = crate::vm::jit::middle::prepare_function(
                 crate::vm::jit::middle::PrepareInput {
                     config: backend,
