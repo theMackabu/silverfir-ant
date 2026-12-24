@@ -322,6 +322,7 @@ impl BlockState {
         resident: &mut CellSet,
         cell_types: &[ValueType],
         values: &mut ValueAlloc,
+        declared_type: impl FnOnce() -> Option<ValueType>,
     ) -> Result<(), WasmError> {
         let budget = BankBudget {
             gp_unit_bytes: self.gp_unit_bytes,
@@ -340,6 +341,7 @@ impl BlockState {
             resident,
             cell_types,
             budget,
+            declared_type,
         )
     }
 

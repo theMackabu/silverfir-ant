@@ -588,7 +588,8 @@ fn ensure_state_fits_with_cache(
 /// The rewriter now makes fill/spill decisions locally based on the upcoming
 /// op's needs and the current `BlockState`.
 fn apply_inline_prefix(
-    op: &SemanticOpKind,
+    semantic: &SemanticProgram,
+    semantic_index: usize,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     cell_types: &[ValueType],
@@ -597,7 +598,14 @@ fn apply_inline_prefix(
 ) -> Result<(), WasmError> {
     // Route through the shared engine dispatch — the exact same path pass D's
     // measure walker uses, so the rewriter and the walker cannot drift.
-    state.apply_op_discipline(op, frame, resident_cache, cell_types, values)
+    state.apply_op_discipline(
+        &semantic.ops[semantic_index].kind,
+        frame,
+        resident_cache,
+        cell_types,
+        values,
+        || semantic.declared_result_type(semantic_index),
+    )
 }
 
 fn lower_block_body_op(
@@ -615,7 +623,8 @@ fn lower_block_body_op(
     config: BackendConfig,
 ) -> Result<(), WasmError> {
     apply_inline_prefix(
-        &semantic.ops[semantic_index].kind,
+        semantic,
+        semantic_index,
         state,
         frame,
         cell_types,
@@ -803,9 +812,7 @@ fn lower_primitive(
         ty
     } else {
         semantic
-            .op_result_types
-            .get(&semantic_index)
-            .and_then(|v| v.first().copied())
+            .declared_result_type(semantic_index)
             .unwrap_or(ValueType::I64)
     };
     state.consume_top(pop as usize)?;
@@ -1424,7 +1431,8 @@ fn lower_block_terminator(
     config: BackendConfig,
 ) -> Result<LoweredTerminator, WasmError> {
     apply_inline_prefix(
-        &semantic.ops[semantic_index].kind,
+        semantic,
+        semantic_index,
         state,
         frame,
         cell_types,

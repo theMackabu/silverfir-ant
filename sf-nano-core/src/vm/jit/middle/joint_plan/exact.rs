@@ -350,6 +350,7 @@ fn walk_block(
             resident,
             local_types,
             budget,
+            || semantic.declared_result_type(semantic_index),
         )?;
         for &slot in before.iter().rev() {
             if !resident.contains(&slot) {
@@ -564,9 +565,7 @@ fn primitive_effect(
     } else {
         Some(
             semantic
-                .op_result_types
-                .get(&semantic_index)
-                .and_then(|types| types.first().copied())
+                .declared_result_type(semantic_index)
                 .unwrap_or(ValueType::I64),
         )
     };
