@@ -8,7 +8,11 @@ use crate::vm::jit::machine::machine_ir::{
     MachineProgram, MachineReg, MachineRegOwner, MachineShiftOp, MachineSign, MachineStorageType,
     MachineTerminator, MachineValue, MACHINE_CTX_REG, MACHINE_MEM0_BASE_REG,
 };
-use crate::vm::jit::machine::peephole::optimize;
+use crate::vm::jit::machine::peephole;
+
+fn optimize(program: &mut MachineProgram, config: BackendConfig) {
+    peephole::optimize(program, &[], config);
+}
 
 /// Build a BackendConfig matching the historical machine-test register layout.
 ///

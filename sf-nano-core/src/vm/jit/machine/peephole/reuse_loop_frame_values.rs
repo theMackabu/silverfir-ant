@@ -490,6 +490,7 @@ mod tests {
 
         super::super::optimize(
             &mut program,
+            &[],
             BackendConfig::new(8, 8, 0, 0).with_gp32_zero_extending_defs(),
         );
 

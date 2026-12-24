@@ -726,7 +726,7 @@ impl CompileInputs<'_> {
             #[cfg(sf_has_guard_pages)]
             self.use_stack_guard_pages,
         )?;
-        optimize_function(&mut machine, self.backend);
+        optimize_function(&mut machine, &abi.param_locs, self.backend);
         if self.backend.is_32bit_gp_target() {
             machine
                 .program
@@ -1475,7 +1475,7 @@ pub(crate) fn ensure_module_compiled(store: &JitInstance) -> Result<(), WasmErro
         lowered.abi.memory0_is64 = module.memories.first().map(|memory| memory.limits.is64);
     }
     let module_opt_phase = phase_span("module_opt");
-    optimize_module(&mut lowered.module);
+    optimize_module(&mut lowered.module, &lowered.abi.functions);
     if backend.is_32bit_gp_target() {
         lowered
             .module

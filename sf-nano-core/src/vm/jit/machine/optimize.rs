@@ -1,15 +1,22 @@
 use crate::vm::{
     jit::backend::BackendConfig,
     jit::machine::{
-        machine_ir::{MachineEdge, MachineFunction, MachineModule, MachineTerminator},
+        machine_ir::{
+            MachineEdge, MachineFunction, MachineFunctionAbi, MachineModule, MachineParamLoc,
+            MachineTerminator,
+        },
         peephole,
     },
 };
 
 use super::call_abi::collect_preserved_clobbers;
 
-pub(crate) fn optimize_function(function: &mut MachineFunction, config: BackendConfig) {
-    peephole::optimize(&mut function.program, config);
+pub(crate) fn optimize_function(
+    function: &mut MachineFunction,
+    args: &[MachineParamLoc],
+    config: BackendConfig,
+) {
+    peephole::optimize(&mut function.program, args, config);
     // Derive ABI metadata once from final MachineIR. Peepholes may add or
     // remove definitions, so a pre-optimization scan would be both stale and
     // redundant.
@@ -19,10 +26,14 @@ pub(crate) fn optimize_function(function: &mut MachineFunction, config: BackendC
 /// Run ISA-agnostic MachineIR optimization passes on every function in a
 /// module. This lives in the outer machine layer so `machine_ir/` remains a
 /// passive definition package for backend-facing data structures.
-pub(crate) fn optimize_module(module: &mut MachineModule) {
+pub(crate) fn optimize_module(module: &mut MachineModule, abi: &[MachineFunctionAbi]) {
     let config = module.config;
     for func in &mut module.functions {
-        optimize_function(func, config);
+        let args = abi
+            .get(func.id.0 as usize)
+            .filter(|abi| abi.id == func.id)
+            .map_or(&[][..], |abi| &abi.param_locs);
+        optimize_function(func, args, config);
         // The whole module stays in memory until emission, so give back the
         // slack. A function compiled on its own is emitted and freed at once.
         shrink_machine_function_storage(func);
@@ -105,7 +116,7 @@ mod tests {
             preserved_clobbers: collections::Vec::new(),
         };
 
-        optimize_function(&mut function, config);
+        optimize_function(&mut function, &[], config);
 
         assert_eq!(function.preserved_clobbers.as_slice(), &[preserved]);
     }

@@ -81,7 +81,7 @@ mod unroll_memory_recurrences;
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
     MachineAddr, MachineBlock, MachineInstKind, MachineIntBinaryOp, MachineLoadExtension,
-    MachineMemWidth, MachineProgram, MachineReg, MachineStorageType, MachineValue,
+    MachineMemWidth, MachineParamLoc, MachineProgram, MachineReg, MachineStorageType, MachineValue,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -309,7 +309,11 @@ pub(crate) fn optimize_block(ctx: &mut BlockOptCtx, block: &mut MachineBlock) {
 /// `config` still defines physical register banks and bank compatibility, but
 /// semantic linear-value versus cached-local ownership now comes from explicit
 /// MachineIR metadata, not from register-number layout.
-pub(crate) fn optimize(program: &mut MachineProgram, config: BackendConfig) {
+pub(crate) fn optimize(
+    program: &mut MachineProgram,
+    args: &[MachineParamLoc],
+    config: BackendConfig,
+) {
     let mut ctx = BlockOptCtx::new(config);
     // The materialized pipeline performs whole-program rewrites after its
     // block-local phase. Defer this irreversible relaxation until those
@@ -366,8 +370,10 @@ pub(crate) fn optimize(program: &mut MachineProgram, config: BackendConfig) {
     // Run this exactly once after every materialized MachineIR rewrite. The
     // fold may have emitted new ZeroExtend32 forms, and clean block parameters
     // (including loop-carried values) can now use the direct indexed form.
+    // The passes below may copy code, but must not change what an index register
+    // holds: see the soundness section of `relax_index_extends`.
     if config.gp32_defs_zero_extend {
-        relax_index_extends::relax_index_extends_in_program(program, config);
+        relax_index_extends::relax_index_extends_in_program(program, args, config);
     }
     // After every pass that reads loop shape: a rotated latch no longer jumps
     // to its header. 32-bit targets keep the jump, since their 64-bit values

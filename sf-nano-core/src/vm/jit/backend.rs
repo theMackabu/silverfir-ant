@@ -59,10 +59,12 @@ pub(crate) struct BackendConfig {
     /// scaled imm12 form. Eligible blocks still relax every safe access so
     /// mixed-offset instruction fusions remain available.
     pub relax_index_extends_in_profitable_blocks_only: bool,
-    /// Reload an i32 frame slot with a 32-bit load when it indexes memory, so
-    /// the index needs no separate zero-extension. Off for ARM64, where it
-    /// would mix widths within the frame accesses that LDP can pair.
-    pub narrow_i32_index_reloads: bool,
+    /// Clean the upper half of an i32 that indexes memory once, where it
+    /// enters the function or leaves a frame slot, instead of at each access.
+    /// Off for ARM64, whose addressing modes extend for free, and where
+    /// 32-bit reloads would mix widths within the frame accesses that LDP can
+    /// pair.
+    pub clean_i32_index_sources: bool,
 }
 
 impl BackendConfig {
@@ -127,7 +129,7 @@ impl BackendConfig {
             preserved_lane_save_overhead: 0,
             gp32_defs_zero_extend: false,
             relax_index_extends_in_profitable_blocks_only: false,
-            narrow_i32_index_reloads: false,
+            clean_i32_index_sources: false,
         }
     }
 
@@ -151,8 +153,8 @@ impl BackendConfig {
 
     #[inline]
     #[cfg(any(sf_backend_x64, test))]
-    pub(crate) const fn with_narrow_i32_index_reloads(mut self) -> Self {
-        self.narrow_i32_index_reloads = true;
+    pub(crate) const fn with_clean_i32_index_sources(mut self) -> Self {
+        self.clean_i32_index_sources = true;
         self
     }
 

@@ -4,12 +4,8 @@
 //! obligate the backend to zero-extend the 32-bit index before use. On
 //! backends where every 32-bit integer instruction already writes a
 //! zero-extended destination (x86_64 r32 and AArch64 W-register writes clear
-//! bits 63:32),
-//! that obligation is vacuous whenever the index register's most recent
-//! in-block definition is such an instruction — the extend can be relaxed
-//! to `None` and the backend indexes the register directly, saving one
-//! `mov` per memory access (three to four per iteration in the stream
-//! kernels).
+//! bits 63:32), an index that such an instruction defined is already clean,
+//! and the backend can index with the register directly.
 //!
 //! Gated on `BackendConfig::gp32_defs_zero_extend`; backends whose 32-bit
 //! ops sign-extend (riscv64) leave it off. AArch64 runs the analysis only in
@@ -18,141 +14,107 @@
 //! access is still relaxed, preserving mixed-offset instruction fusions;
 //! zero-only blocks retain the backend-native UXTW form.
 //!
-//! An index that a 64-bit frame load brought back in the same block can also
-//! be made clean, by loading only its low half. `GpWord` holds an i32 or a
-//! reference, and only an i32 is ever zero-extended to index memory, so the
-//! discarded half carries no value.
+//! The whole-program form works on one summary per block, which says where
+//! the value in each register at the block's end came from:
 //!
-//! Soundness: a register is tracked as clean only from a whitelisted
-//! 32-bit-form definition to its next redefinition. At block boundaries a
-//! parameter is clean only when every reachable incoming edge supplies a
-//! clean register. The whole-program analysis is a greatest fixed point over
-//! reachable block parameters, which lets an inductive loop fact survive its
-//! backedge while unknown entry values and mixed merges remain untrusted.
+//! 1. Backward: find the block parameters whose value reaches an index.
+//! 2. With `clean_i32_index_sources`, clean those values once where they
+//!    enter the function or leave a frame slot, instead of at every access.
+//! 3. Forward: prove which parameters are clean on every incoming edge.
+//!
+//! # Soundness
+//!
+//! This is part of the sandbox. An index with a dirty upper half addresses
+//! memory outside the guard range, so an access may lose its extension only
+//! if its index is clean on every execution.
+//!
+//! **Default.** Only [`def_origin`] calls a definition clean, and it lists
+//! the instructions it trusts. Everything else is dirty: an instruction this
+//! pass does not know, an argument, a call result, a register read before it
+//! is written, whatever survives a runtime call, and every block no path from
+//! the entry reaches. Forgetting a case costs an extension.
+//!
+//! **Along a path.** Take any execution that reaches a relaxed access, and
+//! follow its index back through moves and block parameters to the
+//! definition it came from. If a trusted instruction wrote it, it is clean,
+//! and moves and edges copy the whole register. If it came from a source that
+//! step 2 cleaned, the inserted move or the narrowed load is on that path.
+//! Any other definition is dirty and step 3 would have kept the extension.
+//!
+//! **Loops.** Step 3 assumes a parameter clean until an edge shows otherwise,
+//! then takes that fact back and revisits every block that used it. It stops
+//! at an assignment in which each clean parameter has a clean argument on
+//! every reachable incoming edge, whichever order it visited them in. Then
+//! induct over the edges an execution takes: the entry block's clean
+//! parameters are the ones step 2 cleans there, and each edge taken passes
+//! clean values to clean parameters. A loop cannot justify itself, because
+//! the edge that first enters it is one of those edges.
+//!
+//! **Later passes** must keep it true, since nothing checks again. They may
+//! copy blocks, redirect edges to a copy and bind parameters with moves. They
+//! must not change which value reaches an index: replacing a 32-bit load by the
+//! register that was stored, for one, would bring a dirty value back.
+//!
+//! **Step 2** rewrites the register, so it needs the value to be an i32 and
+//! not a 64-bit value sharing the register. `GpWord` holds an i32 or a
+//! reference, and a value is only cleaned when it reaches an index without
+//! passing through an operation; only an i32 can.
 
 use crate::collections;
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
-    MachineAddr, MachineBlock, MachineCallResults, MachineIndexExtend, MachineInst,
-    MachineInstKind, MachineIntUnaryOp, MachineIntWidth, MachineLoadExtension, MachineMemWidth,
-    MachineProgram, MachineReg, MachineResultDst, MachineStorageType, MachineTerminator,
-    MachineValue, MACHINE_FP_REG,
+    MachineAddr, MachineBlock, MachineCallResults, MachineConvertOp, MachineEdge,
+    MachineIndexExtend, MachineInst, MachineInstKind, MachineIntUnaryOp, MachineIntWidth,
+    MachineLoadExtension, MachineMemWidth, MachineParamLoc, MachineProgram, MachineReg,
+    MachineResultDst, MachineStorageType, MachineTerminator, MachineValue, MACHINE_FIXED_REG_COUNT,
+    MACHINE_FP_REG,
 };
 
-use super::helpers::inst_defines;
 use super::hoist_loop_address_bases::{block_index_for_id, visit_edges};
 
-// Keep the cross-block proof proportional to the function being compiled.
-// Local facts are still relaxed above these limits; larger functions retain
-// explicit index extensions at block boundaries instead of paying for the
-// whole-CFG fixed point during startup.
-const MAX_CFG_INDEX_PROOF_BLOCKS: usize = 128;
-const MAX_CFG_INDEX_PROOF_OPS: usize = 1200;
-
-// Reloads sit next to the access they feed: over 99% of those in sqlite, lua,
-// bzip2 and CoreMark are within this many ops of it.
-const MAX_INDEX_RELOAD_DISTANCE: usize = 8;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct CleanRegs {
-    // Every production GP register fits here (x86_64 currently uses ids
-    // 0..12). Keep an exact sparse overflow for synthetic tests and future
-    // register plans rather than folding high ids onto low bits.
-    low: u64,
-    overflow: collections::Vec<MachineReg>,
+/// Where the value in a GP register came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// Unknown upper half.
+    Dirty,
+    Clean,
+    /// The value this block parameter had on entry.
+    Param(u8),
+    /// A 64-bit load of an i32 frame slot by this op, which a 32-bit load
+    /// could replace.
+    Reload(u32),
 }
 
-impl CleanRegs {
-    fn block_param_top(block: &MachineBlock) -> Self {
-        let mut result = Self::default();
-        for param in &block.params {
-            if matches!(
-                param.ty,
-                MachineStorageType::GpWord | MachineStorageType::GpI64
-            ) {
-                result.insert(param.reg);
-            }
-        }
-        result
-    }
-
-    #[inline]
-    fn contains(&self, reg: MachineReg) -> bool {
-        if let Some(bit) = Self::low_bit(reg) {
-            self.low & bit != 0
-        } else {
-            self.overflow.contains(&reg)
-        }
-    }
-
-    fn insert(&mut self, reg: MachineReg) {
-        if let Some(bit) = Self::low_bit(reg) {
-            self.low |= bit;
-        } else if !self.overflow.contains(&reg) {
-            self.overflow.push(reg);
-        }
-    }
-
-    fn remove(&mut self, reg: MachineReg) -> bool {
-        if let Some(bit) = Self::low_bit(reg) {
-            let was_present = self.low & bit != 0;
-            self.low &= !bit;
-            was_present
-        } else if let Some(index) = self.overflow.iter().position(|candidate| *candidate == reg) {
-            self.overflow.remove(index);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn clear(&mut self) {
-        self.low = 0;
-        self.overflow.clear();
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.low == 0 && self.overflow.is_empty()
-    }
-
-    #[inline]
-    fn low_bit(reg: MachineReg) -> Option<u64> {
-        let shift = u32::from(reg.0);
-        (shift < u64::BITS).then(|| 1u64 << shift)
-    }
+/// An access whose index is still a block parameter's entry value.
+struct ParamIndex {
+    block: u32,
+    op: u32,
+    param: u8,
 }
 
-/// Find the 64-bit frame load that `index` still holds at the end of `ops`.
-fn index_reload(ops: &[MachineInst], index: MachineReg) -> Option<usize> {
-    let window = ops.len().saturating_sub(MAX_INDEX_RELOAD_DISTANCE);
-    for (at, inst) in ops.iter().enumerate().skip(window).rev() {
-        // The same barrier as `advance_clean_state`.
-        if matches!(inst.kind, MachineInstKind::CallRuntime(_)) {
-            return None;
-        }
-        if inst_defines(&inst.kind, index) {
-            return matches!(
-                inst.kind,
-                MachineInstKind::Load {
-                    ty: MachineStorageType::GpWord,
-                    addr: MachineAddr {
-                        base: MACHINE_FP_REG,
-                        ..
-                    },
-                    width: MachineMemWidth::U64,
-                    ..
-                }
-            )
-            .then_some(at);
-        }
-    }
-    None
+/// Lane sets are `u64` masks. Registers beyond them count as dirty.
+fn lane(reg: MachineReg, lanes: usize) -> Option<usize> {
+    let lane = usize::from(reg.0);
+    (lane < lanes).then_some(lane)
 }
 
-/// True when this instruction's destination is written by a 32-bit-form
-/// instruction on a `gp32_defs_zero_extend` backend, leaving the upper
-/// half zero.
+fn lane_count(config: BackendConfig) -> usize {
+    usize::from(config.first_fp_reg()).min(u64::BITS as usize)
+}
+
+/// The destination of an instruction that leaves its upper half zero on a
+/// `gp32_defs_zero_extend` backend, whatever its operands hold there:
+///
+/// - `IntBinary`, `IntBinaryShifted`, `BitfieldExtractU` at i32: the last
+///   instruction emitted is a 32-bit one that writes the destination, also
+///   when the operation is an identity on a value already in place.
+/// - `IntUnary` at i32: likewise. `Extend32S` is missing because it emits
+///   nothing in place.
+/// - `IntCompare`, `TestBits`: a 0 or 1 set in a cleared register.
+/// - `Load`, `IndexedLoad` of at most 32 bits: the hardware zero-extends.
+///   Sign-extending loads are missing because they fill all 64 bits.
+///
+/// `tests/i32_upper_half.rs` executes these on dirty operands.
 fn def_zero_extends(kind: &MachineInstKind) -> Option<MachineReg> {
     match kind {
         MachineInstKind::IntBinary {
@@ -200,196 +162,53 @@ fn def_zero_extends(kind: &MachineInstKind) -> Option<MachineReg> {
     }
 }
 
-fn clean_preserving_reg_move(kind: &MachineInstKind) -> Option<(MachineReg, MachineReg)> {
-    match kind {
+/// The origin an instruction gives its destination, if not `Dirty`.
+fn def_origin(
+    kind: &MachineInstKind,
+    at: usize,
+    origins: &[Origin],
+    config: BackendConfig,
+) -> Option<(MachineReg, Origin)> {
+    if let Some(dst) = def_zero_extends(kind) {
+        return Some((dst, Origin::Clean));
+    }
+    match *kind {
         MachineInstKind::Move {
             ty: MachineStorageType::GpWord | MachineStorageType::GpI64,
             dst,
-            src: MachineValue::Reg(src),
+            src,
             ..
-        } => Some((*dst, *src)),
+        } => match src {
+            // A full-width move preserves the upper half.
+            MachineValue::Reg(src) => Some((dst, origins[lane(src, origins.len())?])),
+            MachineValue::Imm64(value) if value <= u64::from(u32::MAX) => {
+                Some((dst, Origin::Clean))
+            }
+            _ => None,
+        },
+        MachineInstKind::Load {
+            ty: MachineStorageType::GpWord,
+            dst,
+            addr:
+                MachineAddr {
+                    base: MACHINE_FP_REG,
+                    ..
+                },
+            width: MachineMemWidth::U64,
+            ..
+        } if config.clean_i32_index_sources => Some((dst, Origin::Reload(at as u32))),
         _ => None,
     }
 }
 
-fn advance_clean_state(kind: &MachineInstKind, clean: &mut CleanRegs) {
-    // Runtime calls are semantically opaque here. Native backends preserve
-    // live MachineIR values around them, but clearing the proof is the safer
-    // contract for this address-specific optimization.
-    if matches!(kind, MachineInstKind::CallRuntime(_)) {
-        clean.clear();
-        return;
+fn narrow_reload(kind: &mut MachineInstKind) {
+    if let MachineInstKind::Load {
+        width, extension, ..
+    } = kind
+    {
+        *width = MachineMemWidth::U32;
+        *extension = MachineLoadExtension::ZeroExtend;
     }
-
-    // A full-width move preserves an already-zero upper half. Capture this
-    // before killing the destination so self-copies remain clean.
-    let clean_move = clean_preserving_reg_move(kind)
-        .and_then(|(dst, src)| clean.contains(src).then_some(dst))
-        .or_else(|| match kind {
-            MachineInstKind::Move {
-                ty: MachineStorageType::GpWord | MachineStorageType::GpI64,
-                dst,
-                src: MachineValue::Imm64(value),
-                ..
-            } if *value <= u64::from(u32::MAX) => Some(*dst),
-            _ => None,
-        });
-    let clean_def = def_zero_extends(kind).or(clean_move);
-
-    kind.for_each_defined_reg(|reg| {
-        clean.remove(reg);
-    });
-    if let Some(dst) = clean_def {
-        clean.insert(dst);
-    }
-}
-
-fn advance_entry_dependence(kind: &MachineInstKind, dependent: &mut CleanRegs) {
-    // The clean-state transfer forgets every incoming fact at a runtime call,
-    // so no later obligation can depend on a block-entry fact through it.
-    if matches!(kind, MachineInstKind::CallRuntime(_)) {
-        dependent.clear();
-        return;
-    }
-
-    // Only a full-width register move can make an instruction's cleanliness
-    // depend on a different block-entry register. Capture self-copies before
-    // killing the destination, exactly as in `advance_clean_state`.
-    let dependent_move = clean_preserving_reg_move(kind)
-        .and_then(|(dst, src)| dependent.contains(src).then_some(dst));
-    kind.for_each_defined_reg(|reg| {
-        dependent.remove(reg);
-    });
-    if let Some(dst) = dependent_move {
-        dependent.insert(dst);
-    }
-}
-
-fn exit_clean_state(block: &MachineBlock, entry: &CleanRegs) -> CleanRegs {
-    let mut clean = entry.clone();
-    for inst in &block.ops {
-        advance_clean_state(&inst.kind, &mut clean);
-    }
-    clean
-}
-
-fn kill_call_results(results: &MachineCallResults, clean: &mut CleanRegs) {
-    let mut kill = |dst: MachineResultDst| {
-        if let MachineResultDst::Reg(reg) = dst {
-            clean.remove(reg);
-        }
-    };
-    match results {
-        MachineCallResults::ScalarGp { dst, .. } | MachineCallResults::ScalarFp { dst, .. } => {
-            kill(*dst);
-        }
-        MachineCallResults::ScalarGpPair { lo, hi } => {
-            kill(*lo);
-            kill(*hi);
-        }
-        MachineCallResults::None | MachineCallResults::FrameFallback { .. } => {}
-    }
-}
-
-fn reachable_blocks_in_postorder(
-    program: &MachineProgram,
-) -> (collections::Vec<bool>, collections::Vec<usize>) {
-    fn visit(
-        program: &MachineProgram,
-        source: usize,
-        reachable: &mut [bool],
-        postorder: &mut collections::Vec<usize>,
-    ) {
-        if reachable[source] {
-            return;
-        }
-        reachable[source] = true;
-        visit_edges(&program.blocks[source].terminator, |edge| {
-            if let Some(target) = block_index_for_id(&program.blocks, edge.target) {
-                visit(program, target, reachable, postorder);
-            }
-        });
-        postorder.push(source);
-    }
-
-    let mut reachable = collections::vec![false; program.blocks.len()];
-    let mut postorder = collections::Vec::new();
-    let Some(entry) = block_index_for_id(&program.blocks, program.entry) else {
-        return (reachable, postorder);
-    };
-    visit(program, entry, &mut reachable, &mut postorder);
-    (reachable, postorder)
-}
-
-fn block_entry_clean_states(
-    program: &MachineProgram,
-    reachable: &[bool],
-    mut worklist: collections::Vec<usize>,
-) -> collections::Vec<CleanRegs> {
-    let entry = block_index_for_id(&program.blocks, program.entry);
-
-    // Must analyses start reachable non-entry parameters at top and remove a
-    // fact as soon as one incoming edge cannot prove it. This is what lets a
-    // clean induction value remain clean around a loop: the preheader proves
-    // the seed and the backedge proves the inductive step.
-    let mut states: collections::Vec<CleanRegs> = program
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(index, block)| {
-            if reachable[index] && Some(index) != entry {
-                CleanRegs::block_param_top(block)
-            } else {
-                CleanRegs::default()
-            }
-        })
-        .collect();
-
-    // Facts only ever move from known to unknown. `worklist` is DFS
-    // postorder, so popping it visits blocks in forward reverse-postorder:
-    // entry facts normally reach acyclic successors before their first scan.
-    // Process every reachable source once at top, then revisit a block only
-    // when one of its entry facts was actually removed. This avoids both the
-    // quadratic convergence of a synchronous fixed point on long
-    // entry-unknown chains and the redundant tail-first scans caused by
-    // seeding a LIFO worklist in storage order.
-    let mut queued: collections::Vec<bool> = reachable.iter().copied().collect();
-    while let Some(source) = worklist.pop() {
-        queued[source] = false;
-        let mut source_clean = exit_clean_state(&program.blocks[source], &states[source]);
-        if let MachineTerminator::Call { results, .. } = &program.blocks[source].terminator {
-            // Success-edge result registers are defined by the call, not by
-            // the pre-call instruction stream. Other explicit survivor
-            // arguments retain their proven value.
-            kill_call_results(results, &mut source_clean);
-        }
-        visit_edges(&program.blocks[source].terminator, |edge| {
-            let Some(target) = block_index_for_id(&program.blocks, edge.target) else {
-                return;
-            };
-            if !reachable[target] || Some(target) == entry {
-                return;
-            }
-            let mut changed = false;
-            for (param_index, param) in program.blocks[target].params.iter().enumerate() {
-                let clean_arg = matches!(
-                    edge.args.get(param_index),
-                    Some(MachineValue::Reg(reg)) if source_clean.contains(*reg)
-                ) || matches!(
-                    edge.args.get(param_index),
-                    Some(MachineValue::Imm64(value)) if *value <= u64::from(u32::MAX)
-                );
-                if !clean_arg {
-                    changed |= states[target].remove(param.reg);
-                }
-            }
-            if changed && !queued[target] {
-                queued[target] = true;
-                worklist.push(target);
-            }
-        });
-    }
-    states
 }
 
 fn zero_extend_index(kind: &mut MachineInstKind) -> Option<(MachineReg, &mut MachineIndexExtend)> {
@@ -426,150 +245,453 @@ fn arm64_store_offset_fits_imm12(offset: i32, width: MachineMemWidth) -> bool {
     offset <= 4095 * bytes && offset % bytes == 0
 }
 
-fn has_zero_extend_index(kind: &MachineInstKind, profitable_blocks_only: bool) -> bool {
+/// Whether ARM64 gains from relaxing the block this access is in.
+fn profits_from_relaxation(kind: &MachineInstKind) -> bool {
     match kind {
         MachineInstKind::IndexedLoad {
             index_extend: MachineIndexExtend::ZeroExtend32,
             offset,
             ..
-        } => !profitable_blocks_only || *offset != 0,
+        } => *offset != 0,
         MachineInstKind::IndexedStore {
             index_extend: MachineIndexExtend::ZeroExtend32,
             offset,
             width,
             ..
-        } => {
-            !profitable_blocks_only
-                || (*offset != 0 && !arm64_store_offset_fits_imm12(*offset, *width))
-        }
+        } => *offset != 0 && !arm64_store_offset_fits_imm12(*offset, *width),
         _ => false,
     }
 }
 
-/// Relax facts established within this block and report whether any remaining
-/// obligation could change when whole-CFG block-entry facts are supplied.
-fn relax_index_extends_locally(
-    block: &mut MachineBlock,
-    seed_entry_params: bool,
-    config: BackendConfig,
-) -> bool {
-    let profitable_blocks_only = config.relax_index_extends_in_profitable_blocks_only;
-    if !block
-        .ops
+/// Each register's origin at the start of a block. `live_in` holds registers
+/// to treat as parameters although the block does not declare them.
+fn entry_origins(block: &MachineBlock, live_in: u64, lanes: usize) -> impl Iterator<Item = Origin> {
+    let params = block
+        .params
         .iter()
-        .any(|inst| has_zero_extend_index(&inst.kind, profitable_blocks_only))
-    {
-        return false;
-    }
+        .filter(|param| {
+            matches!(
+                param.ty,
+                MachineStorageType::GpWord | MachineStorageType::GpI64
+            )
+        })
+        .filter_map(|param| lane(param.reg, lanes))
+        .fold(live_in, |params, lane| params | 1 << lane);
+    (0..lanes).map(move |lane| {
+        if params >> lane & 1 != 0 {
+            Origin::Param(lane as u8)
+        } else {
+            Origin::Dirty
+        }
+    })
+}
 
-    let mut clean = CleanRegs::default();
-    let mut entry_dependent = if seed_entry_params {
-        CleanRegs::block_param_top(block)
-    } else {
-        CleanRegs::default()
-    };
-    let mut needs_cfg = false;
+/// Relax the accesses whose index this block proves clean on its own, advance
+/// `origins` from the start of the block to its end, and report
+/// the accesses that index with a parameter.
+fn trace_block(
+    block: &mut MachineBlock,
+    config: BackendConfig,
+    origins: &mut [Origin],
+    mut param_index: impl FnMut(usize, u8),
+) {
+    let lanes = origins.len();
+    let relax = !config.relax_index_extends_in_profitable_blocks_only
+        || block
+            .ops
+            .iter()
+            .any(|inst| profits_from_relaxation(&inst.kind));
 
     for at in 0..block.ops.len() {
         let (earlier, rest) = block.ops.split_at_mut(at);
         let kind = &mut rest[0].kind;
-        if let Some((index, index_extend)) = zero_extend_index(kind) {
-            if clean.contains(index) {
-                *index_extend = MachineIndexExtend::None;
-            } else if let Some(reload) = config
-                .narrow_i32_index_reloads
-                .then(|| index_reload(earlier, index))
-                .flatten()
-            {
-                *index_extend = MachineIndexExtend::None;
-                narrow_reload(&mut earlier[reload].kind);
-                clean.insert(index);
-            } else if entry_dependent.contains(index) {
-                needs_cfg = true;
+        if let Some((index, extend)) = zero_extend_index(kind).filter(|_| relax) {
+            if let Some(lane) = lane(index, lanes) {
+                match origins[lane] {
+                    Origin::Dirty => {}
+                    Origin::Clean => *extend = MachineIndexExtend::None,
+                    Origin::Param(param) => param_index(at, param),
+                    Origin::Reload(load) => {
+                        *extend = MachineIndexExtend::None;
+                        narrow_reload(&mut earlier[load as usize].kind);
+                        origins[lane] = Origin::Clean;
+                    }
+                }
             }
         }
 
-        advance_clean_state(kind, &mut clean);
-        if !needs_cfg && !entry_dependent.is_empty() {
-            advance_entry_dependence(kind, &mut entry_dependent);
+        // Runtime calls are semantically opaque here. Native backends preserve
+        // live MachineIR values around them, but dropping every fact is the
+        // safer contract for this address-specific optimization.
+        if matches!(kind, MachineInstKind::CallRuntime(_)) {
+            origins.fill(Origin::Dirty);
+            continue;
+        }
+        // The instructions `def_origin` knows define that one register.
+        let known = def_origin(kind, at, origins, config);
+        let mut define = |reg, origin| {
+            if let Some(lane) = lane(reg, lanes) {
+                origins[lane] = origin;
+            }
+        };
+        match known {
+            Some((dst, origin)) => define(dst, origin),
+            None => kind.for_each_defined_reg(|reg| define(reg, Origin::Dirty)),
         }
     }
 
-    needs_cfg
+    // The call defines its results after every op above.
+    if let MachineTerminator::Call { results, .. } = &block.terminator {
+        for reg in call_result_regs(results).into_iter().flatten() {
+            if let Some(lane) = lane(reg, lanes) {
+                origins[lane] = Origin::Dirty;
+            }
+        }
+    }
 }
 
-fn narrow_reload(kind: &mut MachineInstKind) {
-    if let MachineInstKind::Load {
-        width, extension, ..
-    } = kind
-    {
-        *width = MachineMemWidth::U32;
-        *extension = MachineLoadExtension::ZeroExtend;
+fn call_result_regs(results: &MachineCallResults) -> [Option<MachineReg>; 2] {
+    let reg = |dst: MachineResultDst| match dst {
+        MachineResultDst::Reg(reg) => Some(reg),
+        MachineResultDst::FrameSlot(_) => None,
+    };
+    match *results {
+        MachineCallResults::ScalarGp { dst, .. } | MachineCallResults::ScalarFp { dst, .. } => {
+            [reg(dst), None]
+        }
+        MachineCallResults::ScalarGpPair { lo, hi } => [reg(lo), reg(hi)],
+        MachineCallResults::None | MachineCallResults::FrameFallback { .. } => [None, None],
     }
+}
+
+/// The incoming edges of every block, as linked lists through `edges`.
+struct Predecessors {
+    /// Per block, one more than the index of its latest edge, or 0.
+    heads: collections::Vec<u32>,
+    edges: collections::Vec<IncomingEdge>,
+}
+
+#[derive(Clone, Copy)]
+struct IncomingEdge {
+    source: u32,
+    /// Which of the source's edges this is, for [`edge_by_number`].
+    number: u32,
+    next: u32,
+}
+
+impl Predecessors {
+    fn new(blocks: &[MachineBlock]) -> Self {
+        let mut heads = collections::vec![0u32; blocks.len()];
+        let mut edges = collections::Vec::with_capacity(blocks.len() * 2);
+        for (source, block) in blocks.iter().enumerate() {
+            let mut number = 0;
+            visit_edges(&block.terminator, |edge| {
+                if let Some(target) = block_index_for_id(blocks, edge.target) {
+                    edges.push(IncomingEdge {
+                        source: source as u32,
+                        number,
+                        next: heads[target],
+                    });
+                    heads[target] = edges.len() as u32;
+                }
+                number += 1;
+            });
+        }
+        Self { heads, edges }
+    }
+
+    fn of(&self, block: usize) -> impl Iterator<Item = IncomingEdge> + '_ {
+        let mut next = self.heads[block];
+        core::iter::from_fn(move || {
+            let edge = *self.edges.get(next.checked_sub(1)? as usize)?;
+            next = edge.next;
+            Some(edge)
+        })
+    }
+}
+
+fn edge_by_number(terminator: &MachineTerminator, number: u32) -> Option<&MachineEdge> {
+    match (terminator, number) {
+        (MachineTerminator::Jump(edge), 0) => Some(edge),
+        (MachineTerminator::Branch { then_edge, .. }, 0) => Some(then_edge),
+        (MachineTerminator::Branch { else_edge, .. }, 1) => Some(else_edge),
+        (MachineTerminator::JumpTable { entries, .. }, _) => entries.get(number as usize),
+        (MachineTerminator::Call { success, .. }, 0) => Some(success),
+        _ => None,
+    }
+}
+
+/// The edge arguments bound to the parameters in `wanted`.
+fn wanted_args<'a>(
+    target: &'a MachineBlock,
+    edge: &'a MachineEdge,
+    wanted: u64,
+    lanes: usize,
+) -> impl Iterator<Item = (usize, Option<&'a MachineValue>)> {
+    target
+        .params
+        .iter()
+        .take(if wanted == 0 { 0 } else { usize::MAX })
+        .enumerate()
+        .filter_map(move |(position, param)| {
+            let lane = lane(param.reg, lanes).filter(|lane| wanted >> lane & 1 != 0)?;
+            Some((lane, edge.args.get(position)))
+        })
 }
 
 /// Relax index extends using facts proven across the complete MachineIR CFG.
-pub(super) fn relax_index_extends_in_program(program: &mut MachineProgram, config: BackendConfig) {
-    // Most functions either have no indexed zero-extend obligations, can
-    // discharge them from in-block definitions, or leave obligations whose
-    // index cannot depend on any block-entry fact. Handle those cases before
-    // allocating and solving whole-CFG entry states. Mutating an index
-    // obligation does not affect the clean-state transfer function, so the
-    // entry-dependent blocks can safely continue through the full analysis.
-    let mut unresolved_blocks = collections::Vec::new();
-    let mut op_count = 0usize;
-    let entry = program.entry;
-    for (index, block) in program.blocks.iter_mut().enumerate() {
-        op_count = op_count.saturating_add(block.ops.len());
-        // The public-entry parameters are unknown by definition; only a
-        // non-entry block can receive a clean parameter from a CFG edge.
-        let seed_entry_params = block.id != entry;
-        if relax_index_extends_locally(block, seed_entry_params, config) {
-            unresolved_blocks.push(index);
+///
+/// `args` says which registers the function's own arguments arrive in. They
+/// are live into the entry block without being among its parameters.
+pub(super) fn relax_index_extends_in_program(
+    program: &mut MachineProgram,
+    args: &[MachineParamLoc],
+    config: BackendConfig,
+) {
+    let has_obligation = program
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.ops)
+        .any(|inst| zero_extend_index(&mut inst.kind).is_some());
+    let Some(entry) = block_index_for_id(&program.blocks, program.entry).filter(|_| has_obligation)
+    else {
+        return;
+    };
+
+    let blocks = &mut program.blocks;
+    let lanes = lane_count(config);
+    // One row of `lanes` per block.
+    let mut origins = collections::Vec::with_capacity(lanes * blocks.len());
+    let mut param_indexes = collections::Vec::new();
+    let word_args = args.iter().fold(0, |words, arg| match *arg {
+        MachineParamLoc::GpArg {
+            lane: arg,
+            ty: MachineStorageType::GpWord,
+            ..
+        } => {
+            let reg = MachineReg(MACHINE_FIXED_REG_COUNT + u16::from(arg));
+            words | lane(reg, lanes).map_or(0, |lane| 1u64 << lane)
+        }
+        _ => words,
+    });
+    // Per block, the parameters whose entry value reaches an index.
+    let mut wanted = collections::vec![0u64; blocks.len()];
+    for (index, block) in blocks.iter_mut().enumerate() {
+        let live_in = if index == entry { word_args } else { 0 };
+        origins.extend(entry_origins(block, live_in, lanes));
+        let origins = &mut origins[index * lanes..];
+        trace_block(block, config, origins, |op, param| {
+            wanted[index] |= 1 << param;
+            param_indexes.push(ParamIndex {
+                block: index as u32,
+                op: op as u32,
+                param,
+            });
+        });
+    }
+    if param_indexes.is_empty() {
+        return;
+    }
+
+    let predecessors = Predecessors::new(blocks);
+    want_sources(blocks, &predecessors, &mut origins, &mut wanted, lanes);
+    let cleaned = if config.clean_i32_index_sources {
+        lanes_to_clean(blocks, entry, word_args, &predecessors, &wanted, lanes)
+    } else {
+        collections::vec![0; blocks.len()]
+    };
+    let clean = clean_params(blocks, entry, &origins, &wanted, &cleaned, lanes);
+
+    for ParamIndex { block, op, param } in param_indexes {
+        if clean[block as usize] >> param & 1 != 0 {
+            let kind = &mut blocks[block as usize].ops[op as usize].kind;
+            if let Some((_, extend)) = zero_extend_index(kind) {
+                *extend = MachineIndexExtend::None;
+            }
         }
     }
-    if unresolved_blocks.is_empty() {
-        return;
+    for (block, mut lanes) in blocks.iter_mut().zip(cleaned) {
+        while lanes != 0 {
+            let reg = MachineReg(lanes.trailing_zeros() as u16);
+            lanes &= lanes - 1;
+            block.ops.insert(
+                0,
+                MachineInst {
+                    kind: MachineInstKind::Convert {
+                        op: MachineConvertOp::I32WrapI64,
+                        dst: reg,
+                        src: MachineValue::Reg(reg),
+                    },
+                },
+            );
+        }
     }
-    if program.blocks.len() > MAX_CFG_INDEX_PROOF_BLOCKS || op_count > MAX_CFG_INDEX_PROOF_OPS {
-        return;
-    }
+}
 
-    // A malformed or otherwise unreachable block has no incoming proof. Do
-    // this graph walk only after finding a potentially relevant non-entry
-    // candidate, then reuse it in the fixed-point solver.
-    let (reachable, postorder) = reachable_blocks_in_postorder(program);
-    unresolved_blocks.retain(|index| reachable[*index]);
-    if unresolved_blocks.is_empty() {
-        return;
+/// Extend `wanted` backward over the CFG, narrowing the frame reloads it
+/// arrives at.
+fn want_sources(
+    blocks: &mut [MachineBlock],
+    predecessors: &Predecessors,
+    origins: &mut [Origin],
+    wanted: &mut [u64],
+    lanes: usize,
+) {
+    let mut queued: collections::Vec<bool> = wanted.iter().map(|lanes| *lanes != 0).collect();
+    let mut worklist: collections::Vec<usize> =
+        (0..blocks.len()).filter(|index| queued[*index]).collect();
+    let mut reloads = collections::Vec::new();
+    while let Some(target) = worklist.pop() {
+        queued[target] = false;
+        for IncomingEdge { source, number, .. } in predecessors.of(target) {
+            let source = source as usize;
+            let Some(edge) = edge_by_number(&blocks[source].terminator, number) else {
+                continue;
+            };
+            for (_, arg) in wanted_args(&blocks[target], edge, wanted[target], lanes) {
+                let Some(MachineValue::Reg(reg)) = arg else {
+                    continue;
+                };
+                let Some(lane) = lane(*reg, lanes) else {
+                    continue;
+                };
+                match origins[source * lanes + lane] {
+                    Origin::Param(param) => {
+                        if wanted[source] >> param & 1 == 0 {
+                            wanted[source] |= 1 << param;
+                            if !queued[source] {
+                                queued[source] = true;
+                                worklist.push(source);
+                            }
+                        }
+                    }
+                    Origin::Reload(load) => {
+                        origins[source * lanes + lane] = Origin::Clean;
+                        reloads.push((source, load as usize));
+                    }
+                    Origin::Dirty | Origin::Clean => {}
+                }
+            }
+        }
     }
+    for (block, load) in reloads {
+        narrow_reload(&mut blocks[block].ops[load].kind);
+    }
+}
 
-    let entry_states = block_entry_clean_states(program, &reachable, postorder);
-    for index in unresolved_blocks {
-        relax_index_extends_with_entry(&mut program.blocks[index], &entry_states[index]);
+/// Per block, the wanted parameters to clean on entry: those of the function
+/// itself, and the result of the call that leads only to this block.
+fn lanes_to_clean(
+    blocks: &[MachineBlock],
+    entry: usize,
+    word_args: u64,
+    predecessors: &Predecessors,
+    wanted: &[u64],
+    lanes: usize,
+) -> collections::Vec<u64> {
+    // Another type would lose its upper half.
+    let is_word = |block: usize, lane: usize| {
+        blocks[block]
+            .params
+            .iter()
+            .any(|param| usize::from(param.reg.0) == lane && param.ty == MachineStorageType::GpWord)
+    };
+    let mut cleaned = collections::vec![0u64; blocks.len()];
+    cleaned[entry] = wanted[entry] & word_args;
+    for lane in 0..lanes {
+        if wanted[entry] >> lane & 1 != 0 && is_word(entry, lane) {
+            cleaned[entry] |= 1 << lane;
+        }
     }
+    for block in blocks {
+        let MachineTerminator::Call {
+            results, success, ..
+        } = &block.terminator
+        else {
+            continue;
+        };
+        let Some(target) = block_index_for_id(blocks, success.target) else {
+            continue;
+        };
+        if predecessors.of(target).count() != 1 {
+            continue;
+        }
+        let results = call_result_regs(results);
+        for (lane, arg) in wanted_args(&blocks[target], success, wanted[target], lanes) {
+            if matches!(arg, Some(MachineValue::Reg(reg)) if results.contains(&Some(*reg)))
+                && is_word(target, lane)
+            {
+                cleaned[target] |= 1 << lane;
+            }
+        }
+    }
+    cleaned
+}
+
+/// Per block, the wanted parameters that every path leaves clean. Blocks no
+/// path reaches have none.
+fn clean_params(
+    blocks: &[MachineBlock],
+    entry: usize,
+    origins: &[Origin],
+    wanted: &[u64],
+    cleaned: &[u64],
+    lanes: usize,
+) -> collections::Vec<u64> {
+    // `None` is a block not reached yet. Facts only ever go from clean to
+    // dirty, so each block is revisited at most once per lane.
+    let mut states: collections::Vec<Option<u64>> = collections::vec![None; blocks.len()];
+    let mut queued = collections::vec![false; blocks.len()];
+    let mut worklist = collections::vec![entry];
+    states[entry] = Some(cleaned[entry]);
+    while let Some(source) = worklist.pop() {
+        queued[source] = false;
+        let clean = states[source].unwrap_or(0);
+        visit_edges(&blocks[source].terminator, |edge| {
+            let Some(target) = block_index_for_id(blocks, edge.target) else {
+                return;
+            };
+            let mut state = states[target].unwrap_or(wanted[target]);
+            for (param, arg) in wanted_args(&blocks[target], edge, wanted[target], lanes) {
+                let clean_arg = match arg {
+                    Some(MachineValue::Reg(reg)) => match lane(*reg, lanes) {
+                        Some(lane) => match origins[source * lanes + lane] {
+                            Origin::Clean => true,
+                            Origin::Param(param) => clean >> param & 1 != 0,
+                            Origin::Dirty | Origin::Reload(_) => false,
+                        },
+                        None => false,
+                    },
+                    Some(MachineValue::Imm64(value)) => *value <= u64::from(u32::MAX),
+                    _ => false,
+                };
+                if !clean_arg {
+                    state &= !(1 << param);
+                }
+            }
+            state |= cleaned[target];
+            if states[target] != Some(state) {
+                states[target] = Some(state);
+                if !queued[target] {
+                    queued[target] = true;
+                    worklist.push(target);
+                }
+            }
+        });
+    }
+    states.into_iter().map(|state| state.unwrap_or(0)).collect()
 }
 
 /// Relax one block on its own, without predecessor facts.
 pub(super) fn relax_index_extends_in_block(block: &mut MachineBlock, config: BackendConfig) {
-    relax_index_extends_locally(block, false, config);
-}
-
-fn relax_index_extends_with_entry(block: &mut MachineBlock, entry: &CleanRegs) {
-    let mut clean = entry.clone();
-
-    for inst in &mut block.ops {
-        // Uses first: relax this op's own index against the state built
-        // by earlier ops.
-        if let Some((index, index_extend)) = zero_extend_index(&mut inst.kind) {
-            if clean.contains(index) {
-                *index_extend = MachineIndexExtend::None;
-            }
-        }
-
-        // Defs second: every redefinition invalidates; whitelisted 32-bit
-        // definitions and clean-preserving moves re-establish cleanliness.
-        advance_clean_state(&inst.kind, &mut clean);
+    if block
+        .ops
+        .iter_mut()
+        .any(|inst| zero_extend_index(&mut inst.kind).is_some())
+    {
+        let mut origins: collections::Vec<_> =
+            entry_origins(block, 0, lane_count(config)).collect();
+        trace_block(block, config, &mut origins, |_, _| {});
     }
 }
 
@@ -584,7 +706,7 @@ mod tests {
     };
 
     fn plain_policy() -> BackendConfig {
-        BackendConfig::new(8, 8, 8, 3).with_gp32_zero_extending_defs()
+        BackendConfig::new(8, 16, 8, 3).with_gp32_zero_extending_defs()
     }
 
     fn arm64_policy() -> BackendConfig {
@@ -596,7 +718,7 @@ mod tests {
     }
 
     fn relax_index_extends_program(program: &mut MachineProgram) {
-        relax_index_extends_in_program(program, plain_policy());
+        relax_index_extends_in_program(program, &[], plain_policy());
     }
 
     fn block(ops: collections::Vec<MachineInst>) -> MachineBlock {
@@ -860,7 +982,7 @@ mod tests {
 
     #[test]
     fn index_reload_narrows_once_and_stays_clean() {
-        let narrow = plain_policy().with_narrow_i32_index_reloads();
+        let narrow = plain_policy().with_clean_i32_index_sources();
         let word = MachineStorageType::GpWord;
         let mut b = block(collections::vec![
             reload(word, 4, MACHINE_FP_REG),
@@ -883,7 +1005,7 @@ mod tests {
 
     #[test]
     fn keeps_reloads_that_do_not_prove_an_i32_index() {
-        let narrow = plain_policy().with_narrow_i32_index_reloads();
+        let narrow = plain_policy().with_clean_i32_index_sources();
         let (word, i64) = (MachineStorageType::GpWord, MachineStorageType::GpI64);
         let runtime_call = MachineInst {
             kind: MachineInstKind::CallRuntime(MachineCallRuntime {
@@ -927,44 +1049,11 @@ mod tests {
                     indexed_load(4)
                 ],
             ),
-            // Too far back to look for.
-            (
-                narrow,
-                core::iter::once(reload(word, 4, MACHINE_FP_REG))
-                    .chain((0..MAX_INDEX_RELOAD_DISTANCE).map(|_| add32(6, 6)))
-                    .chain([indexed_load(4)])
-                    .collect(),
-            ),
         ] {
             let mut b = block(ops.clone());
             relax_index_extends_in_block(&mut b, config);
             assert_eq!(b.ops, ops);
         }
-    }
-
-    #[test]
-    fn clean_regs_keep_inline_boundary_and_overflow_exact() {
-        let mut clean = CleanRegs::default();
-        assert!(clean.is_empty());
-        clean.insert(MachineReg(63));
-        clean.insert(MachineReg(64));
-        clean.insert(MachineReg(130));
-        assert!(!clean.is_empty());
-
-        assert!(clean.contains(MachineReg(63)));
-        assert!(clean.contains(MachineReg(64)));
-        assert!(clean.contains(MachineReg(130)));
-        assert!(!clean.contains(MachineReg(0)));
-        assert!(!clean.contains(MachineReg(66)));
-
-        assert!(clean.remove(MachineReg(63)));
-        assert!(clean.remove(MachineReg(64)));
-        assert!(!clean.remove(MachineReg(64)));
-        assert!(clean.contains(MachineReg(130)));
-
-        clean.clear();
-        assert!(clean.is_empty());
-        assert!(!clean.contains(MachineReg(130)));
     }
 
     #[test]
@@ -1036,45 +1125,13 @@ mod tests {
     }
 
     #[test]
-    fn local_prepass_reports_when_all_obligations_are_resolved() {
-        let mut b = block(collections::vec![add32(5, 5), indexed_load(5)]);
-
-        let needs_cfg = relax_index_extends_locally(&mut b, false, plain_policy());
-
-        assert!(!needs_cfg);
-        assert_eq!(extend_of(&b, 1), MachineIndexExtend::None);
-    }
-
-    #[test]
-    fn local_prepass_skips_block_without_index_obligations() {
-        let mut b = block(collections::vec![add32(5, 5)]);
-
-        assert!(!relax_index_extends_locally(&mut b, false, plain_policy()));
-        assert_eq!(b.ops.len(), 1);
-    }
-
-    #[test]
-    fn local_prepass_skips_cfg_for_nonparam_unknown_index() {
-        let mut b = block(collections::vec![indexed_load(5)]);
-
-        let needs_cfg = relax_index_extends_locally(&mut b, false, plain_policy());
-
-        assert!(!needs_cfg);
-        assert_eq!(extend_of(&b, 0), MachineIndexExtend::ZeroExtend32);
-    }
-
-    #[test]
-    fn entry_block_param_is_unknown_and_does_not_request_cfg() {
-        let mut entry = cfg_block(
+    fn entry_block_param_is_unknown() {
+        let entry = cfg_block(
             0,
             &[MachineReg(5)],
             collections::vec![indexed_load(5)],
             MachineTerminator::Return,
         );
-
-        let needs_cfg = relax_index_extends_locally(&mut entry, false, plain_policy());
-        assert!(!needs_cfg);
-        assert_eq!(extend_of(&entry, 0), MachineIndexExtend::ZeroExtend32);
 
         let mut p = program(collections::vec![entry]);
         relax_index_extends_program(&mut p);
@@ -1082,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn local_prepass_skips_cfg_after_param_is_overwritten_dirty() {
+    fn overwritten_param_is_dirty() {
         let mut b = cfg_block(
             0,
             &[MachineReg(5)],
@@ -1090,9 +1147,7 @@ mod tests {
             MachineTerminator::Return,
         );
 
-        let needs_cfg = relax_index_extends_locally(&mut b, true, plain_policy());
-
-        assert!(!needs_cfg);
+        relax_index_extends(&mut b);
         assert_eq!(extend_of(&b, 1), MachineIndexExtend::ZeroExtend32);
     }
 
@@ -1121,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn local_prepass_keeps_cross_edge_work_for_cfg_analysis() {
+    fn relaxes_local_and_cross_edge_indexes_together() {
         let mut p = program(collections::vec![
             cfg_block(
                 0,
@@ -1140,18 +1195,13 @@ mod tests {
             ),
         ]);
 
-        let needs_cfg = relax_index_extends_locally(&mut p.blocks[1], true, plain_policy());
-        assert!(needs_cfg);
-        assert_eq!(extend_of(&p.blocks[1], 1), MachineIndexExtend::None);
-        assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::ZeroExtend32);
-
         relax_index_extends_program(&mut p);
         assert_eq!(extend_of(&p.blocks[1], 1), MachineIndexExtend::None);
         assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::None);
     }
 
     #[test]
-    fn local_prepass_follows_entry_dependence_through_move_chain() {
+    fn follows_a_parameter_through_a_move_chain() {
         let mut p = program(collections::vec![
             cfg_block(
                 0,
@@ -1170,46 +1220,13 @@ mod tests {
             ),
         ]);
 
-        let needs_cfg = relax_index_extends_locally(&mut p.blocks[1], true, plain_policy());
-        assert!(needs_cfg);
-        assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::ZeroExtend32);
-
         relax_index_extends_program(&mut p);
         assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::None);
     }
 
     #[test]
-    fn reachable_postorder_pops_entry_first_and_excludes_unreachable_blocks() {
-        let p = scrambled_diamond_loop_program();
-        let (reachable, mut postorder) = reachable_blocks_in_postorder(&p);
-        let entry = block_index_for_id(&p.blocks, p.entry).expect("entry block exists");
-        let unreachable = block_index_for_id(&p.blocks, MachineBlockId(6))
-            .expect("unreachable test block exists");
-
-        assert_eq!(
-            postorder.len(),
-            reachable.iter().filter(|item| **item).count()
-        );
-        assert_eq!(postorder.pop(), Some(entry));
-        assert!(!reachable[unreachable]);
-        assert!(!postorder.contains(&unreachable));
-    }
-
-    #[test]
-    fn rpo_worklist_matches_legacy_order_on_scrambled_diamond_loop() {
-        let p = scrambled_diamond_loop_program();
-        let (reachable, postorder) = reachable_blocks_in_postorder(&p);
-        let legacy_worklist = reachable
-            .iter()
-            .enumerate()
-            .filter_map(|(index, is_reachable)| is_reachable.then_some(index))
-            .collect();
-
-        let rpo_states = block_entry_clean_states(&p, &reachable, postorder);
-        let legacy_states = block_entry_clean_states(&p, &reachable, legacy_worklist);
-        assert_eq!(rpo_states, legacy_states);
-
-        let mut optimized = p;
+    fn scrambled_diamond_loop_relaxes_only_the_clean_loop() {
+        let mut optimized = scrambled_diamond_loop_program();
         relax_index_extends_program(&mut optimized);
         let mixed_join =
             block_index_for_id(&optimized.blocks, MachineBlockId(3)).expect("mixed join exists");
@@ -1232,66 +1249,8 @@ mod tests {
     }
 
     #[test]
-    fn cfg_proof_runs_at_op_budget() {
-        let mut entry_ops = collections::Vec::new();
-        for _ in 0..MAX_CFG_INDEX_PROOF_OPS - 1 {
-            entry_ops.push(add32(4, 4));
-        }
-        let mut p = program(collections::vec![
-            cfg_block(
-                0,
-                &[],
-                entry_ops,
-                MachineTerminator::Jump(edge(
-                    1,
-                    collections::vec![MachineValue::Reg(MachineReg(4))],
-                )),
-            ),
-            cfg_block(
-                1,
-                &[MachineReg(5)],
-                collections::vec![indexed_load(5)],
-                MachineTerminator::Return,
-            ),
-        ]);
-
-        relax_index_extends_program(&mut p);
-        assert_eq!(extend_of(&p.blocks[1], 0), MachineIndexExtend::None);
-    }
-
-    #[test]
-    fn op_budget_keeps_cross_block_extend_and_local_relaxation() {
-        let mut entry_ops = collections::Vec::new();
-        for _ in 0..MAX_CFG_INDEX_PROOF_OPS - 2 {
-            entry_ops.push(add32(4, 4));
-        }
-        let mut p = program(collections::vec![
-            cfg_block(
-                0,
-                &[],
-                entry_ops,
-                MachineTerminator::Jump(edge(
-                    1,
-                    collections::vec![MachineValue::Reg(MachineReg(4))],
-                )),
-            ),
-            cfg_block(
-                1,
-                &[MachineReg(5)],
-                collections::vec![add32(6, 6), indexed_load(6), indexed_load(5)],
-                MachineTerminator::Return,
-            ),
-        ]);
-
-        relax_index_extends_program(&mut p);
-        assert_eq!(extend_of(&p.blocks[1], 1), MachineIndexExtend::None);
-        assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::ZeroExtend32);
-    }
-
-    #[test]
-    fn cfg_proof_runs_at_block_budget() {
-        let mut p = clean_cfg_chain(MAX_CFG_INDEX_PROOF_BLOCKS);
-
+    fn long_clean_chain_is_proved_to_its_end() {
+        let mut p = clean_cfg_chain(1000);
         relax_index_extends_program(&mut p);
         assert_eq!(
             extend_of(p.blocks.last().expect("chain has a tail"), 0),
@@ -1299,15 +1258,195 @@ mod tests {
         );
     }
 
-    #[test]
-    fn block_budget_keeps_cross_block_extend() {
-        let mut p = clean_cfg_chain(MAX_CFG_INDEX_PROOF_BLOCKS + 1);
+    fn cleaning_policy() -> BackendConfig {
+        plain_policy().with_clean_i32_index_sources()
+    }
 
-        relax_index_extends_program(&mut p);
-        assert_eq!(
-            extend_of(p.blocks.last().expect("chain has a tail"), 0),
-            MachineIndexExtend::ZeroExtend32
+    fn clean_move(reg: u16) -> MachineInst {
+        MachineInst {
+            kind: MachineInstKind::Convert {
+                op: MachineConvertOp::I32WrapI64,
+                dst: MachineReg(reg),
+                src: MachineValue::Reg(MachineReg(reg)),
+            },
+        }
+    }
+
+    fn regs(regs: &[u16]) -> collections::Vec<MachineValue> {
+        regs.iter()
+            .map(|reg| MachineValue::Reg(MachineReg(*reg)))
+            .collect()
+    }
+
+    fn branch(then_edge: MachineEdge, else_edge: MachineEdge) -> MachineTerminator {
+        MachineTerminator::Branch {
+            cond: MachineBranchCond::Value(MachineValue::Imm64(1)),
+            then_edge,
+            else_edge,
+        }
+    }
+
+    #[test]
+    fn function_parameter_is_cleaned_once_outside_its_loop() {
+        // r5 indexes in the loop; r4 is only passed along.
+        let mut p = program(collections::vec![
+            cfg_block(
+                0,
+                &[MachineReg(4), MachineReg(5)],
+                collections::Vec::new(),
+                MachineTerminator::Jump(edge(1, regs(&[4, 5]))),
+            ),
+            cfg_block(
+                1,
+                &[MachineReg(4), MachineReg(5)],
+                collections::vec![indexed_load(5), add32(5, 5), indexed_load(5)],
+                branch(edge(1, regs(&[4, 5])), edge(2, collections::Vec::new())),
+            ),
+            cfg_block(2, &[], collections::Vec::new(), MachineTerminator::Return),
+        ]);
+        relax_index_extends_in_program(&mut p, &[], cleaning_policy());
+        assert_eq!(p.blocks[0].ops, collections::vec![clean_move(5)]);
+        assert_eq!(p.blocks[1].ops.len(), 3);
+        assert_eq!(extend_of(&p.blocks[1], 0), MachineIndexExtend::None);
+        assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::None);
+    }
+
+    #[test]
+    fn parameters_that_never_index_or_are_not_words_are_left_alone() {
+        let mut p = program(collections::vec![cfg_block(
+            0,
+            &[MachineReg(4), MachineReg(5)],
+            collections::vec![add32(6, 4), indexed_load(6), indexed_load(5)],
+            MachineTerminator::Return,
+        )]);
+        p.blocks[0].params[1].ty = MachineStorageType::GpI64;
+        relax_index_extends_in_program(&mut p, &[], cleaning_policy());
+        assert_eq!(p.blocks[0].ops.len(), 3);
+        assert_eq!(extend_of(&p.blocks[0], 1), MachineIndexExtend::None);
+        assert_eq!(extend_of(&p.blocks[0], 2), MachineIndexExtend::ZeroExtend32);
+    }
+
+    #[test]
+    fn undeclared_argument_is_cleaned_by_its_type() {
+        // r4 and r5 are the first two argument registers.
+        let arg = |lane, ty| MachineParamLoc::GpArg {
+            param_index: u16::from(lane),
+            lane,
+            ty,
+        };
+        let mut p = program(collections::vec![cfg_block(
+            0,
+            &[],
+            collections::vec![indexed_load(4), indexed_load(5)],
+            MachineTerminator::Return,
+        )]);
+        relax_index_extends_in_program(
+            &mut p,
+            &[
+                arg(0, MachineStorageType::GpWord),
+                arg(1, MachineStorageType::GpI64),
+            ],
+            cleaning_policy(),
         );
+        assert_eq!(p.blocks[0].ops[0], clean_move(4));
+        assert_eq!(extend_of(&p.blocks[0], 1), MachineIndexExtend::None);
+        assert_eq!(extend_of(&p.blocks[0], 2), MachineIndexExtend::ZeroExtend32);
+    }
+
+    /// Block 0 calls into block 1 with the result in r4 and r5 surviving.
+    fn call_block(success: MachineEdge) -> MachineBlock {
+        cfg_block(
+            0,
+            &[],
+            collections::Vec::new(),
+            MachineTerminator::Call {
+                target: MachineCallTarget::Direct(MachineFuncId(1)),
+                frame_delta: 0,
+                args: MachineCallArgs::default(),
+                results: MachineCallResults::ScalarGp {
+                    dst: MachineResultDst::Reg(MachineReg(4)),
+                    ty: MachineStorageType::GpWord,
+                },
+                success,
+            },
+        )
+    }
+
+    #[test]
+    fn call_result_is_cleaned_where_the_call_returns() {
+        let mut p = program(collections::vec![
+            call_block(edge(1, regs(&[4, 5]))),
+            cfg_block(
+                1,
+                &[MachineReg(6), MachineReg(7)],
+                collections::vec![indexed_load(6), indexed_load(7)],
+                MachineTerminator::Return,
+            ),
+        ]);
+        relax_index_extends_in_program(&mut p, &[], cleaning_policy());
+        assert_eq!(p.blocks[1].ops[0], clean_move(6));
+        assert_eq!(extend_of(&p.blocks[1], 1), MachineIndexExtend::None);
+        // The survivor came from nowhere known.
+        assert_eq!(extend_of(&p.blocks[1], 2), MachineIndexExtend::ZeroExtend32);
+    }
+
+    #[test]
+    fn call_result_that_joins_another_path_stays_dirty() {
+        let mut p = program(collections::vec![
+            call_block(edge(1, regs(&[4]))),
+            cfg_block(
+                1,
+                &[MachineReg(6)],
+                collections::vec![indexed_load(6), add32(6, 6)],
+                MachineTerminator::Jump(edge(1, regs(&[6]))),
+            ),
+        ]);
+        let before = p.clone();
+        relax_index_extends_in_program(&mut p, &[], cleaning_policy());
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn reload_that_indexes_in_another_block_is_narrowed() {
+        for (ty, narrowed) in [
+            (MachineStorageType::GpWord, true),
+            (MachineStorageType::GpI64, false),
+        ] {
+            let mut p = program(collections::vec![
+                cfg_block(
+                    0,
+                    &[],
+                    collections::vec![
+                        reload(ty, 4, MACHINE_FP_REG),
+                        reload(MachineStorageType::GpWord, 5, MACHINE_FP_REG),
+                    ],
+                    MachineTerminator::Jump(edge(1, regs(&[4, 5]))),
+                ),
+                cfg_block(
+                    1,
+                    &[MachineReg(6), MachineReg(7)],
+                    collections::vec![indexed_load(6)],
+                    MachineTerminator::Return,
+                ),
+            ]);
+            let kept = p.blocks[0].ops[1].clone();
+            relax_index_extends_in_program(&mut p, &[], cleaning_policy());
+            assert_eq!(
+                matches!(
+                    p.blocks[0].ops[0].kind,
+                    MachineInstKind::Load {
+                        width: MachineMemWidth::U32,
+                        ..
+                    }
+                ),
+                narrowed
+            );
+            assert_eq!(
+                extend_of(&p.blocks[1], 0) == MachineIndexExtend::None,
+                narrowed
+            );
+            assert_eq!(p.blocks[0].ops[1], kept);
+        }
     }
 
     #[test]
@@ -1567,7 +1706,7 @@ mod tests {
     }
 
     #[test]
-    fn high_register_does_not_alias_low_register_fact() {
+    fn register_beyond_the_lane_masks_is_dirty() {
         let mut b = block(collections::vec![add32(130, 130), indexed_load(2)]);
         relax_index_extends(&mut b);
         assert_eq!(extend_of(&b, 1), MachineIndexExtend::ZeroExtend32);
@@ -1590,7 +1729,7 @@ mod tests {
             ),
         ]);
         relax_index_extends_program(&mut p);
-        assert_eq!(extend_of(&p.blocks[1], 0), MachineIndexExtend::None);
+        assert_eq!(extend_of(&p.blocks[1], 0), MachineIndexExtend::ZeroExtend32);
     }
 
     #[test]
@@ -1698,7 +1837,7 @@ mod tests {
             ),
         ]);
 
-        relax_index_extends_in_program(&mut p, arm64_policy());
+        relax_index_extends_in_program(&mut p, &[], arm64_policy());
         assert_eq!(extend_of(&p.blocks[1], 0), MachineIndexExtend::None);
         assert_eq!(extend_of(&p.blocks[1], 1), MachineIndexExtend::None);
     }
@@ -1715,7 +1854,7 @@ mod tests {
         };
 
         let mut disabled = make_program();
-        super::super::optimize(&mut disabled, BackendConfig::new(8, 8, 0, 0));
+        super::super::optimize(&mut disabled, &[], BackendConfig::new(8, 8, 0, 0));
         assert_eq!(
             extend_of(&disabled.blocks[0], 1),
             MachineIndexExtend::ZeroExtend32
@@ -1724,6 +1863,7 @@ mod tests {
         let mut enabled = make_program();
         super::super::optimize(
             &mut enabled,
+            &[],
             BackendConfig::new(8, 8, 0, 0).with_gp32_zero_extending_defs(),
         );
         assert_eq!(extend_of(&enabled.blocks[0], 1), MachineIndexExtend::None);
@@ -1731,6 +1871,7 @@ mod tests {
         let mut profitable_blocks_only = make_program();
         super::super::optimize(
             &mut profitable_blocks_only,
+            &[],
             BackendConfig::new(8, 8, 0, 0)
                 .with_gp32_zero_extending_defs()
                 .with_profitable_block_index_extend_relaxation(),
