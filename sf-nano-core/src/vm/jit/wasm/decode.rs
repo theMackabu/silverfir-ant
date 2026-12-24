@@ -2354,6 +2354,8 @@ pub(crate) fn decode_to_semantic_ir(
     compile: CompileContext<'_>,
 ) -> Result<SemanticProgram, WasmError> {
     let mut cx = DecodeContext::new(compile);
+    // Bodies average a little under one op per two bytes.
+    cx.builder.ops.reserve(code.len() / 2);
     decode_function_body(&mut cx, code)?;
     Ok(cx.finish())
 }

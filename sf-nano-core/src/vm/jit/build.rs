@@ -1,5 +1,6 @@
 use crate::collections;
 use crate::vm::jit::code_cache;
+use tracked_alloc::collections::BTreeMap;
 use tracked_alloc::rc::Rc;
 use tracked_alloc::{phase_span, phase_span_with_function};
 
@@ -121,6 +122,11 @@ fn over_budget_template_unsupported() -> WasmError {
     WasmError::exhaustion(OVER_BUDGET_TEMPLATE_UNSUPPORTED)
 }
 
+/// Whether this is a hosted 64-bit compilation without a memory limit.
+fn compiler_memory_is_ample(config: &Config, backend: BackendConfig) -> bool {
+    config.get_compiler_ram_budget_bytes() == u32::MAX && backend.gp_unit_bytes == 8
+}
+
 fn decode_function_semantic(
     config: &Config,
     facts: &DecodeFacts<'_>,
@@ -136,10 +142,7 @@ fn decode_function_semantic(
     // model covers single-word scalar GP lowering only: 32-bit MCU backends
     // (including configurations with an unlimited compiler budget) retain
     // their ordinary function boundaries and pair-lowering costs.
-    if config.get_compiler_ram_budget_bytes() == u32::MAX
-        && backend.gp_unit_bytes == 8
-        && body.code.len() <= 256
-    {
+    if compiler_memory_is_ample(config, backend) && body.code.len() <= 256 {
         crate::vm::jit::wasm::inline::inline_small_calls(
             &mut semantic,
             backend.call_scratch_slots,
@@ -438,7 +441,9 @@ fn build_static_summaries(
     module: &ModuleInst,
     inputs: &CompileInputs<'_>,
     abi: &mut MachineModuleAbi,
-) -> Result<(), WasmError> {
+) -> Result<DecodedFunctions, WasmError> {
+    let mut decoded = DecodedFunctions::new();
+    let mut budget = DecodedBudget::new(inputs, 1);
     for (func_idx, func) in module.functions.iter().enumerate() {
         let Some(spec) = func.spec() else {
             continue;
@@ -447,12 +452,14 @@ fn build_static_summaries(
             module.config().get_compiler_ram_budget_bytes(),
             spec.code().len(),
         ) {
-            inputs.static_abi(func_idx)?
+            let (semantic, abi) = inputs.decode_with_abi(func_idx)?;
+            decoded.extend(budget.keep(semantic).map(|semantic| (func_idx, semantic)));
+            abi
         } else {
             template_static_abi(inputs.backend, spec, func_idx, !module.memories.is_empty())?
         };
     }
-    Ok(())
+    Ok(decoded)
 }
 
 fn template_static_abi(
@@ -579,6 +586,34 @@ impl core::ops::AddAssign for CompileCounts {
     }
 }
 
+/// Decoded functions kept between the frame-size pass and compilation, by
+/// function index, so that they need not be decoded again. A map, because
+/// memory-limited targets keep none and should not pay per function for it.
+type DecodedFunctions = BTreeMap<usize, SemanticProgram>;
+
+/// How much more decoded IR may be kept. The IR is some 18 times the size of
+/// its bytecode, so keeping all of a large module's would dominate the
+/// compiler's peak memory. Whatever does not fit is decoded a second time.
+struct DecodedBudget(usize);
+
+impl DecodedBudget {
+    const TOTAL_BYTES: usize = 4 << 20;
+
+    fn new(inputs: &CompileInputs<'_>, threads: usize) -> Self {
+        let ample = compiler_memory_is_ample(inputs.config, inputs.backend);
+        Self(if ample {
+            Self::TOTAL_BYTES / threads
+        } else {
+            0
+        })
+    }
+
+    fn keep(&mut self, semantic: SemanticProgram) -> Option<SemanticProgram> {
+        self.0 = self.0.checked_sub(size_of_val(&semantic.ops[..]))?;
+        Some(semantic)
+    }
+}
+
 /// What one thread carries from each function it compiles to the next.
 struct CompileState {
     view: StreamingCompiledModule,
@@ -616,8 +651,12 @@ impl CompileInputs<'_> {
         decode_function_semantic(self.config, self.decode_facts, func_idx, self.backend)
     }
 
-    /// The ABI callers of an optimized function compile against.
-    fn static_abi(&self, func_idx: usize) -> Result<MachineFunctionAbi, WasmError> {
+    /// Decode an optimized function and derive the ABI its callers compile
+    /// against.
+    fn decode_with_abi(
+        &self,
+        func_idx: usize,
+    ) -> Result<(SemanticProgram, MachineFunctionAbi), WasmError> {
         let _phase = phase_span_with_function("sem_scan", Some(func_idx as u32));
         let semantic = self.decode(func_idx)?;
         let frame = plan_frame_layout(
@@ -630,24 +669,26 @@ impl CompileInputs<'_> {
             &semantic.local_types[..usize::from(semantic.params)],
             &semantic.result_types,
         );
-        Ok(FunctionStaticSummary {
+        let abi = FunctionStaticSummary {
             id: MachineFuncId(func_idx as u32),
             frame,
             param_locs: derive_param_locs_from_types(params, self.backend),
             result_count: semantic.results,
             return_abi: derive_return_abi(results, return_results, self.backend),
         }
-        .abi())
+        .abi();
+        Ok((semantic, abi))
     }
 
     /// Compile one function down to MachineIR, ready for emission.
     fn lower(
         &self,
         func_idx: usize,
+        decoded: Option<SemanticProgram>,
         state: &mut CompileState,
     ) -> Result<(MachineFunction, MachineFunctionAbi), WasmError> {
         let phase = phase_span_with_function("sem_decode", Some(func_idx as u32));
-        let semantic = self.decode(func_idx)?;
+        let semantic = decoded.map_or_else(|| self.decode(func_idx), Ok)?;
         let result_count = semantic.results;
         drop(phase);
 
@@ -901,9 +942,11 @@ fn finish_native_compile_streaming(
     if let Some(pool) = parallel::CompilePool::for_module(module) {
         precompiled = pool.compile(&inputs, &mut state)?;
     }
-    if precompiled.is_empty() {
-        build_static_summaries(module, &inputs, &mut state.view.abi)?;
-    }
+    let mut decoded = if precompiled.is_empty() {
+        build_static_summaries(module, &inputs, &mut state.view.abi)?
+    } else {
+        DecodedFunctions::new()
+    };
 
     let mut executable = CodeBuffer::new(module.config()).map_err(WasmError::internal)?;
     executable.begin_write();
@@ -952,7 +995,7 @@ fn finish_native_compile_streaming(
                 Err(err) => return Err(err),
             }
         } else {
-            let (machine, _abi) = inputs.lower(func_idx, &mut state)?;
+            let (machine, _abi) = inputs.lower(func_idx, decoded.remove(&func_idx), &mut state)?;
             let _phase = phase_span_with_function("arch_lower_func", Some(func_idx as u32));
             arch::dispatch_compile_function_into_buffer(&state.view, &machine, &mut executable)?
         };

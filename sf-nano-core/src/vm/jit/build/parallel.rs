@@ -6,6 +6,7 @@
 //! code: the caller links the results in function order.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::collections;
 use crate::error::WasmError;
@@ -15,7 +16,7 @@ use crate::vm::jit::arch::common::types::{DirectCallPatch, FunctionArtifact, Loc
 use crate::vm::jit::entities::ModuleInst;
 use tracked_alloc::phase_span_with_function;
 
-use super::{full_optimization_for_bytecode_size, CompileInputs, CompileState};
+use super::{full_optimization_for_bytecode_size, CompileInputs, CompileState, DecodedBudget};
 
 /// Bytecode that takes about as long to compile as several thread starts.
 /// Below this much per thread, another thread costs more than it saves.
@@ -173,15 +174,28 @@ impl CompilePool {
         inputs: &CompileInputs<'_>,
         module: &mut CompileState,
     ) -> Result<collections::Vec<Option<FunctionArtifact>>, WasmError> {
-        let (summaries, _) = self.run(|| (), |_, func_idx| inputs.static_abi(func_idx))?;
-        for (func_idx, abi) in summaries {
+        let (summaries, _) = self.run(
+            || DecodedBudget::new(inputs, self.threads),
+            |budget, func_idx| {
+                let (semantic, abi) = inputs.decode_with_abi(func_idx)?;
+                Ok((abi, budget.keep(semantic)))
+            },
+        )?;
+        let mut decoded = collections::Vec::new();
+        decoded.resize_with(module.view.abi.functions.len(), Mutex::default);
+        for (func_idx, (abi, semantic)) in summaries {
             module.view.abi.functions[func_idx] = abi;
+            decoded[func_idx] = Mutex::new(semantic);
         }
 
         let (functions, threads) = self.run(
             || CompileState::new(inputs.backend, module.view.abi.clone()),
             |state, func_idx| {
-                let (machine, abi) = inputs.lower(func_idx, state)?;
+                // Only the thread that took this function touches its slot.
+                let decoded = decoded[func_idx]
+                    .lock()
+                    .map_or(None, |mut slot| slot.take());
+                let (machine, abi) = inputs.lower(func_idx, decoded, state)?;
                 let _phase = phase_span_with_function("arch_lower_func", Some(func_idx as u32));
                 let artifact = arch::dispatch_compile_function(&state.view, &machine)?;
                 Ok((OwnedFunctionArtifact::from_artifact(artifact), abi))
