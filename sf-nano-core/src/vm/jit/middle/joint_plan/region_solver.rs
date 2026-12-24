@@ -16,7 +16,7 @@ use crate::{
         jit::middle::{
             budget::gp_value_budget_units,
             cell::CellId,
-            cfg::{CfgTerminator, SemanticCfg},
+            cfg::{CfgBlock, CfgTerminator, SemanticCfg},
             joint_plan::facts::BlockCellSummary,
         },
         jit::wasm::semantic_ir::{SemanticOpKind, SemanticProgram},
@@ -203,8 +203,6 @@ struct CellMeta {
 struct RegionNode {
     children: collections::Vec<usize>,
     depth: usize,
-    start_index: usize,
-    end_index: usize,
     owned_blocks: collections::Vec<usize>,
     entry_freq: f64,
     exit_freq: f64,
@@ -237,12 +235,6 @@ struct RegionTree {
 #[derive(Clone, Debug)]
 struct SlotDp {
     force_value: collections::Vec<[[f64; 2]; 2]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StructuredFrame {
-    Loop(usize),
-    Other,
 }
 
 impl SlotDp {
@@ -938,70 +930,42 @@ fn build_region_tree(
     params: &Algorithm4Params,
 ) -> RegionTree {
     let mut nodes = collections::vec![RegionNode {
-        depth: 0,
-        start_index: 0,
-        end_index: semantic.ops.len(),
         entry_freq: 1.0,
         exit_freq: 1.0,
         ..RegionNode::default()
     }];
-    let mut stack = collections::Vec::<StructuredFrame>::new();
+    // The innermost open loop's region, and the region each open scope restores
+    // when it ends.
+    let mut current = 0usize;
+    let mut outer = collections::Vec::<usize>::new();
+
+    // Blocks are sorted by range, so one walk over the ops also reaches every
+    // block's anchor in order.
+    let mut owner_by_block = collections::Vec::with_capacity(cfg.blocks.len());
+    let mut blocks = cfg.blocks.iter();
+    let mut anchor = blocks.next().map(|block| region_anchor(semantic, block));
 
     for (index, op) in semantic.ops.iter().enumerate() {
         match op.kind {
             SemanticOpKind::Loop { .. } => {
-                let parent = current_parent_region(&stack);
                 let region_id = nodes.len();
                 nodes.push(RegionNode {
-                    depth: nodes[parent].depth + 1,
-                    start_index: index,
-                    end_index: semantic.ops.len(),
+                    depth: nodes[current].depth + 1,
                     ..RegionNode::default()
                 });
-                nodes[parent].children.push(region_id);
-                stack.push(StructuredFrame::Loop(region_id));
+                nodes[current].children.push(region_id);
+                outer.push(current);
+                current = region_id;
             }
-            SemanticOpKind::Block { .. } | SemanticOpKind::If { .. } => {
-                stack.push(StructuredFrame::Other);
-            }
-            SemanticOpKind::End => {
-                if let Some(frame) = stack.pop() {
-                    if let StructuredFrame::Loop(region_id) = frame {
-                        nodes[region_id].end_index = index;
-                    }
-                }
-            }
-            SemanticOpKind::Else { .. } => {}
+            SemanticOpKind::Block { .. } | SemanticOpKind::If { .. } => outer.push(current),
+            SemanticOpKind::End => current = outer.pop().unwrap_or(current),
             _ => {}
         }
-    }
-
-    let mut owner_by_block = collections::vec![0usize; cfg.blocks.len()];
-    for (block_index, block) in cfg.blocks.iter().enumerate() {
-        let start_index = block
-            .range
-            .clone()
-            .find(|&semantic_index| {
-                !matches!(
-                    semantic.ops[semantic_index].kind,
-                    SemanticOpKind::Block { .. } | SemanticOpKind::Loop { .. }
-                )
-            })
-            .unwrap_or(block.range.start);
-        let mut owner = 0usize;
-        let mut best_depth = 0usize;
-        for region_id in 1..nodes.len() {
-            let region = &nodes[region_id];
-            if start_index >= region.start_index
-                && start_index < region.end_index
-                && region.depth >= best_depth
-            {
-                owner = region_id;
-                best_depth = region.depth;
-            }
+        if anchor == Some(index) {
+            nodes[current].owned_blocks.push(owner_by_block.len());
+            owner_by_block.push(current);
+            anchor = blocks.next().map(|block| region_anchor(semantic, block));
         }
-        owner_by_block[block_index] = owner;
-        nodes[owner].owned_blocks.push(block_index);
     }
 
     for region_id in 1..nodes.len() {
@@ -1017,15 +981,19 @@ fn build_region_tree(
     }
 }
 
-fn current_parent_region(stack: &[StructuredFrame]) -> usize {
-    stack
-        .iter()
-        .rev()
-        .find_map(|frame| match *frame {
-            StructuredFrame::Loop(region_id) => Some(region_id),
-            StructuredFrame::Other => None,
+/// The op whose region owns `block`: the first one that does not open a scope,
+/// so a block that enters a loop belongs to that loop.
+fn region_anchor(semantic: &SemanticProgram, block: &CfgBlock) -> usize {
+    block
+        .range
+        .clone()
+        .find(|&semantic_index| {
+            !matches!(
+                semantic.ops[semantic_index].kind,
+                SemanticOpKind::Block { .. } | SemanticOpKind::Loop { .. }
+            )
         })
-        .unwrap_or(0)
+        .unwrap_or(block.range.start)
 }
 
 fn build_cell_meta(
@@ -1273,7 +1241,7 @@ mod tests {
     #[test]
     fn calls_on_statically_trapping_paths_do_not_tax_cache_residency() {
         use crate::vm::{
-            jit::middle::cfg::{CfgBlock, CfgBlockFlags, CfgBlockId},
+            jit::middle::cfg::{CfgBlockFlags, CfgBlockId},
             jit::wasm::semantic_ir::SemanticOp,
         };
 
