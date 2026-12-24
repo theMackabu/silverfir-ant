@@ -2460,7 +2460,7 @@ impl Context {
         let actual = self.val_stack.pop().unwrap();
 
         if let Some(expected_type) = expected {
-            if !actual.is_subtype_of(&expected_type, &self.types) {
+            if actual != expected_type && !actual.is_subtype_of(&expected_type, &self.types) {
                 return Err(WasmError::invalid("type mismatch: expected , got"));
             }
         }

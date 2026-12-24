@@ -47,30 +47,60 @@ impl<'a> Payload<'a> {
         self.position
     }
 
+    /// Consume a LEB128 value of a single byte, as nearly all in real code are.
+    #[inline]
+    fn read_short_leb128(&mut self) -> Option<u8> {
+        let byte = *self.data.get(self.position)?;
+        if byte & 0x80 != 0 {
+            return None;
+        }
+        self.position += 1;
+        Some(byte)
+    }
+
+    #[inline]
     pub(crate) fn read_leb128_u32(&mut self) -> Result<u32, PayloadError> {
+        if let Some(byte) = self.read_short_leb128() {
+            return Ok(u32::from(byte));
+        }
         let (value, consumed) = leb128::read_leb128_u32(&self.data[self.position..])?;
         self.position += consumed;
         Ok(value)
     }
 
+    #[inline]
     pub(crate) fn read_leb128_i32(&mut self) -> Result<i32, PayloadError> {
+        if let Some(byte) = self.read_short_leb128() {
+            // Bit 6 is the sign.
+            return Ok(i32::from((byte << 1) as i8 >> 1));
+        }
         let (value, consumed) = leb128::read_leb128_i32(&self.data[self.position..])?;
         self.position += consumed;
         Ok(value)
     }
 
+    #[inline]
     pub(crate) fn read_leb128_i64(&mut self) -> Result<i64, PayloadError> {
+        if let Some(byte) = self.read_short_leb128() {
+            // Bit 6 is the sign.
+            return Ok(i64::from((byte << 1) as i8 >> 1));
+        }
         let (value, consumed) = leb128::read_leb128_i64(&self.data[self.position..])?;
         self.position += consumed;
         Ok(value)
     }
 
+    #[inline]
     pub(crate) fn read_leb128_u64(&mut self) -> Result<u64, PayloadError> {
+        if let Some(byte) = self.read_short_leb128() {
+            return Ok(u64::from(byte));
+        }
         let (value, consumed) = leb128::read_leb128_u64(&self.data[self.position..])?;
         self.position += consumed;
         Ok(value)
     }
 
+    #[inline]
     pub(crate) fn read_u8(&mut self) -> Result<u8, PayloadError> {
         if self.is_empty() {
             return Err(PayloadError::UnexpectedEndOfInput("read_u8"));
@@ -160,5 +190,33 @@ impl<'a> Payload<'a> {
         let slice = &self.data[self.position..self.position + len];
         self.position += len;
         Ok(slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{leb128, Payload};
+
+    #[test]
+    fn single_byte_leb128_values_match_the_general_reader() {
+        for byte in 0..=0x7f_u8 {
+            let data = [byte, 0xff];
+            let read = || Payload::from(&data[..]);
+            macro_rules! check {
+                ($($reader:ident),*) => {$(
+                    let mut payload = read();
+                    let value = payload.$reader().unwrap();
+                    assert_eq!((value, payload.position()), leb128::$reader(&data).unwrap());
+                )*};
+            }
+            check!(
+                read_leb128_u32,
+                read_leb128_u64,
+                read_leb128_i32,
+                read_leb128_i64
+            );
+        }
+        assert!(Payload::from(&[][..]).read_leb128_u32().is_err());
+        assert!(Payload::from(&[0x80][..]).read_leb128_i64().is_err());
     }
 }
