@@ -13,8 +13,6 @@
 //! - `copy_propagate`: rewrites uses of `move rTmp <- rSrc` to read `rSrc`.
 //! - `fuse_isel`: fuses instruction pairs into bitfield extracts, shifted
 //!   operands, bit tests and single constant adds.
-//! - `eliminate_overwritten_frame_stores`: removes a frame store overwritten
-//!   before anything can observe it.
 //! - `simplify_demanded_bits`: removes constant bits and masks no reader
 //!   demands.
 //! - `fuse_smull_sign_ext`: replaces a pair multiply of two sign-extended i32
@@ -51,13 +49,16 @@
 //! - `rotate_loops`: lets a latch take its header's branch directly.
 //! - `bound_jump_table_index`: drops a jump table's clamp when the guarding
 //!   branch already bounds the index.
+//!
+//! `eliminate_unread_frame_stores` runs last, on the finished function: it
+//! removes the frame stores that no path reads any more.
 
 mod bound_jump_table_index;
 mod cache_loop_frame_words;
 mod copy_propagate;
 mod deduplicate_constants;
 mod eliminate_dead_params;
-mod eliminate_overwritten_frame_stores;
+pub(crate) mod eliminate_unread_frame_stores;
 mod fold_induction_offsets;
 mod forward_edge_stored_values;
 mod forward_stored_values;
@@ -223,17 +224,6 @@ pub(crate) fn optimize_block(ctx: &mut BlockOptCtx, block: &mut MachineBlock) {
     if features.may_fuse_isel || features.i32_const_add_count > 1 {
         fuse_isel::fuse_isel(block, ctx.config);
     }
-    // Earlier local passes can remove stores or rewrite their addresses,
-    // but cannot introduce a store. One store can only die at a register return.
-    if features.store_count > 1
-        || (features.store_count != 0
-            && eliminate_overwritten_frame_stores::has_gp_register_return(block))
-    {
-        eliminate_overwritten_frame_stores::eliminate_overwritten_frame_stores(
-            block,
-            ctx.config.gp_unit_bytes,
-        );
-    }
     if features.has_bitwise {
         simplify_demanded_bits::simplify_demanded_bits(block, ctx.config, &mut ctx.bit_scratch);
     }
@@ -277,10 +267,6 @@ pub(crate) fn optimize_block(ctx: &mut BlockOptCtx, block: &mut MachineBlock) {
             &mut ctx.tracked_stores,
         );
         fuse_isel::fuse_isel(&mut unconditional_oracle, ctx.config);
-        eliminate_overwritten_frame_stores::eliminate_overwritten_frame_stores(
-            &mut unconditional_oracle,
-            ctx.config.gp_unit_bytes,
-        );
         simplify_demanded_bits::simplify_demanded_bits(
             &mut unconditional_oracle,
             ctx.config,

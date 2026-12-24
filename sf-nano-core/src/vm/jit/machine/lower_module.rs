@@ -400,6 +400,17 @@ fn lower_function(
     #[cfg(sf_has_guard_pages)] stack_guard_pages: bool,
 ) -> Result<MachineFunction, WasmError> {
     let gp_reg_width = config.gp_unit_bytes;
+    let holds_no_refs = input
+        .ssa
+        .cell_types
+        .iter()
+        .chain(&input.ssa.value_types)
+        .all(|ty| {
+            matches!(
+                ty,
+                ValueType::I32 | ValueType::I64 | ValueType::F32 | ValueType::F64
+            )
+        });
     let original_block_count = input.ssa.blocks.len();
     let mut original_blocks = OriginalBlocks::new(original_block_count);
     let mut extra_blocks = collections::Vec::new();
@@ -1010,6 +1021,7 @@ fn lower_function(
     Ok(MachineFunction {
         id: input.id,
         program,
+        holds_no_refs,
         // Final optimization is the single authority for this derived ABI
         // metadata because peepholes may add or remove register definitions.
         preserved_clobbers: collections::Vec::new(),
@@ -1214,6 +1226,7 @@ fn stub_machine_function(id: MachineFuncId) -> MachineFunction {
                 },
             }],
         },
+        holds_no_refs: false,
         preserved_clobbers: collections::Vec::new(),
     }
 }

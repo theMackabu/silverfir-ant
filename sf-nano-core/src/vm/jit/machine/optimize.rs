@@ -17,11 +17,17 @@ pub(crate) fn optimize_function(
     config: BackendConfig,
 ) {
     peephole::optimize(&mut function.program, args, config);
+    // Last, once no pass can turn another load into a register copy.
+    peephole::eliminate_unread_frame_stores::eliminate_unread_frame_stores(
+        &mut function.program.blocks,
+        config.gp_unit_bytes,
+        function.holds_no_refs,
+    );
     #[cfg(any(debug_assertions, test))]
     function
         .program
-        .validate_call_success_edges(config)
-        .expect("a peephole pass broke a call's success edge");
+        .validate(config)
+        .expect("a peephole pass broke the MachineIR");
     // Derive ABI metadata once from final MachineIR. Peepholes may add or
     // remove definitions, so a pre-optimization scan would be both stale and
     // redundant.
@@ -118,6 +124,7 @@ mod tests {
                     },
                 }],
             },
+            holds_no_refs: false,
             preserved_clobbers: collections::Vec::new(),
         };
 

@@ -829,11 +829,9 @@ cannot apply:
 4. copy propagation (`copy_propagate`), then store-to-load forwarding again for
    the addresses and values it made equal
 5. instruction-selection fusion (`fuse_isel`)
-6. removal of frame stores overwritten before anything can observe them
-   (`eliminate_overwritten_frame_stores`)
-7. removal of constant bits and masks no reader demands
+6. removal of constant bits and masks no reader demands
    (`simplify_demanded_bits`)
-8. signed 32x32→64 multiply recovery on 32-bit GP targets
+7. signed 32x32→64 multiply recovery on 32-bit GP targets
    (`fuse_smull_sign_ext`)
 
 `optimize()` then runs the whole-program passes:
@@ -866,6 +864,10 @@ cannot apply:
     (`bound_jump_table_index`)
 
 The order matters; the comments in `optimize()` give the reasons.
+
+Last of all, `optimize_function()` removes the frame stores that no path reads
+(`eliminate_unread_frame_stores`). Forwarding leaves such stores behind when it
+hands a stored local to its loads through a register.
 
 ### Optimization: constant deduplication
 

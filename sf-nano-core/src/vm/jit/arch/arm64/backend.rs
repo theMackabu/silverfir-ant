@@ -1521,6 +1521,7 @@ mod tests {
                     terminator: MachineTerminator::Return,
                 }],
             },
+            holds_no_refs: false,
             preserved_clobbers: collections::Vec::new(),
         };
         let view = TestCodegenModule {

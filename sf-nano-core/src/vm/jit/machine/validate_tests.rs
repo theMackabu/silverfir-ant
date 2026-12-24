@@ -304,6 +304,7 @@ fn rejects_out_of_range_helper_metadata() {
                     terminator: MachineTerminator::Return,
                 }],
             },
+            holds_no_refs: false,
             preserved_clobbers: collections::Vec::new(),
         }],
         consts: collections::vec![MachineConstData {

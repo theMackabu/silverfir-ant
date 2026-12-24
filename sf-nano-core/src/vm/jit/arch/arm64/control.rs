@@ -1796,6 +1796,7 @@ mod tests {
                     },
                 ],
             },
+            holds_no_refs: false,
             preserved_clobbers: collections::Vec::new(),
         };
 
