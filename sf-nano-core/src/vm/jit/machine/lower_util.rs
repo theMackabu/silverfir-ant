@@ -87,25 +87,20 @@ pub(super) fn compute_remaining_uses(
 ) -> RemainingUses {
     let mut uses = reuse;
     uses.clear();
-    for inst_idx in 0..block.ops.len() {
-        match block.view(inst_idx, program) {
-            SsaInstView::Spill { src, .. }
-            | SsaInstView::CellSetSlot { src, .. }
-            | SsaInstView::CellSetCache { src, .. } => {
-                uses.record(src);
-            }
-            SsaInstView::Value { args, .. } => {
-                for operand in args.iter() {
+    for (inst_idx, inst) in block.ops.iter().enumerate() {
+        for operand in inst.args {
+            count_operand_use(operand, &mut uses);
+        }
+        if inst.op == SsaOp::CALL {
+            count_call_uses(&program.call_ops[inst.meta as usize], &mut uses);
+        } else if inst.op.is_primitive() && !block.extra_args.is_empty() {
+            // Only a decoded view knows how many operands overflow the two
+            // inline ones, and few blocks have any.
+            if let SsaInstView::Value { args, .. } = block.view(inst_idx, program) {
+                for operand in args.iter().skip(inst.args.len()) {
                     count_operand_use(operand, &mut uses);
                 }
             }
-            SsaInstView::Fill { .. }
-            | SsaInstView::CellGetSlot { .. }
-            | SsaInstView::CellGetCache { .. }
-            | SsaInstView::CellEnsureCache { .. }
-            | SsaInstView::CellReserveCache { .. }
-            | SsaInstView::CellDropCache { .. } => {}
-            SsaInstView::Call(call) => count_call_uses(call, &mut uses),
         }
     }
 
