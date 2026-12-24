@@ -705,12 +705,10 @@ impl<'a> BlockLowerContext<'a> {
     }
 
     pub(super) fn storage_type_for_reg(&self, reg: MachineReg) -> MachineStorageType {
-        if let Ok(index) = self.dynamic_index(reg) {
-            return self
-                .linear_value_storage_type(index)
-                .unwrap_or(MachineStorageType::GpWord);
-        }
-        self.cached_cell_storage_type_for_reg(reg)
+        self.dynamic_index(reg)
+            .ok()
+            .and_then(|index| self.linear_value_storage_type(index))
+            .or_else(|| self.cached_cell_storage_type_for_reg(reg))
             .unwrap_or(MachineStorageType::GpWord)
     }
 
