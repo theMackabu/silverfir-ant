@@ -34,36 +34,30 @@ use crate::vm::jit::machine::machine_ir::{
 };
 
 use super::helpers::{inst_defines, inst_uses_value, reg_live_after};
-use super::hoist_loop_address_bases::{natural_loop_nodes, visit_edges, LoopGraph};
+use super::hoist_loop_address_bases::{visit_edges, LoopGraph};
 
 pub(super) fn fold_induction_offsets(program: &mut MachineProgram, loop_graph: &LoopGraph) {
-    for header in 0..program.blocks.len() {
-        // The function's initial value arrives over an implicit root edge, so
-        // explicit CFG predecessors alone cannot prove its entry range.
-        if program.blocks[header].id == program.entry {
+    for natural_loop in &loop_graph.loops {
+        let header = natural_loop.header;
+        let loop_nodes = &natural_loop.nodes;
+        let &[latch] = &loop_graph.latches_by_header[header] else {
             continue;
-        }
-        let latches = &loop_graph.latches_by_header[header];
-        if latches.len() != 1 {
-            continue;
-        }
-        let latch = latches[0];
-        let loop_nodes = natural_loop_nodes(header, latches, &loop_graph.predecessors);
+        };
         // Startup pays for this analysis on every compile: skip loops
         // that cannot contain the pattern (a const add feeding a
         // zero-extended indexed access) before any per-param work.
-        if !loop_has_fold_pattern(&program.blocks, &loop_nodes) {
+        if !loop_has_fold_pattern(&program.blocks, loop_nodes) {
             continue;
         }
         let inductions = find_inductions(
             &program.blocks,
             header,
             latch,
-            &loop_nodes,
+            loop_nodes,
             &loop_graph.predecessors,
         );
         for induction in inductions {
-            for &node in &loop_nodes {
+            for &node in loop_nodes {
                 let limit = match induction.increment {
                     Some((inc_block, inc_op)) if inc_block == node => inc_op,
                     _ => usize::MAX,

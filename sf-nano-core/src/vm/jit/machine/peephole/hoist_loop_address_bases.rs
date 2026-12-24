@@ -27,6 +27,16 @@ use super::helpers::{inst_defines, inst_uses_value, terminator_uses_reg};
 pub(super) struct LoopGraph {
     pub predecessors: BlockLists,
     pub latches_by_header: BlockLists,
+    /// Every natural loop, by ascending header, except one headed by the
+    /// function entry: entry values arrive outside the explicit CFG.
+    pub loops: collections::Vec<NaturalLoop>,
+}
+
+pub(super) struct NaturalLoop {
+    pub header: usize,
+    /// The loop's blocks in ascending order. The header dominates them all,
+    /// so the function entry is never among them.
+    pub nodes: collections::Vec<usize>,
 }
 
 pub(super) fn hoist_loop_address_bases(
@@ -34,29 +44,21 @@ pub(super) fn hoist_loop_address_bases(
     config: BackendConfig,
     loop_graph: &LoopGraph,
 ) {
-    let entry = program.entry;
     let blocks = &mut program.blocks;
-    let entry_index = block_index_for_id(blocks, entry);
     if config.gp_unit_bytes != 8 || blocks.len() < 2 {
         return;
     }
 
-    let latches_by_header = &loop_graph.latches_by_header;
-    let predecessors = &loop_graph.predecessors;
-
     // Inner/later loops first. A surrounding loop can still use another free
     // dynamic register after seeing the parameter introduced here.
-    for header in (0..blocks.len()).rev() {
-        if latches_by_header[header].is_empty() {
-            continue;
-        }
-        let loop_nodes = natural_loop_nodes(header, &latches_by_header[header], predecessors);
-        if blocks[header].id == entry
-            || entry_index.is_some_and(|entry| loop_nodes.contains(&entry))
-        {
-            continue;
-        }
-        try_hoist_one_base(blocks, header, &loop_nodes, predecessors, config);
+    for natural_loop in loop_graph.loops.iter().rev() {
+        try_hoist_one_base(
+            blocks,
+            natural_loop.header,
+            &natural_loop.nodes,
+            &loop_graph.predecessors,
+            config,
+        );
     }
 }
 
@@ -87,6 +89,7 @@ pub(super) fn analyze_loop_graph(blocks: &[MachineBlock], entry: MachineBlockId)
         return LoopGraph {
             predecessors,
             latches_by_header: BlockLists::from_pairs(blocks.len(), &[]),
+            loops: collections::Vec::new(),
         };
     }
 
@@ -107,9 +110,21 @@ pub(super) fn analyze_loop_graph(blocks: &[MachineBlock], entry: MachineBlockId)
         .map(|&(source, target)| (target, source))
         .collect::<collections::Vec<_>>();
 
+    let latches_by_header = BlockLists::from_pairs(blocks.len(), &latches);
+    let loops = latches_by_header
+        .iter()
+        .enumerate()
+        .filter(|&(header, latches)| !latches.is_empty() && Some(header) != entry_index)
+        .map(|(header, latches)| NaturalLoop {
+            header,
+            nodes: natural_loop_nodes(header, latches, &predecessors),
+        })
+        .collect();
+
     LoopGraph {
         predecessors,
-        latches_by_header: BlockLists::from_pairs(blocks.len(), &latches),
+        latches_by_header,
+        loops,
     }
 }
 
@@ -201,7 +216,7 @@ fn dominates(idom: &[Option<usize>], dominator: usize, mut block: usize) -> bool
     }
 }
 
-pub(super) fn natural_loop_nodes(
+fn natural_loop_nodes(
     header: usize,
     latches: &[usize],
     predecessors: &BlockLists,

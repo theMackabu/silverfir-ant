@@ -7,18 +7,16 @@
 
 use crate::collections;
 use crate::vm::jit::machine::machine_ir::{
-    MachineAddr, MachineBlock, MachineBlockId, MachineBlockParam, MachineConvertOp, MachineInst,
-    MachineInstKind, MachineLoadExtension, MachineMemWidth, MachineReg, MachineRegOwner,
-    MachineStorageType, MachineTerminator, MachineValue, MACHINE_FP_REG,
+    MachineAddr, MachineBlock, MachineBlockParam, MachineConvertOp, MachineInst, MachineInstKind,
+    MachineLoadExtension, MachineMemWidth, MachineReg, MachineRegOwner, MachineStorageType,
+    MachineTerminator, MachineValue, MACHINE_FP_REG,
 };
 
 use super::helpers::{
     inst_defines, store_may_alias, terminator_uses_reg, visit_source_values,
     visit_terminator_source_regs,
 };
-use super::hoist_loop_address_bases::{
-    block_mentions_reg, natural_loop_nodes, visit_edges_mut, LoopGraph,
-};
+use super::hoist_loop_address_bases::{block_mentions_reg, visit_edges_mut, LoopGraph};
 use super::{optimize_block, BlockOptCtx};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,14 +46,9 @@ fn loaded_word(kind: &MachineInstKind, gp_bytes: u8) -> Option<FrameWord> {
 pub(super) fn cache_loop_frame_words(
     blocks: &mut [MachineBlock],
     graph: &LoopGraph,
-    entry: MachineBlockId,
     ctx: &mut BlockOptCtx,
 ) {
-    if graph
-        .latches_by_header
-        .iter()
-        .all(|latches| latches.is_empty())
-    {
+    if graph.loops.is_empty() {
         return;
     }
     // Summarize loop blocks on demand instead of re-walking every instruction for
@@ -67,25 +60,16 @@ pub(super) fn cache_loop_frame_words(
         + u16::from(ctx.config.allocatable_gp_dynamic_budget());
     let available_mask = (crate::vm::jit::backend::BackendConfig::FIXED..gp_end)
         .fold(0, |mask, reg| mask | reg_bit(MachineReg(reg)));
-    for header in (0..blocks.len()).rev() {
-        if graph.latches_by_header[header].is_empty() {
-            continue;
-        }
+    for natural_loop in graph.loops.iter().rev() {
+        let header = natural_loop.header;
+        let nodes = &natural_loop.nodes;
         let header_mask =
             *masks[header].get_or_insert_with(|| block_register_mask(&blocks[header]));
         if gp_end <= 64 && header_mask & available_mask == available_mask {
             continue;
         }
-        let nodes = natural_loop_nodes(
-            header,
-            &graph.latches_by_header[header],
-            &graph.predecessors,
-        );
-        if nodes.iter().any(|&index| blocks[index].id == entry) {
-            continue;
-        }
         let mut loop_mask = 0;
-        for &index in &nodes {
+        for &index in nodes {
             loop_mask |= *masks[index].get_or_insert_with(|| block_register_mask(&blocks[index]));
         }
         // Register pressure often rules out a loop before any frame-slot or
@@ -93,7 +77,7 @@ pub(super) fn cache_loop_frame_words(
         if gp_end <= 64 && loop_mask & available_mask == available_mask {
             continue;
         }
-        try_cache_word(blocks, header, &nodes, graph, ctx, &mut masks, loop_mask);
+        try_cache_word(blocks, header, nodes, graph, ctx, &mut masks, loop_mask);
     }
 }
 
@@ -337,8 +321,8 @@ mod tests {
     use super::*;
     use crate::vm::jit::backend::BackendConfig;
     use crate::vm::jit::machine::machine_ir::{
-        MachineBranchCond, MachineCallRuntime, MachineConstId, MachineEdge, MachineIntBinaryOp,
-        MachineIntWidth,
+        MachineBlockId, MachineBranchCond, MachineCallRuntime, MachineConstId, MachineEdge,
+        MachineIntBinaryOp, MachineIntWidth,
     };
 
     fn edge(target: u32, args: &[u16]) -> MachineEdge {
@@ -435,7 +419,7 @@ mod tests {
         // A budget of five leaves r4..r7 allocatable and keeps r8 out.
         let config = BackendConfig::new(8, gp_budget, 0, 0);
         let mut ctx = BlockOptCtx::new(config);
-        cache_loop_frame_words(blocks, &graph, entry, &mut ctx);
+        cache_loop_frame_words(blocks, &graph, &mut ctx);
     }
 
     #[test]

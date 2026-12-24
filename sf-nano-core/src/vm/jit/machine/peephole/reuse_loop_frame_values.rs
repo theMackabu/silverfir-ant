@@ -20,8 +20,7 @@ use crate::vm::jit::machine::machine_ir::{
 
 use super::helpers::store_may_alias;
 use super::hoist_loop_address_bases::{
-    block_index_for_id, block_mentions_reg, natural_loop_nodes, visit_edges, visit_edges_mut,
-    LoopGraph,
+    block_index_for_id, block_mentions_reg, visit_edges, visit_edges_mut, LoopGraph,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,18 +42,14 @@ pub(super) fn reuse_loop_frame_values(
         return;
     }
 
-    let latches_by_header = &loop_graph.latches_by_header;
-    let predecessors = &loop_graph.predecessors;
-
-    for header in (0..blocks.len()).rev() {
-        if latches_by_header[header].is_empty() {
-            continue;
-        }
-        let loop_nodes = natural_loop_nodes(header, &latches_by_header[header], predecessors);
-        if loop_nodes.iter().any(|&index| blocks[index].id == entry) {
-            continue;
-        }
-        try_reuse_one_frame_value(blocks, header, &loop_nodes, predecessors, entry);
+    for natural_loop in loop_graph.loops.iter().rev() {
+        try_reuse_one_frame_value(
+            blocks,
+            natural_loop.header,
+            &natural_loop.nodes,
+            &loop_graph.predecessors,
+            entry,
+        );
     }
 }
 
