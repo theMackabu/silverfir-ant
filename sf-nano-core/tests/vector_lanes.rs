@@ -76,3 +76,36 @@ fn pseudo_minimum_and_maximum_pick_whole_lanes() {
         }
     }
 }
+
+/// The vector lives on, so the result needs a register of its own, which may be
+/// the one the scalar is in.
+#[test]
+fn replacing_a_float_lane_keeps_the_new_value_and_the_old_vector() {
+    for (shape, scalar, read, kept) in [
+        (
+            "f64x2",
+            "f64.const 16777217",
+            "i64.reinterpret_f64",
+            0x4170_0000_1000_0000,
+        ),
+        (
+            "f32x4",
+            "f32.const 3356",
+            "i64.extend_i32_u (i32.reinterpret_f32",
+            0x4551_c000,
+        ),
+    ] {
+        let close = if shape == "f32x4" { ")" } else { "" };
+        let wasm = wat::parse_str(format!(
+            "(module (func (export \"run\") (result i64 i64 i64) (local v128)
+                (local.set 0 (v128.const i64x2 1 2))
+                ({read} ({shape}.extract_lane 1 ({shape}.replace_lane 1 (local.get 0) ({scalar}))){close})
+                (i64x2.extract_lane 0 (local.get 0)) (i64x2.extract_lane 1 (local.get 0))))"
+        ))
+        .unwrap();
+        let engine = Engine::new(Config::new().tier(Tier::Jit)).unwrap();
+        let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+        let result = instance.invoke("run", &[]).unwrap();
+        assert_eq!(result, [kept, 1, 2].map(Value::I64), "{shape}");
+    }
+}

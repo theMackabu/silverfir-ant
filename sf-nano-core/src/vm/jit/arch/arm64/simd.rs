@@ -1911,133 +1911,42 @@ impl<'a> Arm64Backend<'a> {
     ) -> Result<(), WasmError> {
         let dst_fp = self.map_fp_reg(dst)?;
         let vector_fp = expect_v128_reg(self, vector, "arm64 replace_lane needs a vector input")?;
+        let (lane_bytes, float) = match OpcodeFD::try_from(opcode)? {
+            OpcodeFD::I8X16_REPLACE_LANE => (1, false),
+            OpcodeFD::I16X8_REPLACE_LANE => (2, false),
+            OpcodeFD::I32X4_REPLACE_LANE => (4, false),
+            OpcodeFD::I64X2_REPLACE_LANE => (8, false),
+            OpcodeFD::F32X4_REPLACE_LANE => (4, true),
+            OpcodeFD::F64X2_REPLACE_LANE => (8, true),
+            _ => return Err(unsupported_simd_opcode("replace_lane", opcode)),
+        };
+        // Read the scalar before writing `dst`: a float may be in that register.
+        let scalar_gp = if let MachineValue::Imm64(value) = scalar {
+            let gp = *self.gp_scratch.scoped_alloc();
+            self.materialize_u64(gp, value);
+            gp
+        } else if float {
+            let scalar_fp =
+                expect_scalar_fp_reg(self, scalar, "arm64 replace_lane needs an FP scalar")?;
+            let gp = *self.gp_scratch.scoped_alloc();
+            self.core.text.emit_u32(if lane_bytes == 4 {
+                enc::fmov_gp_from_s(gp, scalar_fp)
+            } else {
+                enc::fmov_gp_from_d(gp, scalar_fp)
+            });
+            gp
+        } else {
+            expect_scalar_gp_reg(self, scalar, "arm64 replace_lane needs a GP scalar")?
+        };
         if dst_fp != vector_fp {
             self.core
                 .text
                 .emit_u32(enc::orr_16b(dst_fp, vector_fp, vector_fp));
         }
-
-        match OpcodeFD::try_from(opcode)? {
-            OpcodeFD::I8X16_REPLACE_LANE => {
-                let scalar_gp = match scalar {
-                    MachineValue::Imm64(value) => {
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.materialize_u64(gp, value);
-                        gp
-                    }
-                    _ => expect_scalar_gp_reg(
-                        self,
-                        scalar,
-                        "arm64 i8x16.replace_lane needs a GP scalar",
-                    )?,
-                };
-                self.core
-                    .text
-                    .emit_u32(enc::ins_lane_from_gp(dst_fp, lane, scalar_gp, 1));
-                Ok(())
-            }
-            OpcodeFD::I16X8_REPLACE_LANE => {
-                let scalar_gp = match scalar {
-                    MachineValue::Imm64(value) => {
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.materialize_u64(gp, value);
-                        gp
-                    }
-                    _ => expect_scalar_gp_reg(
-                        self,
-                        scalar,
-                        "arm64 i16x8.replace_lane needs a GP scalar",
-                    )?,
-                };
-                self.core
-                    .text
-                    .emit_u32(enc::ins_lane_from_gp(dst_fp, lane, scalar_gp, 2));
-                Ok(())
-            }
-            OpcodeFD::I32X4_REPLACE_LANE => {
-                let scalar_gp = match scalar {
-                    MachineValue::Imm64(value) => {
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.materialize_u64(gp, value);
-                        gp
-                    }
-                    _ => expect_scalar_gp_reg(
-                        self,
-                        scalar,
-                        "arm64 i32x4.replace_lane needs a GP scalar",
-                    )?,
-                };
-                self.core
-                    .text
-                    .emit_u32(enc::ins_lane_from_gp(dst_fp, lane, scalar_gp, 4));
-                Ok(())
-            }
-            OpcodeFD::I64X2_REPLACE_LANE => {
-                let scalar_gp = match scalar {
-                    MachineValue::Imm64(value) => {
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.materialize_u64(gp, value);
-                        gp
-                    }
-                    _ => expect_scalar_gp_reg(
-                        self,
-                        scalar,
-                        "arm64 i64x2.replace_lane needs a GP scalar",
-                    )?,
-                };
-                self.core
-                    .text
-                    .emit_u32(enc::ins_lane_from_gp(dst_fp, lane, scalar_gp, 8));
-                Ok(())
-            }
-            OpcodeFD::F32X4_REPLACE_LANE => {
-                let scalar_gp = match scalar {
-                    MachineValue::Imm64(value) => {
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.materialize_u64(gp, value);
-                        gp
-                    }
-                    _ => {
-                        let scalar_fp = expect_scalar_fp_reg(
-                            self,
-                            scalar,
-                            "arm64 f32x4.replace_lane needs an FP scalar",
-                        )?;
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.core.text.emit_u32(enc::fmov_gp_from_s(gp, scalar_fp));
-                        gp
-                    }
-                };
-                self.core
-                    .text
-                    .emit_u32(enc::ins_lane_from_gp(dst_fp, lane, scalar_gp, 4));
-                Ok(())
-            }
-            OpcodeFD::F64X2_REPLACE_LANE => {
-                let scalar_gp = match scalar {
-                    MachineValue::Imm64(value) => {
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.materialize_u64(gp, value);
-                        gp
-                    }
-                    _ => {
-                        let scalar_fp = expect_scalar_fp_reg(
-                            self,
-                            scalar,
-                            "arm64 f64x2.replace_lane needs an FP scalar",
-                        )?;
-                        let gp = *self.gp_scratch.scoped_alloc();
-                        self.core.text.emit_u32(enc::fmov_gp_from_d(gp, scalar_fp));
-                        gp
-                    }
-                };
-                self.core
-                    .text
-                    .emit_u32(enc::ins_lane_from_gp(dst_fp, lane, scalar_gp, 8));
-                Ok(())
-            }
-            _ => Err(unsupported_simd_opcode("replace_lane", opcode)),
-        }
+        self.core
+            .text
+            .emit_u32(enc::ins_lane_from_gp(dst_fp, lane, scalar_gp, lane_bytes));
+        Ok(())
     }
 
     fn lower_simd_ternary_native(
