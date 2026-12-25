@@ -1526,6 +1526,13 @@ mod tests {
     use crate::vm::jit::machine::lower_context::BlockLowerContext;
 
     fn make_test_context(value_types: collections::Vec<ValueType>) -> BlockLowerContext<'static> {
+        make_test_context_ending_in(value_types, SsaTerminator::Return { results: None })
+    }
+
+    fn make_test_context_ending_in(
+        value_types: collections::Vec<ValueType>,
+        terminator: SsaTerminator,
+    ) -> BlockLowerContext<'static> {
         let program = Box::leak(Box::new(SsaProgram {
             cell_homes: (0..4u16)
                 .map(crate::vm::jit::middle::frame::FrameSlot)
@@ -1536,7 +1543,7 @@ mod tests {
                 params: collections::vec![],
                 ops: collections::vec![],
                 extra_args: collections::Vec::new(),
-                terminator: SsaTerminator::Return { results: None },
+                terminator,
             }],
             cell_types: collections::Vec::new(),
             result_types: collections::Vec::new(),
@@ -1633,6 +1640,49 @@ mod tests {
         assert_eq!(lower.try_value_regs(SsaValue(1)), Some((pair_lo, None)));
         let hi_index = lower.dynamic_index(pair_hi).expect("hi linear value");
         assert!(!lower.linear_value_occupied(hi_index));
+    }
+
+    /// Reads of one register parameter are all located in its register, so a
+    /// dead read must not donate it while another read is live.
+    #[test]
+    fn dead_value_keeps_a_register_that_a_live_value_shares() {
+        let (dead, live, result) = (SsaValue(0), SsaValue(1), SsaValue(2));
+        let context = |ty, result_ty| {
+            let use_live = SsaTerminator::BrTable {
+                index: live,
+                entries: collections::Vec::new(),
+            };
+            make_test_context_ending_in(collections::vec![ty, ty, result_ty], use_live)
+        };
+
+        let mut lower = context(ValueType::I32, ValueType::I32);
+        let word = MachineStorageType::GpWord;
+        let shared = lower.alloc_value_in_bank(dead, word).expect("scalar");
+        lower.push_value_location(live, shared, None);
+        let scalar = lower
+            .alloc_value_in_bank_reusing_dead_inputs(result, &[dead], word)
+            .expect("scalar from a scalar");
+        assert_ne!(scalar, shared);
+        assert_eq!(lower.try_value_regs(live), Some((shared, None)));
+
+        let mut lower = context(ValueType::I32, ValueType::I64);
+        let shared = lower.alloc_value_in_bank(dead, word).expect("scalar");
+        lower.push_value_location(live, shared, None);
+        let (lo, hi) = lower
+            .alloc_i64_value_pair_reusing_dead_inputs(result, &[dead])
+            .expect("pair from a scalar");
+        assert!(lo != shared && hi != shared);
+        assert_eq!(lower.try_value_regs(live), Some((shared, None)));
+
+        let mut lower = context(ValueType::I64, ValueType::I64);
+        let shared = lower.alloc_i64_value_pair(dead).expect("pair");
+        lower.push_value_location(live, shared.0, Some(shared.1));
+        // This register file has no room for a second pair, so ask directly.
+        let donated = lower
+            .try_reuse_pair_candidate(result, dead)
+            .expect("pair from a pair");
+        assert_eq!(donated, None);
+        assert_eq!(lower.try_value_regs(live), Some((shared.0, Some(shared.1))));
     }
 
     #[test]

@@ -892,6 +892,21 @@ impl<'a> BlockLowerContext<'a> {
             .any(|value| value.reg == reg || value.hi_reg == Some(reg))
     }
 
+    /// Whether another value lives in a register of `values[index]`.
+    ///
+    /// Every read of a register parameter is located in that parameter's
+    /// register, so when one read dies the register may still be in use.
+    fn shares_register(&self, index: usize) -> bool {
+        let ValueLocation { reg, hi_reg, .. } = self.values[index];
+        self.values.iter().enumerate().any(|(other, value)| {
+            other != index
+                && [Some(value.reg), value.hi_reg]
+                    .into_iter()
+                    .flatten()
+                    .any(|taken| taken == reg || Some(taken) == hi_reg)
+        })
+    }
+
     pub(super) fn remaining_use_count(&self, value: SsaValue) -> u32 {
         self.remaining_uses.count(value)
     }
@@ -1427,7 +1442,7 @@ impl<'a> BlockLowerContext<'a> {
             .position(|entry| entry.value == candidate && entry.hi_reg.is_some())
         {
             let lo = self.values[index].reg;
-            if !self.is_linear_value_reg(lo) {
+            if !self.is_linear_value_reg(lo) || self.shares_register(index) {
                 return Ok(None);
             }
             let hi = self.values[index]
@@ -1459,7 +1474,7 @@ impl<'a> BlockLowerContext<'a> {
             .position(|entry| entry.value == candidate && entry.hi_reg.is_none())
         {
             let lo = self.values[index].reg;
-            if self.is_fp_reg(lo) || !self.is_linear_value_reg(lo) {
+            if self.is_fp_reg(lo) || !self.is_linear_value_reg(lo) || self.shares_register(index) {
                 return Ok(None);
             }
             let Some(hi) = self.first_free_linear_value_reg(MachineStorageType::GpWord) else {
@@ -1490,7 +1505,7 @@ impl<'a> BlockLowerContext<'a> {
             let reg = self.values[index].reg;
             // Cannot reuse non-linear registers (e.g. cache registers from
             // source aliasing) — they belong to cached locals.
-            if !self.is_linear_value_reg(reg) {
+            if !self.is_linear_value_reg(reg) || self.shares_register(index) {
                 return Ok(None);
             }
             if let Some(hi_reg) = self.values[index].hi_reg {
