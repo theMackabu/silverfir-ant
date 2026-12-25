@@ -5,11 +5,11 @@ use crate::vm::jit::backend::BackendConfig;
 use super::machine_ir::is_fp_reg;
 #[cfg(any(debug_assertions, test))]
 use super::machine_ir::{
-    is_dynamic_reg, is_gp_reg, MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBlock,
-    MachineCallArgs, MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineCompareKind,
-    MachineConstId, MachineEdge, MachineFloatWidth, MachineFuncId, MachineInst, MachineReg,
-    MachineRegOwner, MachineResultDst, MachineResultSrc, MachineReturnValue, MachineSign,
-    MachineTrapKind, MachineValue, MACHINE_FP_REG,
+    is_dynamic_reg, is_gp_reg, is_preserved_dynamic_reg, MachineAddr, MachineArgSrc,
+    MachineArgSrcPair, MachineBlock, MachineCallArgs, MachineCallLaneArg, MachineCallResults,
+    MachineCallTarget, MachineCompareKind, MachineConstId, MachineEdge, MachineFloatWidth,
+    MachineFuncId, MachineInst, MachineReg, MachineRegOwner, MachineResultDst, MachineResultSrc,
+    MachineReturnValue, MachineSign, MachineTrapKind, MachineValue, MACHINE_FP_REG,
 };
 use super::machine_ir::{
     MachineBlockId, MachineBlockParam, MachineBranchCond, MachineConvertOp, MachineInstKind,
@@ -94,7 +94,7 @@ impl MachineProgram {
             self.validate_term(&block.terminator, index, config)?;
         }
 
-        self.validate_call_success_edges()
+        self.validate_call_success_edges(config)
     }
 
     #[cfg(not(any(debug_assertions, test)))]
@@ -104,12 +104,19 @@ impl MachineProgram {
     }
 
     /// Backends emit no moves on a call's success edge, so every argument must
-    /// already be in the register of its parameter. Peephole passes rewrite
-    /// edges, so this is also checked after them.
+    /// already be in the register of its parameter, and that register must
+    /// survive the call: it holds a result or the callee preserves it.
+    /// Peephole passes rewrite edges, so this is also checked after them.
     #[cfg(any(debug_assertions, test))]
-    pub(crate) fn validate_call_success_edges(&self) -> Result<(), WasmError> {
+    pub(crate) fn validate_call_success_edges(
+        &self,
+        config: BackendConfig,
+    ) -> Result<(), WasmError> {
         for block in &self.blocks {
-            let MachineTerminator::Call { success, .. } = &block.terminator else {
+            let MachineTerminator::Call {
+                results, success, ..
+            } = &block.terminator
+            else {
                 continue;
             };
             let params = &self.blocks[success.target.as_usize()].params;
@@ -121,6 +128,15 @@ impl MachineProgram {
             if !in_place {
                 return Err(WasmError::internal(
                     "machine call success edge needs a register move",
+                ));
+            }
+            let survive = params.iter().all(|param| {
+                helpers::call_results_define_reg(results, param.reg)
+                    || is_preserved_dynamic_reg(param.reg, config)
+            });
+            if !survive {
+                return Err(WasmError::internal(
+                    "machine call success edge reads a register the call clobbers",
                 ));
             }
         }

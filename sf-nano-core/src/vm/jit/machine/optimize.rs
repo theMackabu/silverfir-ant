@@ -20,8 +20,8 @@ pub(crate) fn optimize_function(
     #[cfg(any(debug_assertions, test))]
     function
         .program
-        .validate_call_success_edges()
-        .expect("a peephole pass moved a value on a call's success edge");
+        .validate_call_success_edges(config)
+        .expect("a peephole pass broke a call's success edge");
     // Derive ABI metadata once from final MachineIR. Peepholes may add or
     // remove definitions, so a pre-optimization scan would be both stale and
     // redundant.

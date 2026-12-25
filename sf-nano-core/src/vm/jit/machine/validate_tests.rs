@@ -7,8 +7,8 @@ use crate::vm::jit::machine::machine_ir::{
     MachineCompareKind, MachineConstData, MachineConstId, MachineEdge, MachineFuncId,
     MachineFunction, MachineInst, MachineInstKind, MachineIntBinaryOp, MachineIntWidth,
     MachineLoadExtension, MachineMemWidth, MachineModule, MachineProgram, MachineReg,
-    MachineRegOwner, MachineResultSrc, MachineReturnValue, MachineSign, MachineStorageType,
-    MachineTerminator, MachineTrapKind, MachineValue, MACHINE_FP_REG,
+    MachineRegOwner, MachineResultDst, MachineResultSrc, MachineReturnValue, MachineSign,
+    MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue, MACHINE_FP_REG,
 };
 use crate::vm::jit::middle::frame::FrameSlot;
 
@@ -318,8 +318,10 @@ fn rejects_out_of_range_helper_metadata() {
 }
 
 #[test]
-fn rejects_a_call_that_moves_a_value_on_its_success_edge() {
-    let program = |arg| MachineProgram {
+fn rejects_a_call_whose_success_edge_moves_or_loses_a_value() {
+    // Registers 5 and up survive a call.
+    let config = BackendConfig::with_volatility(8, 1, 1, 1, 0, 0, 1, 0, false, 3);
+    let program = |results, param, arg| MachineProgram {
         entry: MachineBlockId(0),
         fp_reg_init_widths: collections::vec![],
         blocks: collections::vec![
@@ -331,7 +333,7 @@ fn rejects_a_call_that_moves_a_value_on_its_success_edge() {
                     target: MachineCallTarget::Direct(MachineFuncId(0)),
                     frame_delta: 0,
                     args: MachineCallArgs::default(),
-                    results: MachineCallResults::None,
+                    results,
                     success: MachineEdge {
                         target: MachineBlockId(1),
                         args: collections::vec![arg],
@@ -340,14 +342,29 @@ fn rejects_a_call_that_moves_a_value_on_its_success_edge() {
             },
             MachineBlock {
                 id: MachineBlockId(1),
-                params: collections::vec![MachineBlockParam::gp_word(MachineReg(4))],
+                params: collections::vec![MachineBlockParam::gp_word(MachineReg(param))],
                 ops: collections::Vec::new(),
                 terminator: MachineTerminator::Return,
             },
         ],
     };
-    let check = |arg| program(arg).validate_call_success_edges();
-    assert!(check(MachineValue::Reg(MachineReg(4))).is_ok());
-    assert!(check(MachineValue::Reg(MachineReg(5))).is_err());
-    assert!(check(MachineValue::Imm64(0)).is_err());
+    let check = |results, param, arg| {
+        program(results, param, arg)
+            .validate_call_success_edges(config)
+            .is_ok()
+    };
+    let none = MachineCallResults::None;
+    let result = MachineCallResults::ScalarGp {
+        dst: MachineResultDst::Reg(MachineReg(4)),
+        ty: MachineStorageType::GpWord,
+    };
+    let reg = |index| MachineValue::Reg(MachineReg(index));
+    assert!(check(none.clone(), 5, reg(5)));
+    assert!(!check(none.clone(), 5, reg(6)), "moves a value");
+    assert!(
+        !check(none.clone(), 5, MachineValue::Imm64(0)),
+        "moves a value"
+    );
+    assert!(!check(none, 4, reg(4)), "register clobbered by the call");
+    assert!(check(result, 4, reg(4)));
 }
