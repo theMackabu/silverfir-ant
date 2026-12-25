@@ -161,7 +161,8 @@ pub(crate) fn eval(
                 .error
                 .take()
                 .or_else(|| {
-                    core::mem::take(&mut ctx.pending_escape).into_error(access.id().world())
+                    let escape = core::mem::take(&mut ctx.pending_escape);
+                    escape.into_error(ctx.store()?)
                 })
                 .unwrap_or_else(|| {
                     WasmError::internal("native root entry failed without setting an error")

@@ -63,17 +63,19 @@ pub(crate) enum PendingEscape {
 
 impl PendingEscape {
     #[inline]
-    pub(crate) fn into_error(self, world: usize) -> Option<WasmError> {
-        match self {
-            Self::None => None,
-            Self::Throw { exn, tag } => Some(WasmError {
-                repr: crate::error::ErrorRepr::Exception {
-                    exn: crate::RefValue::from_vm(exn, world),
-                    tag,
-                    module_tag_name: None,
-                },
-            }),
-        }
+    pub(crate) fn into_error(self, store: &JitInstance) -> Option<WasmError> {
+        let Self::Throw { exn, tag } = self else {
+            return None;
+        };
+        store.keep_exn(exn);
+        let world = store.instance_backref().self_id().world();
+        Some(WasmError {
+            repr: crate::error::ErrorRepr::Exception {
+                exn: crate::RefValue::from_vm(exn, world),
+                tag,
+                module_tag_name: None,
+            },
+        })
     }
 }
 

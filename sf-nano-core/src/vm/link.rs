@@ -577,6 +577,9 @@ impl Drop for InstanceLease {
 pub(crate) struct ExnInstance {
     pub(crate) tag: TagIdentity,
     pub(crate) fields: collections::Vec<Value>,
+    /// Whether anybody was ever given a reference to it. Until then only the
+    /// throw knows it, and it can go once it is caught.
+    referenced: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1118,10 +1121,37 @@ pub(crate) fn alloc_exn_in(
     let idx = {
         let mut registry = refs.borrow_mut();
         let idx = registry.len();
-        registry.push(RefRegistryEntry::Exn(Rc::new(ExnInstance { tag, fields })));
+        registry.push(RefRegistryEntry::Exn(Rc::new(ExnInstance {
+            tag,
+            fields,
+            referenced: Cell::new(false),
+        })));
         idx
     };
     RefValue::from_pool_index(idx)
+}
+
+/// Call this before a reference to an exception goes to a guest or the host.
+/// The exception then stays as long as its world: a reference can be stored
+/// anywhere, by the host too, and nobody counts them.
+pub(crate) fn keep_exn_in(refs: &SharedRefRegistry, handle: RefValue) {
+    let registry = refs.borrow();
+    let entry = handle.pooled_index().and_then(|idx| registry.get(idx));
+    if let Some(exn) = entry.and_then(RefRegistryEntry::exn) {
+        exn.referenced.set(true);
+    }
+}
+
+/// Drop an exception that was caught, unless there may be a reference to it.
+pub(crate) fn drop_caught_exn_in(refs: &SharedRefRegistry, handle: RefValue) {
+    let mut registry = refs.borrow_mut();
+    // Nothing is registered between a throw and its catch, so this is the last
+    // entry, and removing it does not move another one.
+    let is_last = handle.pooled_index() == registry.len().checked_sub(1);
+    let last = registry.last().and_then(RefRegistryEntry::exn);
+    if is_last && last.is_some_and(|exn| !exn.referenced.get()) {
+        registry.pop();
+    }
 }
 
 #[derive(Clone)]
@@ -1148,6 +1178,16 @@ impl LinkArenas {
     #[cfg(sf_interp)]
     pub(crate) fn alloc_exn(&self, tag: TagIdentity, fields: collections::Vec<Value>) -> RefValue {
         alloc_exn_in(&self.refs, tag, fields)
+    }
+
+    #[cfg(sf_interp)]
+    pub(crate) fn keep_exn(&self, handle: RefValue) {
+        keep_exn_in(&self.refs, handle);
+    }
+
+    #[cfg(sf_interp)]
+    pub(crate) fn drop_caught_exn(&self, handle: RefValue) {
+        drop_caught_exn_in(&self.refs, handle);
     }
 
     pub(crate) fn resolve_exn(&self, handle: RefValue) -> Option<Rc<ExnInstance>> {

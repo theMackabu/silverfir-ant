@@ -2353,7 +2353,9 @@ impl InterpInstance {
     }
 
     #[inline]
-    fn uncaught_exception(pending: PendingException, world: usize) -> WasmError {
+    fn uncaught_exception(&self, pending: PendingException) -> WasmError {
+        self.link_registry.keep_exn(pending.exn);
+        let world = self.instance_backref().self_id().world();
         WasmError {
             repr: crate::error::ErrorRepr::Exception {
                 exn: crate::RefValue::from_vm(pending.exn, world),
@@ -2529,10 +2531,8 @@ impl InterpInstance {
                 Err(error) => {
                     let pending = access
                         .with_instance_mut(|instance| instance.pending_from_error(error))??;
-                    return Err(Self::uncaught_exception(
-                        pending,
-                        access.with_instance(|inst| inst.instance_backref().self_id().world())?,
-                    ));
+                    let uncaught = |instance: &InterpInstance| instance.uncaught_exception(pending);
+                    return Err(access.with_instance(uncaught)?);
                 }
             }
             results.copy_from_slice(&frame[..results.len()]);
@@ -2917,7 +2917,10 @@ impl InterpInstance {
             }
         }
         if handler.forwards_exn {
+            self.link_registry.keep_exn(pending.exn);
             target[payload_arity] = ref_to_machine_raw(pending.exn, SLOT_GP_UNIT_BYTES);
+        } else {
+            self.link_registry.drop_caught_exn(pending.exn);
         }
 
         act.pc = handler.target as usize;
@@ -2949,10 +2952,7 @@ impl InterpInstance {
             }
 
             let Some(parent) = saved.pop() else {
-                return Err(Self::uncaught_exception(
-                    pending,
-                    self.instance_backref().self_id().world(),
-                ));
+                return Err(self.uncaught_exception(pending));
             };
             ctx.ret_cursor = parent.ret_cursor;
             *act = parent.activation;

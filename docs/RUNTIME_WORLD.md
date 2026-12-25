@@ -1665,12 +1665,12 @@ one clause about the escapable-set filter, which is wrong:
   (`alloc_exn_in`, `link.rs:184-196`, reached from `ops.rs:143`, `:177`,
   `exec.rs:1646-1647`, `:1694-1695`) and one per escaping GC object with no
   dedup (`register_gc_ref`, `store.rs:273-285`; `register_i31` at least
-  linear-scans first). Nothing reclaims either — exception entries need no
-  teardown precisely because their `Rc` owns the object (`store.rs:315-317`),
-  which is why they accumulate. The real bound is total such allocations over
-  the world's lifetime. A long-running embedder throwing in a loop consumes
-  the space monotonically. The world inherits this property; it neither
-  creates nor worsens it.
+  linear-scans first). An exception goes when it is caught and nobody was ever
+  given a reference to it (`drop_caught_exn_in`). Nothing reclaims the others:
+  one caught by `catch_ref` or `catch_all_ref`, or one that has left an
+  instance. The real bound is total such allocations over the world's
+  lifetime. The world inherits this property; it neither creates nor worsens
+  it.
 
 At the pooled ceiling the behavior is **silent aliasing, not a trap**:
 `from_pool_index` masks with `host_payload_mask()` (`value.rs:95-97`), which

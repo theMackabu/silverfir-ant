@@ -612,3 +612,119 @@ fn a_local_the_throw_kept_from_being_set_is_zero() {
     );
     check(&source, &[], &[Value::I32(0)]);
 }
+
+/// A caught exception goes at once if nobody has a reference to it. Its payload
+/// does not, and neither does an exception that is caught again without asking
+/// for the reference while a global, an outer handler or the host has one.
+#[test]
+fn a_catch_drops_nothing_that_is_still_in_use() {
+    let source = r#"(module
+        (type $v (func (result i32)))
+        (tag $e (param i32 funcref externref))
+        (table $slot 1 funcref)
+        (global $kept (mut exnref) (ref.null exn))
+        (func $answer (type $v) (i32.const 42))
+        (elem declare func $answer)
+        (func $throw (param i32 externref) (loop (br_if 0 (i32.const 0)))
+            (throw $e (local.get 0) (ref.func $answer) (local.get 1)))
+        (func $again (param exnref) (loop (br_if 0 (i32.const 0))) (throw_ref (local.get 0)))
+        ;; Many more exceptions, which would take a place that was given up.
+        (func $others (local $n i32)
+            (loop $next
+                (block $h (try_table (catch_all $h) (call $throw (i32.const -1) (ref.null extern))))
+                (br_if $next (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1)))
+                    (i32.const 20)))))
+        (func (export "payload") (param $x externref) (result i32 externref)
+            (local $n i32) (local $f funcref) (local $r externref)
+            (block $h (result i32 funcref externref)
+                (try_table (catch $e $h) (call $throw (i32.const 5) (local.get $x))) unreachable)
+            (local.set $r) (local.set $f) (local.set $n)
+            (call $others)
+            (table.set $slot (i32.const 0) (local.get $f))
+            (i32.add (local.get $n) (call_indirect (type $v) (i32.const 0)))
+            (local.get $r))
+        (func (export "nested") (param $x externref) (result i32 externref)
+            (local $n i32) (local $r externref) (local $exn exnref)
+            (block $outer (result i32 funcref externref)
+                (try_table (catch $e $outer)
+                    (block $inner (result i32 funcref externref exnref)
+                        (try_table (catch_ref $e $inner)
+                            (call $throw (i32.const 6) (local.get $x)))
+                        unreachable)
+                    (local.set $exn) drop drop drop
+                    (block $here (try_table (catch_all $here) (call $again (local.get $exn))))
+                    (call $others)
+                    (throw_ref (local.get $exn)))
+                unreachable)
+            (local.set $r) drop (local.set $n)
+            (call $others)
+            (block $last (result i32 funcref externref)
+                (try_table (catch $e $last) (call $again (local.get $exn))) unreachable)
+            (local.set $r) drop (i32.add (local.get $n))
+            (local.get $r))
+        (func (export "local") (param $x externref) (result i32 externref)
+            (local $n i32) (local $r externref) (local $exn exnref)
+            (block $h (result i32 funcref externref exnref)
+                (try_table (catch_ref $e $h)
+                    (throw $e (i32.const 9) (ref.null func) (local.get $x)))
+                unreachable)
+            (local.set $exn) drop drop drop
+            (block $here (try_table (catch_all $here) (call $again (local.get $exn))))
+            (call $others)
+            (block $last (result i32 funcref externref)
+                (try_table (catch $e $last) (call $again (local.get $exn))) unreachable)
+            (local.set $r) drop (local.get $r))
+        (func (export "keep") (param $x externref)
+            (block $h (result exnref)
+                (try_table (catch_all_ref $h) (call $throw (i32.const 7) (local.get $x))) unreachable)
+            (global.set $kept))
+        (func (export "use") (result i32 externref) (local $n i32) (local $r externref)
+            (call $others)
+            (block $h (result i32 funcref externref)
+                (try_table (catch $e $h) (call $again (global.get $kept))) unreachable)
+            (local.set $r) drop (local.set $n)
+            (call $others)
+            (local.get $n) (local.get $r))
+        (func (export "escape") (param $x externref) (call $throw (i32.const 8) (local.get $x)))
+        (func (export "catch") (param exnref)
+            (block $h (try_table (catch_all $h) (call $again (local.get 0)))) (call $others)))"#;
+    let host = |label| Value::Ref(RefValue::externref(label), RefType::externref());
+    for &tier in Tier::ALL {
+        let mut instance = instance(tier, source, &[]);
+        let mut call = |name: &str, args: &[Value]| instance.invoke(name, args).expect(name);
+        assert_eq!(
+            call("payload", &[host(3)]),
+            [Value::I32(47), host(3)],
+            "{tier:?}"
+        );
+        assert_eq!(
+            call("nested", &[host(4)]),
+            [Value::I32(12), host(4)],
+            "{tier:?}"
+        );
+        assert_eq!(
+            call("local", &[host(7)]),
+            [Value::I32(9), host(7)],
+            "{tier:?}"
+        );
+        call("keep", &[host(5)]);
+        for _ in 0..3 {
+            assert_eq!(call("use", &[]), [Value::I32(7), host(5)], "{tier:?}");
+        }
+        // The host still has the exception after the guest has caught it.
+        let error = instance.invoke("escape", &[host(6)]).expect_err("uncaught");
+        let exception = error.exception().expect("an exception");
+        let reference = Value::Ref(exception, RefType::exnref());
+        for _ in 0..2 {
+            instance
+                .invoke("catch", &[reference.clone()])
+                .expect("caught");
+            let fields = instance.exception_fields(exception).expect("its payload");
+            assert_eq!(
+                (&fields[0], &fields[2]),
+                (&Value::I32(8), &host(6)),
+                "{tier:?}"
+            );
+        }
+    }
+}

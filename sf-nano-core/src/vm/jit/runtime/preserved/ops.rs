@@ -170,6 +170,7 @@ pub(super) fn do_eh_alloc_exn_ref(
     )?;
 
     let handle = store.alloc_exn(tag_inst.handle, fields);
+    store.keep_exn(handle);
     Ok(ref_to_machine(handle))
 }
 
@@ -274,7 +275,10 @@ pub(in crate::vm::jit::runtime) fn take_exception(
         write_exn_payload_fields(frame, payload, tag_ty.params(), &fields.fields, store)?;
     }
     if reference.slots != 0 {
+        current_store(ctx)?.keep_exn(exn);
         unsafe { frame_write(frame, reference.base_slot, ref_to_machine(exn)) };
+    } else {
+        current_store(ctx)?.drop_caught_exn(exn);
     }
     ctx.pending_escape = PendingEscape::None;
     Ok(true)

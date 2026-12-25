@@ -25,8 +25,8 @@ use crate::vm::jit::runtime::dispatch_view::SelfAbsoluteFunctionRange;
 #[cfg(sf_has_simd)]
 use crate::vm::link::SharedSimdRegistry;
 use crate::vm::link::{
-    alloc_exn_in, FuncEntry, InstanceBackref, RefRegistryEntry, SharedFunctionRegistry,
-    SharedRefRegistry,
+    alloc_exn_in, drop_caught_exn_in, keep_exn_in, FuncEntry, InstanceBackref, RefRegistryEntry,
+    SharedFunctionRegistry, SharedRefRegistry,
 };
 use crate::vm::tag::TagIdentity;
 use crate::vm::value::{RefValue, Value, FUNCADDR_TOP};
@@ -213,6 +213,14 @@ impl JitInstance {
         fields: collections::Vec<Value>,
     ) -> RefValue {
         alloc_exn_in(&self.ref_registry, tag, fields)
+    }
+
+    pub(crate) fn keep_exn(&self, handle: RefValue) {
+        keep_exn_in(&self.ref_registry, handle);
+    }
+
+    pub(crate) fn drop_caught_exn(&self, handle: RefValue) {
+        drop_caught_exn_in(&self.ref_registry, handle);
     }
 
     /// The tag of the exception object `handle` names, if it names one.
