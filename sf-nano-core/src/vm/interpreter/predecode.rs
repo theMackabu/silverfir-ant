@@ -1894,7 +1894,12 @@ impl<'m, 'code> Predecoder<'m, 'code> {
     /// Send the result of a producer instruction to another slot. The upper
     /// half of the field belongs to the instruction: `table.grow` keeps its
     /// table there and `select` its condition.
+    ///
+    /// Not for `MovPair`: it has a destination in each half, and which one
+    /// belongs to a value depends on the copy that made it. `local_set`
+    /// refuses to come here with one.
     fn patch_dst(&mut self, def: u32, slot: u64) {
+        debug_assert_ne!(self.code[def as usize].op, Op::MovPair);
         self.edit_instr(def, |instr| instr.c = (instr.c & !DST_MASK) | slot);
     }
 
