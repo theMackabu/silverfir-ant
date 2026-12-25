@@ -42,6 +42,12 @@ const ERRNO_PERM: i32 = 63;
 const ERRNO_SPIPE: i32 = 70;
 const ERRNO_NOTCAPABLE: i32 = 76;
 
+// Flags of the two set_times calls: a value given, or the present time.
+const SET_ATIM: u32 = 1 << 0;
+const SET_ATIM_NOW: u32 = 1 << 1;
+const SET_MTIM: u32 = 1 << 2;
+const SET_MTIM_NOW: u32 = 1 << 3;
+
 // ---------------------------------------------------------------------------
 // WASI rights constants
 // ---------------------------------------------------------------------------
@@ -335,6 +341,22 @@ fn validate_path_bytes(bytes: &[u8]) -> Result<String, i32> {
 #[inline]
 fn ns_to_system_time(ns: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_nanos(ns)
+}
+
+/// The times a program asks to change. The others stay as they are.
+fn requested_times(fst_flags: u32, atim: u64, mtim: u64) -> FileTimes {
+    let mut times = FileTimes::new();
+    if fst_flags & SET_ATIM_NOW != 0 {
+        times = times.set_accessed(SystemTime::now());
+    } else if fst_flags & SET_ATIM != 0 {
+        times = times.set_accessed(ns_to_system_time(atim));
+    }
+    if fst_flags & SET_MTIM_NOW != 0 {
+        times = times.set_modified(SystemTime::now());
+    } else if fst_flags & SET_MTIM != 0 {
+        times = times.set_modified(ns_to_system_time(mtim));
+    }
+    times
 }
 
 fn realtime_ns() -> u64 {
@@ -2156,11 +2178,6 @@ impl WasiCtx {
         args: &[Value],
         results: &mut [Value],
     ) -> Result<(), WasmError> {
-        const SET_ATIM: u32 = 1 << 0;
-        const SET_ATIM_NOW: u32 = 1 << 1;
-        const SET_MTIM: u32 = 1 << 2;
-        const SET_MTIM_NOW: u32 = 1 << 3;
-
         let fd = as_i32(&args[0])?;
         let atim = as_i64(&args[1])? as u64;
         let mtim = as_i64(&args[2])? as u64;
@@ -2184,17 +2201,7 @@ impl WasiCtx {
                 if (*rights_base & RIGHT_FD_FILESTAT_SET_TIMES) == 0 {
                     return ERRNO_NOTCAPABLE;
                 }
-                let mut times = FileTimes::new();
-                if fst_flags & SET_ATIM_NOW != 0 {
-                    times = times.set_accessed(SystemTime::now());
-                } else if fst_flags & SET_ATIM != 0 {
-                    times = times.set_accessed(ns_to_system_time(atim));
-                }
-                if fst_flags & SET_MTIM_NOW != 0 {
-                    times = times.set_modified(SystemTime::now());
-                } else if fst_flags & SET_MTIM != 0 {
-                    times = times.set_modified(ns_to_system_time(mtim));
-                }
+                let times = requested_times(fst_flags, atim, mtim);
                 if file.set_times(times).is_ok() {
                     ERRNO_SUCCESS
                 } else {
@@ -2756,11 +2763,6 @@ impl WasiCtx {
         args: &[Value],
         results: &mut [Value],
     ) -> Result<(), WasmError> {
-        const SET_ATIM: u32 = 1 << 0;
-        const SET_ATIM_NOW: u32 = 1 << 1;
-        const SET_MTIM: u32 = 1 << 2;
-        const SET_MTIM_NOW: u32 = 1 << 3;
-
         let fd = as_i32(&args[0])?;
         let flags = as_i32(&args[1])? as u32;
         let path_ptr = as_i32(&args[2])? as u32;
@@ -2807,19 +2809,7 @@ impl WasiCtx {
             return Ok(());
         }
 
-        let accessed = if fst_flags & SET_ATIM != 0 {
-            ns_to_system_time(atim)
-        } else {
-            SystemTime::now()
-        };
-        let modified = if fst_flags & SET_MTIM != 0 {
-            ns_to_system_time(mtim)
-        } else {
-            SystemTime::now()
-        };
-        let times = FileTimes::new()
-            .set_accessed(accessed)
-            .set_modified(modified);
+        let times = requested_times(fst_flags, atim, mtim);
         let result = if (flags & 1) != 0 {
             std::fs::set_times(&host_path, times)
         } else {
