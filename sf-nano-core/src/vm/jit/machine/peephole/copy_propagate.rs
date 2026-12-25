@@ -13,7 +13,7 @@ use crate::vm::jit::machine::machine_ir::{
     self, MachineAddr, MachineArgSrc, MachineBlock, MachineBranchCond, MachineCallArgs,
     MachineCallLaneArg, MachineCallTarget, MachineConvertOp, MachineEdge, MachineInst,
     MachineInstKind, MachineMemWidth, MachineReg, MachineRegOwner, MachineResultSrc,
-    MachineReturnValue, MachineTerminator, MachineValue,
+    MachineReturnValue, MachineStorageType, MachineTerminator, MachineValue,
 };
 use crate::vm::jit::machine::ownership::DynamicOwnershipTracker;
 
@@ -604,10 +604,20 @@ fn rewrite_float_alias_sources(kind: &mut MachineInstKind, aliases: &[Alias]) {
             rewrite_value(lhs, aliases);
             rewrite_value(rhs, aliases);
         }
-        MachineInstKind::Store { width, src, .. }
-            if matches!(width, MachineMemWidth::U32 | MachineMemWidth::U64) =>
-        {
-            rewrite_value(src, aliases);
+        MachineInstKind::Store {
+            ty,
+            width: width @ (MachineMemWidth::U32 | MachineMemWidth::U64),
+            src: MachineValue::Reg(src),
+            ..
+        } => {
+            let source = resolve_alias(*src, aliases);
+            if source != *src {
+                *src = source;
+                *ty = match width {
+                    MachineMemWidth::U32 => MachineStorageType::Fp32,
+                    _ => MachineStorageType::Fp64,
+                };
+            }
         }
         MachineInstKind::Convert { op, src, .. } if convert_src_accepts_fp(*op) => {
             rewrite_value(src, aliases);
@@ -681,4 +691,54 @@ fn resolve_alias(reg: MachineReg, aliases: &[Alias]) -> MachineReg {
 
 fn kill_alias(aliases: &mut collections::Vec<Alias>, reg: MachineReg) {
     aliases.retain(|(copy, source)| *copy != reg && *source != reg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::jit::machine::machine_ir::{MachineBlockId, MachineBlockParam, MACHINE_FP_REG};
+
+    #[test]
+    fn store_of_reinterpreted_float_bits_becomes_a_float_store() {
+        let config = BackendConfig::with_volatility(8, 2, 0, 1, 2, 0, 1, 1, false, 3);
+        let (bits, float) = (MachineReg(4), MachineReg(config.first_fp_reg()));
+        for (width, ty) in [
+            (MachineMemWidth::U32, MachineStorageType::Fp32),
+            (MachineMemWidth::U64, MachineStorageType::Fp64),
+        ] {
+            let addr = MachineAddr {
+                base: MACHINE_FP_REG,
+                offset: 8,
+            };
+            let store = |ty, src| MachineInst {
+                kind: MachineInstKind::Store {
+                    ty,
+                    addr,
+                    width,
+                    src: MachineValue::Reg(src),
+                },
+            };
+            let reinterpret = MachineInst {
+                kind: MachineInstKind::Move {
+                    owner: MachineRegOwner::LinearValue,
+                    ty: MachineStorageType::GpWord,
+                    dst: bits,
+                    src: MachineValue::Reg(float),
+                },
+            };
+            let mut block = MachineBlock {
+                id: MachineBlockId(0),
+                params: collections::vec![MachineBlockParam {
+                    reg: float,
+                    ty,
+                    owner: MachineRegOwner::LinearValue,
+                }],
+                ops: collections::vec![reinterpret, store(MachineStorageType::GpWord, bits)],
+                terminator: MachineTerminator::Return,
+            };
+            let mut scratch = CopyPropagateScratch::new(config.total_reg_count() as usize);
+            copy_propagate(&mut block, config, &mut scratch);
+            assert_eq!(block.ops.last(), Some(&store(ty, float)));
+        }
+    }
 }

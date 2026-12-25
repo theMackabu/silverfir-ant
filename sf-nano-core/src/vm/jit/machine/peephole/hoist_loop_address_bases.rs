@@ -15,10 +15,10 @@ use crate::vm::jit::machine::block_lists::BlockLists;
 use crate::vm::{
     jit::backend::BackendConfig,
     jit::machine::machine_ir::{
-        MachineAddr, MachineBlock, MachineBlockParam, MachineConvertOp, MachineIndexExtend,
-        MachineInst, MachineInstKind, MachineIntBinaryOp, MachineIntWidth, MachineMemWidth,
-        MachineProgram, MachineReg, MachineRegOwner, MachineStorageType, MachineTerminator,
-        MachineValue, MACHINE_FIXED_REG_COUNT, MACHINE_MEM0_BASE_REG,
+        is_fp_reg, MachineAddr, MachineBlock, MachineBlockParam, MachineConvertOp,
+        MachineIndexExtend, MachineInst, MachineInstKind, MachineIntBinaryOp, MachineIntWidth,
+        MachineMemWidth, MachineProgram, MachineReg, MachineRegOwner, MachineStorageType,
+        MachineTerminator, MachineValue, MACHINE_FIXED_REG_COUNT, MACHINE_MEM0_BASE_REG,
     },
 };
 
@@ -224,7 +224,7 @@ fn try_hoist_one_base(
             owner: MachineRegOwner::LinearValue,
         });
         for inst in &mut block.ops {
-            rewrite_access(&mut inst.kind, index, spare, &block.params);
+            rewrite_access(&mut inst.kind, index, spare, &block.params, config);
         }
     }
 
@@ -255,6 +255,7 @@ fn rewrite_access(
     index: MachineReg,
     native_base: MachineReg,
     params: &[MachineBlockParam],
+    config: BackendConfig,
 ) {
     let replacement = match *kind {
         MachineInstKind::IndexedLoad {
@@ -273,7 +274,7 @@ fn rewrite_access(
                 .unwrap_or(MachineRegOwner::LinearValue);
             Some(MachineInstKind::Load {
                 owner,
-                ty: storage_type(width),
+                ty: storage_type(MachineValue::Reg(dst), width, config),
                 dst,
                 addr: MachineAddr {
                     base: native_base,
@@ -291,7 +292,7 @@ fn rewrite_access(
             width,
             src,
         } if access_index == index => Some(MachineInstKind::Store {
-            ty: storage_type(width),
+            ty: storage_type(src, width, config),
             addr: MachineAddr {
                 base: native_base,
                 offset,
@@ -306,12 +307,18 @@ fn rewrite_access(
     }
 }
 
-fn storage_type(width: MachineMemWidth) -> MachineStorageType {
-    match width {
-        MachineMemWidth::U64 => MachineStorageType::GpI64,
-        MachineMemWidth::U8 | MachineMemWidth::U16 | MachineMemWidth::U32 => {
-            MachineStorageType::GpWord
-        }
+/// The type of a memory access that moves `value`.
+fn storage_type(
+    value: MachineValue,
+    width: MachineMemWidth,
+    config: BackendConfig,
+) -> MachineStorageType {
+    let is_fp = matches!(value, MachineValue::Reg(reg) if is_fp_reg(reg, config));
+    match (width, is_fp) {
+        (MachineMemWidth::U64, true) => MachineStorageType::Fp64,
+        (_, true) => MachineStorageType::Fp32,
+        (MachineMemWidth::U64, false) => MachineStorageType::GpI64,
+        (_, false) => MachineStorageType::GpWord,
     }
 }
 
@@ -454,6 +461,49 @@ mod tests {
             panic!("expected loop backedge");
         };
         assert_eq!(backedge.args.last(), Some(&MachineValue::Reg(spare)));
+    }
+
+    #[test]
+    fn rewritten_float_accesses_stay_floats() {
+        let config = BackendConfig::with_volatility(8, 6, 0, 2, 2, 0, 4, 0, false, 3);
+        let (index, float) = (MachineReg(5), MachineReg(config.first_fp_reg()));
+        let mut program = loop_program();
+        let mut load = indexed_load(float.0, index, 8);
+        if let MachineInstKind::IndexedLoad { width, .. } = &mut load.kind {
+            *width = MachineMemWidth::U64;
+        }
+        let store = MachineInst {
+            kind: MachineInstKind::IndexedStore {
+                base: MACHINE_MEM0_BASE_REG,
+                index,
+                index_extend: MachineIndexExtend::ZeroExtend32,
+                offset: 16,
+                width: MachineMemWidth::U32,
+                src: MachineValue::Reg(float),
+            },
+        };
+        program.blocks[2].ops = collections::vec![load, store];
+        let loop_graph = analyze_loop_graph(&program.blocks, program.entry);
+
+        hoist_loop_address_bases(&mut program, config, &loop_graph);
+
+        assert!(matches!(
+            program.blocks[2].ops[..],
+            [
+                MachineInst {
+                    kind: MachineInstKind::Load {
+                        ty: MachineStorageType::Fp64,
+                        ..
+                    },
+                },
+                MachineInst {
+                    kind: MachineInstKind::Store {
+                        ty: MachineStorageType::Fp32,
+                        ..
+                    },
+                },
+            ]
+        ));
     }
 
     #[test]
