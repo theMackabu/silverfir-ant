@@ -1074,15 +1074,20 @@ impl WasiCtx {
                 // We read all remaining stdin data into a static buffer on first call,
                 // then serve subsequent reads from the buffer.
                 use std::sync::Mutex;
-                static STDIN_BUF: Mutex<Option<(Vec<u8>, usize)>> = Mutex::new(None);
+                // The data, what of it was read, and whether an error ended it.
+                static STDIN_BUF: Mutex<Option<(Vec<u8>, usize, bool)>> = Mutex::new(None);
 
                 let mut total_read: u32 = 0;
                 let mut guard = STDIN_BUF.lock().unwrap();
-                let (buf, pos) = guard.get_or_insert_with(|| {
+                let (buf, pos, failed) = guard.get_or_insert_with(|| {
                     let mut data = Vec::new();
-                    std::io::stdin().read_to_end(&mut data).unwrap_or_default();
-                    (data, 0)
+                    let failed = std::io::stdin().read_to_end(&mut data).is_err();
+                    (data, 0, failed)
                 });
+                if *failed && *pos >= buf.len() {
+                    results[0] = Value::I32(ERRNO_IO);
+                    return Ok(());
+                }
 
                 for &(ptr, len) in &iovs {
                     if *pos >= buf.len() {
@@ -2301,7 +2306,14 @@ impl WasiCtx {
             host_dir.parent().map(derive_ino_for_path).unwrap_or(0),
         ));
         let mut rest = Vec::new();
-        for entry in read_dir.flatten() {
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    results[0] = Value::I32(path_error_to_errno(&e));
+                    return Ok(());
+                }
+            };
             let name = entry.file_name().to_string_lossy().to_string();
             let filetype = match entry.file_type() {
                 Ok(ft) => {
