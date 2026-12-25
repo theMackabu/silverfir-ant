@@ -109,6 +109,81 @@ fn array_fill_takes_the_value_before_the_count() {
     }
 }
 
+#[test]
+fn casts_and_tests_stay_within_a_hierarchy() {
+    for (operand, target, valid) in [
+        ("$a", "(ref $sub)", true),
+        ("$any", "(ref $s)", true),
+        ("$s", "(ref $a)", true),
+        ("$a", "(ref null i31)", true),
+        ("$f", "(ref $f)", true),
+        ("$f", "(ref null nofunc)", true),
+        ("$f", "(ref $s)", false),
+        ("$f", "(ref null any)", false),
+        ("$s", "(ref $f)", false),
+        ("$any", "(ref null func)", false),
+        ("$s", "(ref extern)", false),
+        ("$f", "(ref null 99)", false),
+    ] {
+        for op in ["ref.test", "ref.cast"] {
+            let body = format!("(drop ({op} {target} (local.get {operand})))");
+            assert_eq!(accepts(&body), valid, "{body}");
+        }
+    }
+}
+
+#[test]
+fn conversions_take_only_their_own_side_and_keep_nullability() {
+    for (body, valid) in [
+        ("(drop (extern.convert_any (local.get $any)))", true),
+        ("(drop (extern.convert_any (local.get $s)))", true),
+        ("(drop (any.convert_extern (extern.convert_any (local.get $s))))", true),
+        ("(drop (extern.convert_any (local.get $f)))", false),
+        ("(drop (any.convert_extern (local.get $s)))", false),
+        ("(drop (any.convert_extern (local.get $any)))", false),
+        ("(local $x (ref extern)) (local.set $x (extern.convert_any (ref.i31 (i32.const 1))))", true),
+        ("(local $x (ref extern)) (local.set $x (extern.convert_any (local.get $any)))", false),
+        ("(local $x (ref any)) (local.set $x (any.convert_extern (extern.convert_any (ref.i31 (i32.const 1)))))", true),
+        ("(local $x (ref any)) unreachable any.convert_extern local.set $x", true),
+    ] {
+        assert_eq!(accepts(body), valid, "{body}");
+    }
+}
+
+#[test]
+fn types_named_in_a_body_must_exist() {
+    for body in [
+        "(drop (ref.null 99))",
+        "unreachable (select (result (ref null 99))) drop",
+        "(drop (block (result anyref) (br_on_cast 0 anyref (ref null 99) (local.get $any))))",
+        "(drop (block (result anyref) (br_on_cast_fail 0 anyref (ref null 99) (local.get $any))))",
+    ] {
+        assert!(!accepts(body), "{body}");
+    }
+    assert!(!is_valid("(global anyref (ref.null 99))"));
+    let select = "(drop (select (result (ref $s)) (ref.as_non_null (local.get $s))
+        (ref.as_non_null (local.get $s)) (i32.const 0)))";
+    assert!(accepts(select), "{select}");
+}
+
+#[test]
+fn packed_fields_are_read_with_a_sign() {
+    for (field, get, valid) in [
+        ("i32", "struct.get", true),
+        ("i32", "struct.get_s", false),
+        ("i32", "struct.get_u", false),
+        ("i8", "struct.get", false),
+        ("i8", "struct.get_s", true),
+        ("i16", "struct.get_u", true),
+    ] {
+        let fields = format!(
+            "(type $s (struct (field {field})))
+             (func (param (ref $s)) (result i32) ({get} $s 0 (local.get 0)))"
+        );
+        assert_eq!(is_valid(&fields), valid, "{fields}");
+    }
+}
+
 /// Whether the module with these fields is valid.
 fn is_valid(fields: &str) -> bool {
     let bytes = wat::parse_str(format!("(module {fields})")).expect("encodable fixture");
