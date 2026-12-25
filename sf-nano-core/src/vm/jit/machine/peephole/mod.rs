@@ -132,7 +132,6 @@ impl BlockFeatures {
 #[derive(Clone, Copy)]
 struct TrackedStore {
     addr: MachineAddr,
-    ty: MachineStorageType,
     src: MachineValue,
     width: MachineMemWidth,
 }
@@ -353,7 +352,11 @@ pub(crate) fn optimize(
     // induction folding, memmove recognition), which an extra carried
     // parameter would otherwise disturb. Memmove recognition can add blocks,
     // so this pass derives predecessors from the current terminators.
-    forward_edge_stored_values::forward_stored_values_across_edges(&mut program.blocks, entry);
+    forward_edge_stored_values::forward_stored_values_across_edges(
+        &mut program.blocks,
+        entry,
+        config,
+    );
     // Run this exactly once after every materialized MachineIR rewrite. The
     // fold may have emitted new ZeroExtend32 forms, and clean block parameters
     // (including loop-carried values) can now use the direct indexed form.

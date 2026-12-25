@@ -24,7 +24,7 @@ use super::helpers::{
 use super::TrackedStore;
 
 #[inline]
-fn is_forwardable_width(width: MachineMemWidth) -> bool {
+pub(super) fn is_forwardable_width(width: MachineMemWidth) -> bool {
     matches!(width, MachineMemWidth::U32 | MachineMemWidth::U64)
 }
 
@@ -106,25 +106,18 @@ pub(super) fn forward_stored_values(
 /// and drop entries whose address base or stored register the instruction
 /// redefines.
 #[inline]
-pub(super) fn track_store_effects(
-    kind: &MachineInstKind,
-    tracked: &mut collections::Vec<TrackedStore>,
-) {
+fn track_store_effects(kind: &MachineInstKind, tracked: &mut collections::Vec<TrackedStore>) {
     match written_memory(kind) {
         WrittenMemory::Nothing => {}
         written => tracked.retain(|entry| !written.may_change(entry.addr, entry.width)),
     }
     match kind {
         MachineInstKind::Store {
-            ty,
-            addr,
-            width,
-            src,
+            addr, width, src, ..
         } => {
             if is_forwardable_width(*width) {
                 tracked.push(TrackedStore {
                     addr: *addr,
-                    ty: *ty,
                     src: *src,
                     width: *width,
                 });
