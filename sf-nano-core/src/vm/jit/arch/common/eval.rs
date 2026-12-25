@@ -128,7 +128,11 @@ pub(crate) fn eval(
         #[cfg(sf_call_trace)]
         {
             function_trace::init_from_env();
-            function_trace::native_root_entry(unsafe { &mut *ctx }, local_index, backend);
+            function_trace::native_root_entry(
+                unsafe { &mut *ctx },
+                local_index,
+                crate::vm::jit::arch::active_native_backend_name(),
+            );
         }
 
         #[cfg(sf_has_guard_pages)]
