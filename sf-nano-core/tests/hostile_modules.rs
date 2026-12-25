@@ -167,3 +167,46 @@ fn equal_chains_of_references() {
         assert_accepted(&format!("{length} types, {references} references"), &wasm);
     }
 }
+
+/// Four billion, the largest number that a vector can claim to hold.
+const HUGE: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 0x0f];
+
+#[test]
+fn vectors_that_claim_to_be_huge() {
+    let function_type = (1, vec![1, FUNC, 0, 0]);
+    let code = |body: &[u8]| {
+        module(&[
+            function_type.clone(),
+            (3, vec![1, 0]),
+            (10, [vec![1, body.len() as u8], body.to_vec()].concat()),
+        ])
+    };
+    for section in [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 13] {
+        assert_refused(
+            &format!("section {section}"),
+            &module(&[(section, HUGE.to_vec())]),
+        );
+    }
+    for (name, start) in [
+        ("types in a group", vec![1, 0x4e]),
+        ("supertypes", vec![1, SUB]),
+        ("fields", vec![1, STRUCT]),
+        ("parameters", vec![1, FUNC]),
+        ("results", vec![1, FUNC, 0]),
+    ] {
+        assert_refused(name, &module(&[(1, [start, HUGE.to_vec()].concat())]));
+    }
+    assert_refused("locals", &code(&[&HUGE[..], &[I32, 0x0b]].concat()));
+    assert_refused(
+        "labels",
+        &code(&[&[0, 0x41, 0, 0x0e][..], &HUGE, &[0, 0x0b]].concat()),
+    );
+    assert_refused(
+        "catches",
+        &code(&[&[0, 0x1f, 0x40][..], &HUGE, &[0x0b, 0x0b]].concat()),
+    );
+    assert_refused(
+        "types of select",
+        &code(&[&[0, 0x1c][..], &HUGE, &[0x0b]].concat()),
+    );
+}
