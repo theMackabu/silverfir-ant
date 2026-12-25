@@ -478,6 +478,25 @@ impl MemInst {
         })
     }
 
+    /// Add `delta` zeroed pages, whichever backing this memory has. The caller
+    /// checks the limits; `false` means the system had no room.
+    pub(crate) fn grow(&self, delta: usize) -> bool {
+        let mut backing = self.backing_mut();
+        #[cfg(sf_has_guard_pages)]
+        if let Some(guard) = &mut backing.guard {
+            return guard.grow(delta).is_ok();
+        }
+        let data = &mut backing.data;
+        let size = delta
+            .checked_mul(crate::constants::WASM_PAGE_SIZE)
+            .and_then(|extra| data.len().checked_add(extra));
+        let Some(size) = size.filter(|size| data.try_reserve(size - data.len()).is_ok()) else {
+            return false;
+        };
+        data.resize(size, 0);
+        true
+    }
+
     #[inline]
     pub(crate) fn backing_mut(&self) -> RefMut<'_, MemBacking> {
         bump_view_epoch();

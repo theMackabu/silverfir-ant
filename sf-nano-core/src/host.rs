@@ -48,17 +48,7 @@ impl Import {
         {
             return None;
         }
-        let mut backing = mem.backing_mut();
-        #[cfg(sf_has_guard_pages)]
-        if let Some(guard) = &mut backing.guard {
-            guard.grow(delta).ok()?;
-            return Some(old);
-        }
-        let extra = delta.checked_mul(crate::WASM_PAGE_SIZE)?;
-        let size = backing.data.len().checked_add(extra)?;
-        backing.data.try_reserve(extra).ok()?;
-        backing.data.resize(size, 0);
-        Some(old)
+        mem.grow(delta).then_some(old)
     }
 
     pub unsafe fn host_global(ty: ValueType, mutable: bool, raw: u64) -> Self {
