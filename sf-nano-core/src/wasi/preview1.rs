@@ -274,6 +274,32 @@ fn path_error_to_errno(e: &std::io::Error) -> i32 {
     }
 }
 
+fn write_and_flush(mut out: impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    out.write_all(bytes)?;
+    out.flush()
+}
+
+/// Run `transfer` with `file` at `offset`, and put the position back however it
+/// ends. Returns the errno.
+fn at_offset(
+    file: &mut std::fs::File,
+    offset: u64,
+    transfer: impl FnOnce(&mut std::fs::File) -> i32,
+) -> i32 {
+    let Ok(position) = file.stream_position() else {
+        return ERRNO_IO;
+    };
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return ERRNO_IO;
+    }
+    let errno = transfer(file);
+    // Later reads and writes would continue at the wrong place.
+    if file.seek(SeekFrom::Start(position)).is_err() {
+        return ERRNO_IO;
+    }
+    errno
+}
+
 fn validate_path_bytes(bytes: &[u8]) -> Result<String, i32> {
     if bytes.contains(&0) {
         return Err(ERRNO_INVAL);
@@ -953,12 +979,14 @@ impl WasiCtx {
                     out_buf.extend_from_slice(data);
                     total_written += len;
                 }
-                if fd == 1 {
-                    let _ = std::io::stdout().write_all(&out_buf);
-                    let _ = std::io::stdout().flush();
+                let written = if fd == 1 {
+                    write_and_flush(std::io::stdout(), &out_buf)
                 } else {
-                    let _ = std::io::stderr().write_all(&out_buf);
-                    let _ = std::io::stderr().flush();
+                    write_and_flush(std::io::stderr(), &out_buf)
+                };
+                if written.is_err() {
+                    results[0] = Value::I32(ERRNO_IO);
+                    return Ok(());
                 }
             }
             _ => {
@@ -983,8 +1011,9 @@ impl WasiCtx {
                         if (*rights_base & RIGHT_FD_WRITE) == 0 {
                             return ERRNO_NOTCAPABLE;
                         }
-                        if (*fdflags & FDFLAGS_APPEND) != 0 {
-                            let _ = file.seek(SeekFrom::End(0));
+                        if (*fdflags & FDFLAGS_APPEND) != 0 && file.seek(SeekFrom::End(0)).is_err()
+                        {
+                            return ERRNO_IO;
                         }
                         for buf in &buffers {
                             if file.write_all(buf).is_err() {
@@ -2002,7 +2031,8 @@ impl WasiCtx {
                 } else if preopen_index_for_fd(ctx, to).is_some() {
                     ctx.closed_preopens.insert(to);
                 } else {
-                    let _ = ctx.fds.remove(&to);
+                    // Closes what `to` was.
+                    ctx.fds.remove(&to);
                 }
             }
 
@@ -2348,43 +2378,40 @@ impl WasiCtx {
                 if (*rights_base & RIGHT_FD_READ) == 0 {
                     return ERRNO_BADF;
                 }
-                let cur = file.stream_position().ok();
-                if file.seek(SeekFrom::Start(offset)).is_err() {
-                    return ERRNO_IO;
-                }
-                for i in 0..iovs_len {
-                    let base_ptr = iovs_ptr + i * 8;
-                    let ptr = match read_u32_le(mem, base_ptr) {
-                        Ok(v) => v,
-                        Err(_) => return ERRNO_INVAL,
-                    };
-                    let len = match read_u32_le(mem, base_ptr + 4) {
-                        Ok(v) => v,
-                        Err(_) => return ERRNO_INVAL,
-                    };
-                    if len == 0 {
-                        continue;
-                    }
-                    let start = ptr as usize;
-                    let end = start + len as usize;
-                    if end > mem.len() {
-                        return ERRNO_INVAL;
-                    }
-                    match file.read(&mut mem[start..end]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total = total.saturating_add(n as u32);
-                            if n < len as usize {
-                                break;
-                            }
+                at_offset(file, offset, |file| {
+                    for i in 0..iovs_len {
+                        let base_ptr = iovs_ptr + i * 8;
+                        let ptr = match read_u32_le(mem, base_ptr) {
+                            Ok(v) => v,
+                            Err(_) => return ERRNO_INVAL,
+                        };
+                        let len = match read_u32_le(mem, base_ptr + 4) {
+                            Ok(v) => v,
+                            Err(_) => return ERRNO_INVAL,
+                        };
+                        if len == 0 {
+                            continue;
                         }
-                        Err(_) => break,
+                        let start = ptr as usize;
+                        let end = start + len as usize;
+                        if end > mem.len() {
+                            return ERRNO_INVAL;
+                        }
+                        match file.read(&mut mem[start..end]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total = total.saturating_add(n as u32);
+                                if n < len as usize {
+                                    break;
+                                }
+                            }
+                            // What was read before it still counts.
+                            Err(_) if total == 0 => return ERRNO_IO,
+                            Err(_) => break,
+                        }
                     }
-                }
-                if let Some(pos) = cur {
-                    let _ = file.seek(SeekFrom::Start(pos));
-                }
-                ERRNO_SUCCESS
+                    ERRNO_SUCCESS
+                })
             }
             Some(FdEntry::Dir { .. }) => ERRNO_ISDIR,
             None => ERRNO_BADF,
@@ -2417,36 +2444,35 @@ impl WasiCtx {
                 if (*rights_base & RIGHT_FD_WRITE) == 0 {
                     return ERRNO_BADF;
                 }
-                let cur = file.stream_position().ok();
-                if file.seek(SeekFrom::Start(offset)).is_err() {
-                    return ERRNO_IO;
-                }
-                for i in 0..iovs_len {
-                    let base_ptr = iovs_ptr + i * 8;
-                    let ptr = match read_u32_le(mem, base_ptr) {
-                        Ok(v) => v,
-                        Err(_) => return ERRNO_INVAL,
-                    };
-                    let len = match read_u32_le(mem, base_ptr + 4) {
-                        Ok(v) => v,
-                        Err(_) => return ERRNO_INVAL,
-                    };
-                    if len == 0 {
-                        continue;
+                at_offset(file, offset, |file| {
+                    for i in 0..iovs_len {
+                        let base_ptr = iovs_ptr + i * 8;
+                        let ptr = match read_u32_le(mem, base_ptr) {
+                            Ok(v) => v,
+                            Err(_) => return ERRNO_INVAL,
+                        };
+                        let len = match read_u32_le(mem, base_ptr + 4) {
+                            Ok(v) => v,
+                            Err(_) => return ERRNO_INVAL,
+                        };
+                        if len == 0 {
+                            continue;
+                        }
+                        let bytes = match read_mem(mem, ptr, len) {
+                            Ok(v) => v,
+                            Err(_) => return ERRNO_INVAL,
+                        };
+                        if file.write_all(bytes).is_err() {
+                            // What was written before it still counts.
+                            if total == 0 {
+                                return ERRNO_IO;
+                            }
+                            break;
+                        }
+                        total = total.saturating_add(len);
                     }
-                    let bytes = match read_mem(mem, ptr, len) {
-                        Ok(v) => v,
-                        Err(_) => return ERRNO_INVAL,
-                    };
-                    if file.write_all(bytes).is_err() {
-                        break;
-                    }
-                    total = total.saturating_add(len);
-                }
-                if let Some(pos) = cur {
-                    let _ = file.seek(SeekFrom::Start(pos));
-                }
-                ERRNO_SUCCESS
+                    ERRNO_SUCCESS
+                })
             }
             Some(FdEntry::Dir { .. }) => ERRNO_ISDIR,
             None => ERRNO_BADF,
