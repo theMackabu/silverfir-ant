@@ -122,36 +122,70 @@ fn a_failed_transfer_is_not_reported_as_an_empty_one() {
     }
 }
 
-/// Runs itself again, because the process that writes loses its standard output:
-/// it becomes /dev/full, where every write fails.
-#[test]
-fn a_failed_write_to_standard_output_is_reported() {
+/// Run a test of this file again in a process of its own, whose standard
+/// descriptor `to` is replaced by `path`. True in that process.
+fn with_descriptor(test: &str, to: i32, path: &str) -> bool {
     use std::os::fd::AsRawFd;
     extern "C" {
         fn dup2(from: i32, to: i32) -> i32;
     }
-    const CHILD: &str = "SF_NANO_WASI_FULL_STDOUT";
-    const REPORTED: i32 = 77;
+    const CHILD: &str = "SF_NANO_WASI_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let full = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
+        let file = std::fs::OpenOptions::new()
+            .read(to == 0)
+            .write(to != 0)
+            .open(path)
             .unwrap();
-        assert_eq!(unsafe { dup2(full.as_raw_fd(), 1) }, 1);
+        assert_eq!(unsafe { dup2(file.as_raw_fd(), to) }, to);
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(CHECKED), "{output:?}");
+    false
+}
+
+/// How the process that lost a descriptor says that its checks passed.
+const CHECKED: i32 = 77;
+
+#[test]
+fn a_failed_write_to_standard_output_is_reported() {
+    let test = "a_failed_write_to_standard_output_is_reported";
+    if with_descriptor(test, 1, "/dev/full") {
         for &tier in Tier::ALL {
             let errno = Guest::new(tier, "/").call("write", &[Value::I32(1)]);
             assert_eq!(errno, i64::from(IO), "{tier:?}");
         }
-        std::process::exit(REPORTED);
+        std::process::exit(CHECKED);
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "a_failed_write_to_standard_output_is_reported",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(REPORTED), "{output:?}");
+}
+
+#[test]
+fn a_failed_read_of_standard_input_is_not_its_end() {
+    // A directory can be opened, but not read.
+    let test = "a_failed_read_of_standard_input_is_not_its_end";
+    if with_descriptor(test, 0, "/") {
+        for &tier in Tier::ALL {
+            let errno = Guest::new(tier, "/").call("read", &[Value::I32(0)]);
+            assert_eq!(errno, i64::from(IO), "{tier:?}");
+        }
+        std::process::exit(CHECKED);
+    }
+}
+
+#[test]
+fn standard_input_ends_without_an_error() {
+    let test = "standard_input_ends_without_an_error";
+    if with_descriptor(test, 0, "/proc/sys/kernel/ostype") {
+        // "Linux\n", then the end.
+        let mut guest = Guest::new(Tier::ALL[0], "/");
+        for count in [6, 0, 0] {
+            assert_eq!(guest.call("read", &[Value::I32(0)]), 0);
+            assert_eq!(guest.call("count", &[]), count);
+        }
+        std::process::exit(CHECKED);
+    }
 }
