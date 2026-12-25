@@ -11,9 +11,9 @@ use crate::collections;
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
     self, MachineAddr, MachineArgSrc, MachineBlock, MachineBranchCond, MachineCallArgs,
-    MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineConvertOp, MachineEdge,
-    MachineInst, MachineInstKind, MachineMemWidth, MachineReg, MachineRegOwner, MachineResultDst,
-    MachineResultSrc, MachineReturnValue, MachineTerminator, MachineValue,
+    MachineCallLaneArg, MachineCallTarget, MachineConvertOp, MachineEdge, MachineInst,
+    MachineInstKind, MachineMemWidth, MachineReg, MachineRegOwner, MachineResultSrc,
+    MachineReturnValue, MachineTerminator, MachineValue,
 };
 use crate::vm::jit::machine::ownership::DynamicOwnershipTracker;
 
@@ -165,7 +165,7 @@ fn can_elide_reg_move(
         source_stable &= !defines_src;
     }
 
-    if terminator_call_args_use_reg(terminator, dst) {
+    if terminator_call_args_use_reg(terminator, dst) || call_success_args_use_reg(terminator, dst) {
         return false;
     }
     source_stable || !terminator_uses_reg(terminator, dst)
@@ -178,6 +178,13 @@ fn terminator_call_args_use_reg(terminator: &MachineTerminator, reg: MachineReg)
         }
         _ => false,
     }
+}
+
+/// Backends emit no moves on a call's success edge: a value it carries must
+/// already be in the register of its parameter, so no copy can stand in.
+fn call_success_args_use_reg(terminator: &MachineTerminator, reg: MachineReg) -> bool {
+    matches!(terminator, MachineTerminator::Call { success, .. }
+        if success.args.contains(&MachineValue::Reg(reg)))
 }
 
 fn call_args_use_reg(args: &MachineCallArgs, reg: MachineReg) -> bool {
@@ -546,17 +553,9 @@ fn rewrite_terminator_sources(term: &mut MachineTerminator, aliases: &[Alias]) {
                 rewrite_edge(edge, aliases);
             }
         }
-        MachineTerminator::Call {
-            target,
-            args,
-            results,
-            success,
-            ..
-        } => {
-            rewrite_call_target(target, aliases);
-            let _ = args;
-            rewrite_call_success_sources(success, results, aliases);
-        }
+        // `can_elide_reg_move` keeps every copy the arguments or the success
+        // edge of a call reads.
+        MachineTerminator::Call { target, .. } => rewrite_call_target(target, aliases),
         MachineTerminator::TailCall { target, args } => {
             rewrite_call_target(target, aliases);
             let _ = args;
@@ -579,20 +578,6 @@ fn rewrite_call_target(target: &mut MachineCallTarget, aliases: &[Alias]) {
     }
 }
 
-fn rewrite_call_success_sources(
-    success: &mut MachineEdge,
-    results: &MachineCallResults,
-    aliases: &[Alias],
-) {
-    for arg in &mut success.args {
-        if let MachineValue::Reg(reg) = arg {
-            if !call_results_define_reg(results, *reg) {
-                *reg = resolve_alias(*reg, aliases);
-            }
-        }
-    }
-}
-
 fn rewrite_return_value(value: &mut MachineReturnValue, aliases: &[Alias]) {
     match value {
         MachineReturnValue::ScalarGp { src, .. } | MachineReturnValue::ScalarFp { src, .. } => {
@@ -609,22 +594,6 @@ fn rewrite_result_src(src: &mut MachineResultSrc, aliases: &[Alias]) {
     if let MachineResultSrc::Reg(reg) = src {
         *reg = resolve_alias(*reg, aliases);
     }
-}
-
-fn call_results_define_reg(results: &MachineCallResults, reg: MachineReg) -> bool {
-    match results {
-        MachineCallResults::None | MachineCallResults::FrameFallback { .. } => false,
-        MachineCallResults::ScalarGp { dst, .. } | MachineCallResults::ScalarFp { dst, .. } => {
-            result_dst_is_reg(*dst, reg)
-        }
-        MachineCallResults::ScalarGpPair { lo, hi } => {
-            result_dst_is_reg(*lo, reg) || result_dst_is_reg(*hi, reg)
-        }
-    }
-}
-
-fn result_dst_is_reg(dst: MachineResultDst, reg: MachineReg) -> bool {
-    matches!(dst, MachineResultDst::Reg(dst) if dst == reg)
 }
 
 fn rewrite_float_alias_sources(kind: &mut MachineInstKind, aliases: &[Alias]) {
