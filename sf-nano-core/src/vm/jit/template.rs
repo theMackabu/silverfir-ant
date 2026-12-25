@@ -20,10 +20,12 @@ use crate::{
         jit::backend::BackendConfig,
         jit::machine::machine_ir::{
             MachineAddr, MachineBranchCond, MachineCompareKind, MachineConvertOp, MachineFuncId,
-            MachineIntBinaryOp, MachineIntUnaryOp, MachineIntWidth, MachineLoadExtension,
-            MachineMemWidth, MachineReg, MachineRegOwner, MachineSign, MachineStorageType,
-            MachineTrapKind, MachineValue, MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
+            MachineFunctionAbi, MachineIntBinaryOp, MachineIntUnaryOp, MachineIntWidth,
+            MachineLoadExtension, MachineMemWidth, MachineReg, MachineRegOwner, MachineSign,
+            MachineStorageType, MachineTrapKind, MachineValue, MACHINE_MEM0_BASE_REG,
+            MACHINE_MEM0_SIZE_REG,
         },
+        jit::machine::param_registers,
         jit::runtime::{code::CodegenModuleView, code_buf::CodeBuffer},
     },
 };
@@ -95,7 +97,10 @@ pub(crate) fn compile_template_for_backend<'a, A: TemplateBackend<'a>>(
     executable: &mut CodeBuffer,
     has_memory: bool,
 ) -> Result<FunctionArtifact, WasmError> {
-    let mut emitter = TemplateEmitter::new(compiled.backend(), spec, has_memory)?;
+    let abi = compiled
+        .runtime_for(func_id)
+        .ok_or_else(|| WasmError::internal("template function has no ABI"))?;
+    let mut emitter = TemplateEmitter::new(compiled.backend(), spec, abi, has_memory)?;
     pipeline::compile_template_function_into_buffer::<A, _>(
         compiled,
         func_id,
@@ -566,6 +571,8 @@ impl<'a> TemplateScanner<'a> {
 
 struct TemplateEmitter<'a> {
     spec: &'a FunctionSpec,
+    abi: &'a MachineFunctionAbi,
+    config: BackendConfig,
     local_count: u16,
     operand_base: u16,
     result_count: u16,
@@ -638,12 +645,15 @@ impl<'a> TemplateEmitter<'a> {
     fn new(
         config: BackendConfig,
         spec: &'a FunctionSpec,
+        abi: &'a MachineFunctionAbi,
         has_memory: bool,
     ) -> Result<Self, WasmError> {
         let shape = template_shape(config, spec, has_memory)?;
 
         Ok(Self {
             spec,
+            abi,
+            config,
             local_count: shape.local_count,
             operand_base: shape.operand_base,
             result_count: shape.result_count,
@@ -656,6 +666,7 @@ impl<'a> TemplateEmitter<'a> {
     }
 
     fn emit<A: TemplateBackend<'a>>(&mut self, backend: &mut A) -> Result<(), WasmError> {
+        self.emit_store_register_params(backend)?;
         self.emit_zero_locals(backend)?;
 
         let mut code = Payload::from(&**self.spec.code());
@@ -1033,6 +1044,27 @@ impl<'a> TemplateEmitter<'a> {
         Ok(())
     }
 
+    /// Callers pass arguments by the function's type alone, so some arrive in
+    /// registers. The body reads all of them from the frame.
+    fn emit_store_register_params<A: TemplateBackend<'a>>(
+        &self,
+        backend: &mut A,
+    ) -> Result<(), WasmError> {
+        for param in param_registers(&self.abi.param_locs, self.config)? {
+            // An i64 in two registers: 32-bit targets, which refuse the type.
+            if param.hi.is_some() {
+                return Err(unsupported());
+            }
+            backend.emit_template_store(
+                param.ty,
+                self.frame_addr(param.param_index)?,
+                MachineMemWidth::U64,
+                MachineValue::Reg(param.lo),
+            )?;
+        }
+        Ok(())
+    }
+
     fn emit_zero_locals<A: TemplateBackend<'a>>(&self, backend: &mut A) -> Result<(), WasmError> {
         let params = self.spec.func_type().params().len() as u16;
         for slot in params..self.local_count {
@@ -1050,15 +1082,15 @@ impl<'a> TemplateEmitter<'a> {
         if self.stack_height != self.result_count {
             return Err(unsupported());
         }
-        // Template evaluation leaves results in the operand area. The frame
-        // return ABI publishes them at slot zero, like ordinary JIT bodies.
+        // Template evaluation leaves results in the operand area. Results are
+        // returned from slot zero on, a single one in a register.
         // Copy forward: destination slots precede the operand source slots.
         for index in 0..self.result_count {
             let ty = self.spec.func_type().results()[usize::from(index)];
             self.load_slot(backend, ty, self.operand_slot(index)?, self.gp0())?;
             self.store_reg(backend, ty, index, self.gp0())?;
         }
-        backend.emit_template_return()
+        backend.emit_template_return(&self.abi.return_abi)
     }
 
     fn emit_template_tails<A: TemplateBackend<'a>>(

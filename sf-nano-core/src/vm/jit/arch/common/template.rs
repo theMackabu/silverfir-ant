@@ -6,11 +6,14 @@
 
 use crate::{
     error::WasmError,
-    vm::jit::machine::machine_ir::{
-        MachineAddr, MachineBranchCond, MachineCompareKind, MachineConvertOp, MachineInst,
-        MachineInstKind, MachineIntBinaryOp, MachineIntUnaryOp, MachineIntWidth,
-        MachineLoadExtension, MachineMemWidth, MachineReg, MachineRegOwner, MachineSign,
-        MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue,
+    vm::jit::machine::{
+        machine_ir::{
+            MachineAddr, MachineBranchCond, MachineCompareKind, MachineConvertOp, MachineInst,
+            MachineInstKind, MachineIntBinaryOp, MachineIntUnaryOp, MachineIntWidth,
+            MachineLoadExtension, MachineMemWidth, MachineReg, MachineRegOwner, MachineReturnAbi,
+            MachineSign, MachineStorageType, MachineTrapKind, MachineValue,
+        },
+        return_terminator_from_frame,
     },
 };
 
@@ -68,8 +71,8 @@ pub(crate) trait TemplateBackend<'a>: ArchBackend<'a> {
     fn patch_template_jump(&mut self, site: usize, target: usize) -> Result<(), WasmError>;
     fn emit_template_jump_to_offset(&mut self, target: usize) -> Result<(), WasmError>;
 
-    fn emit_template_return(&mut self) -> Result<(), WasmError> {
-        self.lower_terminator(&MachineTerminator::Return, None)
+    fn emit_template_return(&mut self, abi: &MachineReturnAbi) -> Result<(), WasmError> {
+        self.lower_terminator(&return_terminator_from_frame(abi), None)
     }
 
     fn emit_template_trap(&mut self, kind: MachineTrapKind) -> Result<(), WasmError> {

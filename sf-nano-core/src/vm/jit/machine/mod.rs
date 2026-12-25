@@ -45,6 +45,8 @@ pub(crate) use lower_const_pool::ConstPoolBuilder;
 pub(crate) use lower_module::LoweredMachineModule;
 pub(crate) use lower_module::{
     derive_param_locs_from_types, derive_return_abi, lower_module_with_table_dispatch_modes,
-    lower_single_function_with_table_dispatch_modes, LowerFunctionInput, LowerModuleInput,
+    lower_single_function_with_table_dispatch_modes, return_terminator_from_frame,
+    LowerFunctionInput, LowerModuleInput,
 };
+pub(crate) use lower_regalloc::param_registers;
 pub(crate) use optimize::{optimize_function, optimize_module};

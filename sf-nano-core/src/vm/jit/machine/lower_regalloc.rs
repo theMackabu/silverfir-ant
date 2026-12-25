@@ -10,9 +10,9 @@ use crate::{
         jit::machine::machine_ir::{
             machine_ptr_width, machine_word_int_width, MachineAddr, MachineBlockParam,
             MachineConvertOp, MachineFloatWidth, MachineInst, MachineInstKind, MachineIntWidth,
-            MachineMemWidth, MachineReg, MachineRegOwner, MachineStorageType, MachineTerminator,
-            MachineValue, MACHINE_CTX_REG, MACHINE_FIXED_REG_COUNT, MACHINE_FP_REG,
-            MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
+            MachineMemWidth, MachineParamLoc, MachineReg, MachineRegOwner, MachineStorageType,
+            MachineTerminator, MachineValue, MACHINE_CTX_REG, MACHINE_FIXED_REG_COUNT,
+            MACHINE_FP_REG, MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
         },
         jit::middle::ssa_ir::ir::{DecodedOperand, SsaOperand, SsaProgram, SsaValue},
     },
@@ -24,6 +24,26 @@ use super::peephole::helpers::{visit_inst_source_regs, visit_terminator_source_r
 // ---------------------------------------------------------------------------
 // MachineRegFile — unified dynamic register banks used by lowering
 // ---------------------------------------------------------------------------
+
+/// Where a function finds a parameter that its callers pass in registers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParamRegisters {
+    pub param_index: u16,
+    pub lo: MachineReg,
+    pub hi: Option<MachineReg>,
+    pub ty: MachineStorageType,
+}
+
+/// The registers of all parameters that do not arrive in the frame.
+pub(crate) fn param_registers(
+    locs: &[MachineParamLoc],
+    config: BackendConfig,
+) -> Result<collections::Vec<ParamRegisters>, WasmError> {
+    let regfile = MachineRegFile::new(config)?;
+    locs.iter()
+        .filter_map(|&loc| regfile.param_registers(loc).transpose())
+        .collect()
+}
 
 /// Fixed machine-register layout used by lowering.
 ///
@@ -82,6 +102,53 @@ impl MachineRegFile {
             first_fp_reg,
             reg_count: next,
         })
+    }
+
+    /// The registers a parameter arrives in, or `None` if it is in the frame.
+    pub(super) fn param_registers(
+        &self,
+        loc: MachineParamLoc,
+    ) -> Result<Option<ParamRegisters>, WasmError> {
+        let gp = |lane: u8| {
+            self.ordered_gp_allocatable(usize::from(lane))
+                .ok_or_else(|| {
+                    WasmError::internal("internal GP argument lane exceeds dynamic register budget")
+                })
+        };
+        let (param_index, lo, hi, ty) = match loc {
+            MachineParamLoc::Frame { .. } => return Ok(None),
+            MachineParamLoc::GpArg {
+                param_index,
+                lane,
+                ty,
+            } => (param_index, gp(lane)?, None, ty),
+            MachineParamLoc::GpArgPair {
+                param_index,
+                lo_lane,
+                hi_lane,
+            } => (
+                param_index,
+                gp(lo_lane)?,
+                Some(gp(hi_lane)?),
+                MachineStorageType::GpI64,
+            ),
+            MachineParamLoc::FpArg {
+                param_index,
+                lane,
+                ty,
+            } => {
+                let reg = self.fp_dynamic(usize::from(lane)).ok_or_else(|| {
+                    WasmError::internal("internal FP argument lane exceeds dynamic register budget")
+                })?;
+                (param_index, reg, None, ty)
+            }
+        };
+        Ok(Some(ParamRegisters {
+            param_index,
+            lo,
+            hi,
+            ty,
+        }))
     }
 
     #[inline]
