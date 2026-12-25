@@ -131,7 +131,7 @@ pub(super) enum ResidencyPolicy {
 
 impl ResidencyPolicy {
     pub(super) fn from_env() -> Result<Self, WasmError> {
-        #[cfg(any(sf_has_std, test))]
+        #[cfg(any(sf_has_cache_policy_env, test))]
         {
             match std::env::var("SF_CACHE_POLICY") {
                 Ok(spec) => Self::parse(&spec),
@@ -140,13 +140,13 @@ impl ResidencyPolicy {
             }
         }
 
-        #[cfg(not(any(sf_has_std, test)))]
+        #[cfg(not(any(sf_has_cache_policy_env, test)))]
         {
             Ok(Self::default())
         }
     }
 
-    #[cfg(any(sf_has_std, test))]
+    #[cfg(any(sf_has_cache_policy_env, test))]
     fn parse(spec: &str) -> Result<Self, WasmError> {
         let trimmed = spec.trim();
         if trimmed.is_empty() || trimmed == "algorithm4" {

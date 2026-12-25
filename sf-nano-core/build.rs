@@ -50,6 +50,9 @@
 //   (derived)      → sf_has_guard_pages  (guard-pages + jit + native 64-bit backend + supported OS)
 //   (derived)      → sf_has_debug_regions (set when any consumer of DebugRegion is compiled
 //                                          in: sf_ir_dump or sf_jitdump)
+//   (derived)      → sf_has_cache_policy_env
+//                                        (SF_CACHE_POLICY is read; goes with sf_ir_dump,
+//                                         which shows what a policy did)
 //   (derived)      → sf_has_simd         (jit + arm64 with NEON or x64 with SSE4.1+SSSE3)
 //   (derived)      → sf_has_apple_arm64_interp_supers
 //                                        (Apple arm64 build-time interpreter superhandlers,
@@ -126,6 +129,7 @@ const DECLARED_CFGS: &[&str] = &[
     "sf_ir_dump",
     "sf_jitdump",
     "sf_has_optimize_attribute",
+    "sf_has_cache_policy_env",
 ];
 
 fn main() {
@@ -147,6 +151,7 @@ fn main() {
     let want_jitdump = compute_want_jitdump();
     if want_ir_dump {
         println!("cargo:rustc-cfg=sf_ir_dump");
+        println!("cargo:rustc-cfg=sf_has_cache_policy_env");
     }
     if want_jitdump {
         println!("cargo:rustc-cfg=sf_jitdump");

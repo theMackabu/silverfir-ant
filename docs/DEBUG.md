@@ -391,6 +391,7 @@ Then inspect:
 | `TESTSUITE_DIR` | Override the WABT/spec testsuite location for `sf-nano-spectest` |
 | `RUST_BACKTRACE=1` | Show backtraces on unexpected panics |
 | `SF_NATIVE_DUMP_DIR` | Write `native_index.txt` and `native_code.bin` (`jit-debug` in release; auto-on in hosted dev builds) |
+| `SF_CACHE_POLICY` | Override the residency policy, e.g. `algorithm4:edge=0` (`jit-debug` in release; auto-on in hosted dev builds) |
 | `SF_JITDUMP=1` | Emit jitdump records for profiling tools (requires `jit-debug`) |
 | `SF_JITDUMP_DIR` | Override jitdump output directory |
 | `SF_FUNCTION_TRACE` | Record sparse function-boundary traces (requires core `call-trace`) |
