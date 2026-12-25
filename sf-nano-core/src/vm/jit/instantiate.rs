@@ -941,10 +941,11 @@ impl JitInstanceLease {
 
                             let table = store.table_mut(*table_index);
                             let mut elements = table.elements_mut();
-                            if offset + refs.len() > elements.len() {
-                                return Err(WasmError::unlinkable("out of bounds table access"));
-                            }
-                            elements[offset..offset + refs.len()].copy_from_slice(&refs);
+                            offset
+                                .checked_add(refs.len())
+                                .and_then(|end| elements.get_mut(offset..end))
+                                .ok_or(WasmError::unlinkable("out of bounds table access"))?
+                                .copy_from_slice(&refs);
                             drop(elements);
                             store.module_mut().elements[i].drop_segment();
                         }
@@ -977,7 +978,10 @@ impl JitInstanceLease {
                             let offset = eval_offset(offset_expr, store.module())?;
                             let mem = store.memory_mut(*memory_index);
                             let mem_len = mem.memory_len();
-                            if offset + init.len() > mem_len {
+                            if offset
+                                .checked_add(init.len())
+                                .is_none_or(|end| end > mem_len)
+                            {
                                 return Err(WasmError::unlinkable("out of bounds memory access"));
                             }
                             let dst = unsafe {
@@ -1390,20 +1394,10 @@ fn eval_offset(expr: &ConstExpr, module: &ModuleInst) -> Result<usize, WasmError
         .pop()
         .ok_or_else(|| WasmError::invalid("empty offset const expression"))?;
     match value {
-        Value::I32(v) => {
-            if v < 0 {
-                Err(WasmError::unlinkable("offset is negative"))
-            } else {
-                Ok(v as usize)
-            }
-        }
-        Value::I64(v) => {
-            if v < 0 {
-                Err(WasmError::unlinkable("offset is negative"))
-            } else {
-                Ok(v as usize)
-            }
-        }
+        // Offsets are unsigned. One that no host address can hold is beyond the
+        // end of any memory or table, and `usize::MAX` is so, too.
+        Value::I32(v) => Ok(v as u32 as usize),
+        Value::I64(v) => Ok(usize::try_from(v as u64).unwrap_or(usize::MAX)),
         _ => Err(WasmError::invalid("offset must be i32 or i64")),
     }
 }

@@ -302,3 +302,21 @@ fn functions_with_many_parameters_and_results() {
     assert_refused("1001 results", &function(1, 1001));
     assert_refused("70000 parameters", &function(70_000, 1));
 }
+
+#[test]
+fn segments_at_extreme_offsets() {
+    let load = |wat: &str| load(&wat::parse_str(wat).unwrap());
+    for wat in [
+        r#"(module (memory i64 1) (data (i64.const -4) "12345678"))"#,
+        r#"(module (memory 1) (data (i32.const -4) "12345678"))"#,
+        "(module (table i64 1 funcref) (func $f) (elem (i64.const -1) func $f $f))",
+        "(module (table 1 funcref) (func $f) (elem (i32.const -1) func $f $f))",
+    ] {
+        assert!(load(wat).iter().all(Result::is_err), "{wat}");
+    }
+    // An offset of 2 GB is not negative.
+    let wat = r#"(module (memory 32769) (data (i32.const 0x80000000) "1"))"#;
+    if cfg!(target_pointer_width = "64") {
+        assert!(load(wat).iter().all(Result::is_ok), "{wat}");
+    }
+}
