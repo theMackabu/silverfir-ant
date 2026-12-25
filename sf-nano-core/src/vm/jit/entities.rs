@@ -290,6 +290,35 @@ impl ModuleInst {
         }
     }
 
+    /// Whether type `sub` of this module is `sup` or declared below it.
+    #[inline]
+    pub(crate) fn is_declared_subtype(&self, sub: u32, sup: u32) -> bool {
+        sub == sup || self.is_below(sub, sup)
+    }
+
+    #[inline(never)]
+    fn is_below(&self, sub: u32, sup: u32) -> bool {
+        let canon = self.type_canon();
+        let Some(&expected) = canon.get(sup as usize) else {
+            return false;
+        };
+        let mut current = sub;
+        loop {
+            if canon.get(current as usize) == Some(&expected) {
+                return true;
+            }
+            // A supertype comes before its subtypes, so this ends.
+            match self
+                .types
+                .get(current)
+                .and_then(|def| def.supertypes.first())
+            {
+                Some(&supertype) if supertype < current => current = supertype,
+                _ => return false,
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn get_type(&self, index: u32) -> Option<&Rc<FunctionType>> {
         self.types.get_function_type(index)

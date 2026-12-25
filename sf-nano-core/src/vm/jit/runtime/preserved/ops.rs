@@ -2,6 +2,7 @@ use crate::{
     collections,
     constants::WASM_PAGE_SIZE,
     error::WasmError,
+    module::type_context::concrete_type_matches_cross_context,
     module::type_defs::{CompositeType, FieldType, PackedType, StorageType},
     value_type::ValueType,
     vm::{
@@ -515,18 +516,12 @@ fn gc_store_access(
     owner: InstanceId,
     invalid_ref: &'static str,
 ) -> Result<StoreAccess<'static>, WasmError> {
-    let (current_id, instance_backref) = {
-        let current = current_store(ctx)?;
-        (
-            current.instance_backref().self_id(),
-            current.instance_backref().clone(),
-        )
-    };
-    if owner == current_id {
+    let current = current_store(ctx)?.instance_backref();
+    if owner == current.self_id() {
         return runtime::current_store_access(ctx);
     }
 
-    let token = instance_backref
+    let token = current
         .checkout(owner)
         .ok_or_else(|| trap_error(invalid_ref))?;
     if token.jit_pointer().is_none() {
@@ -535,22 +530,78 @@ fn gc_store_access(
     Ok(StoreAccess::checked_out(token))
 }
 
-fn resolve_struct_ref(ctx: &NativeContext, handle: RefValue) -> Result<ResolvedGcRef, WasmError> {
+#[inline(never)]
+fn foreign_object_has_type(
+    access: &StoreAccess<'_>,
+    gc_ref: GcRef,
+    current: &JitInstance,
+    expected: u32,
+) -> Result<bool, WasmError> {
+    access.with_store(|origin| {
+        let actual = origin.gc_heap().borrow().type_idx(gc_ref);
+        actual.is_ok_and(|actual| {
+            concrete_type_matches_cross_context(
+                &origin.module().types,
+                actual,
+                &current.module().types,
+                expected,
+            )
+        })
+    })
+}
+
+/// Look up the object behind `handle`. If `type_idx` names a type of the
+/// current instance, the object must be of that type. It may belong to another
+/// instance.
+///
+/// Validation already rules out any other type. This keeps a value of one type
+/// from being taken for another should validation ever miss a case.
+fn resolve_gc_ref(
+    ctx: &NativeContext,
+    handle: RefValue,
+    type_idx: Option<u32>,
+    null_ref: &'static str,
+    invalid_ref: &'static str,
+) -> Result<ResolvedGcRef, WasmError> {
     if handle.is_null() {
-        return Err(trap_error("null structure reference"));
+        return Err(trap_error(null_ref));
     }
     if handle.is_extern() {
-        return Err(trap_error("invalid structure reference"));
+        return Err(trap_error(invalid_ref));
     }
 
-    let (owner, gc_ref) = match current_store(ctx)?.ref_entry_for_handle(handle) {
+    let current = current_store(ctx)?;
+    let (owner, gc_ref) = match current.ref_entry_for_handle(handle) {
         Some(RefRegistryEntry::Gc { owner, gc_ref }) => (owner, gc_ref),
-        _ => return Err(trap_error("invalid structure reference")),
+        _ => return Err(trap_error(invalid_ref)),
     };
-    Ok(ResolvedGcRef {
-        access: gc_store_access(ctx, owner, "invalid structure reference")?,
-        gc_ref,
-    })
+    let access = gc_store_access(ctx, owner, invalid_ref)?;
+    if let Some(expected) = type_idx {
+        let has_type = if owner == current.instance_backref().self_id() {
+            let actual = current.gc_heap().borrow().type_idx(gc_ref);
+            actual.is_ok_and(|actual| current.module().is_declared_subtype(actual, expected))
+        } else {
+            foreign_object_has_type(&access, gc_ref, current, expected)?
+        };
+        if !has_type {
+            return Err(trap_error(invalid_ref));
+        }
+    }
+    Ok(ResolvedGcRef { access, gc_ref })
+}
+
+fn resolve_struct_ref(
+    ctx: &NativeContext,
+    handle: RefValue,
+    type_idx: u32,
+) -> Result<ResolvedGcRef, WasmError> {
+    resolve_gc_ref(
+        ctx,
+        handle,
+        Some(type_idx),
+        "null structure reference",
+        "invalid structure reference",
+    )
 }
 
 fn extend_packed_field(value: Value, storage: StorageType, signed: bool) -> Value {
@@ -636,22 +687,19 @@ fn value_from_data_bytes(storage: StorageType, bytes: &[u8]) -> Result<Value, Wa
     })
 }
 
-fn resolve_array_ref(ctx: &NativeContext, handle: RefValue) -> Result<ResolvedGcRef, WasmError> {
-    if handle.is_null() {
-        return Err(trap_error("null array reference"));
-    }
-    if handle.is_extern() {
-        return Err(trap_error("invalid array reference"));
-    }
-
-    let (owner, gc_ref) = match current_store(ctx)?.ref_entry_for_handle(handle) {
-        Some(RefRegistryEntry::Gc { owner, gc_ref }) => (owner, gc_ref),
-        _ => return Err(trap_error("invalid array reference")),
-    };
-    Ok(ResolvedGcRef {
-        access: gc_store_access(ctx, owner, "invalid array reference")?,
-        gc_ref,
-    })
+/// `type_idx` is `None` for an instruction that takes an array of any type.
+fn resolve_array_ref(
+    ctx: &NativeContext,
+    handle: RefValue,
+    type_idx: Option<u32>,
+) -> Result<ResolvedGcRef, WasmError> {
+    resolve_gc_ref(
+        ctx,
+        handle,
+        type_idx,
+        "null array reference",
+        "invalid array reference",
+    )
 }
 
 pub(super) fn do_struct_get(
@@ -662,7 +710,7 @@ pub(super) fn do_struct_get(
     signed: Option<bool>,
 ) -> Result<u64, WasmError> {
     let storage = struct_field_storage(current_store(ctx)?, type_idx, field_idx)?;
-    let origin = resolve_struct_ref(ctx, ref_from_machine(raw_ref))?;
+    let origin = resolve_struct_ref(ctx, ref_from_machine(raw_ref), type_idx)?;
     let gc_ref = origin.gc_ref;
     let value = origin.with_store(|origin_store| {
         let gc_heap = origin_store.gc_heap().borrow();
@@ -694,7 +742,7 @@ pub(super) fn do_struct_set(
     let handle = ref_from_machine(raw_ref);
     let storage = struct_field_storage(current_store(ctx)?, type_idx, field_idx)?;
     let value = value_from_machine(ctx, raw_value, storage.to_valtype())?;
-    let mut origin = resolve_struct_ref(ctx, handle)?;
+    let mut origin = resolve_struct_ref(ctx, handle, type_idx)?;
     let gc_ref = origin.gc_ref;
     origin.with_store_mut(|origin_store| {
         let mut gc_heap = origin_store.gc_heap().borrow_mut();
@@ -782,7 +830,7 @@ pub(super) fn do_array_get(
     signed: Option<bool>,
 ) -> Result<u64, WasmError> {
     let storage = array_element_storage(current_store(ctx)?, type_idx)?;
-    let origin = resolve_array_ref(ctx, ref_from_machine(raw_ref))?;
+    let origin = resolve_array_ref(ctx, ref_from_machine(raw_ref), Some(type_idx))?;
     let gc_ref = origin.gc_ref;
     let index = raw_index as u32 as usize;
     let value = origin.with_store(|origin_store| {
@@ -806,7 +854,7 @@ pub(super) fn do_array_get(
 }
 
 pub(super) fn do_array_len(ctx: &NativeContext, raw_ref: u64) -> Result<u64, WasmError> {
-    let origin = resolve_array_ref(ctx, ref_from_machine(raw_ref))?;
+    let origin = resolve_array_ref(ctx, ref_from_machine(raw_ref), None)?;
     let gc_ref = origin.gc_ref;
     let len = origin.with_store(|origin_store| {
         let gc_heap = origin_store.gc_heap().borrow();
@@ -830,7 +878,7 @@ pub(super) fn do_array_set(
     let index = raw_index as u32 as usize;
     let storage = array_element_storage(current_store(ctx)?, type_idx)?;
     let value = value_from_machine(ctx, raw_value, storage.to_valtype())?;
-    let mut origin = resolve_array_ref(ctx, handle)?;
+    let mut origin = resolve_array_ref(ctx, handle, Some(type_idx))?;
     let gc_ref = origin.gc_ref;
     origin.with_store_mut(|origin_store| {
         let mut gc_heap = origin_store.gc_heap().borrow_mut();
@@ -893,7 +941,7 @@ pub(super) fn do_array_fill(
     let len = raw_len as u32 as usize;
     let storage = array_element_storage(current_store(ctx)?, type_idx)?;
     let value = value_from_machine(ctx, raw_value, storage.to_valtype())?;
-    let mut origin = resolve_array_ref(ctx, handle)?;
+    let mut origin = resolve_array_ref(ctx, handle, Some(type_idx))?;
     let gc_ref = origin.gc_ref;
     origin.with_store_mut(|origin_store| {
         let mut gc_heap = origin_store.gc_heap().borrow_mut();
@@ -910,8 +958,8 @@ pub(super) fn do_array_fill(
 
 pub(super) fn do_array_copy(
     ctx: &mut NativeContext,
-    _dst_type_idx: u32,
-    _src_type_idx: u32,
+    dst_type_idx: u32,
+    src_type_idx: u32,
     raw_dst_ref: u64,
     raw_dst_index: u64,
     raw_src_ref: u64,
@@ -923,8 +971,8 @@ pub(super) fn do_array_copy(
     let dst_index = raw_dst_index as u32 as usize;
     let src_index = raw_src_index as u32 as usize;
     let len = raw_len as u32 as usize;
-    let mut dst = resolve_array_ref(ctx, dst_handle)?;
-    let src = resolve_array_ref(ctx, src_handle)?;
+    let mut dst = resolve_array_ref(ctx, dst_handle, Some(dst_type_idx))?;
+    let src = resolve_array_ref(ctx, src_handle, Some(src_type_idx))?;
     let dst_gc_ref = dst.gc_ref;
     let src_gc_ref = src.gc_ref;
 
@@ -985,7 +1033,7 @@ pub(super) fn do_array_init_data(
     let len = raw_len as u32 as usize;
     let storage = array_element_storage(current_store(ctx)?, type_idx)?;
     let elem_size = data_array_element_size(storage)?;
-    let mut origin = resolve_array_ref(ctx, handle)?;
+    let mut origin = resolve_array_ref(ctx, handle, Some(type_idx))?;
     let gc_ref = origin.gc_ref;
     let array_len = origin.with_store(|origin_store| {
         let gc_heap = origin_store.gc_heap().borrow();
@@ -1113,7 +1161,7 @@ pub(super) fn do_array_init_elem(
             ));
         }
     };
-    let mut origin = resolve_array_ref(ctx, handle)?;
+    let mut origin = resolve_array_ref(ctx, handle, Some(type_idx))?;
     let gc_ref = origin.gc_ref;
     let array_len = origin.with_store(|origin_store| {
         let gc_heap = origin_store.gc_heap().borrow();
@@ -1608,7 +1656,126 @@ pub(super) fn do_table_init(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_memory_grow_delta, memory_grow_succeeded};
+    use super::*;
+    use crate::{
+        module::type_context::TypeContext,
+        module::type_defs::{ArrayType, DefType, StructType},
+        vm::{jit::entities::ModuleInst, link::LinkRegistry},
+        Config,
+    };
+    use tracked_alloc::rc::Rc;
+
+    /// An instance without code whose types are, in this order: an array of
+    /// i32, a subtype of it, an array of i64, a struct of i32 and one of i64.
+    fn instance_with_objects(registry: &LinkRegistry) -> JitInstance {
+        let define = |composite, supertypes| {
+            Rc::new(DefType {
+                composite,
+                supertypes,
+                is_final: false,
+                rec_group: None,
+            })
+        };
+        let field = |ty| FieldType::new(StorageType::Val(ty), true);
+        let array = |ty| CompositeType::Array(ArrayType::new(field(ty)));
+        let one_field = |ty| CompositeType::Struct(StructType::new(collections::vec![field(ty)]));
+        let none = || collections::vec![];
+        let types = TypeContext::new(collections::vec![
+            define(array(ValueType::I32), none()),
+            define(array(ValueType::I32), collections::vec![0]),
+            define(array(ValueType::I64), none()),
+            define(one_field(ValueType::I32), none()),
+            define(one_field(ValueType::I64), none()),
+        ]);
+        let module = ModuleInst::new(
+            Config::new(),
+            #[cfg(any(sf_ir_dump, sf_jitdump))]
+            tracked_alloc::string::String::from("objects"),
+            types,
+        );
+        let (_, instance_backref) = registry.reserve_instance();
+        JitInstance::new_with_registries(
+            module,
+            instance_backref,
+            registry.function_registry_shared(),
+            registry.ref_registry_shared(),
+            #[cfg(sf_has_simd)]
+            registry.simd_registry_shared(),
+        )
+    }
+
+    #[test]
+    fn objects_are_used_only_as_their_own_type() {
+        let registry = LinkRegistry::new();
+        let mut instance = instance_with_objects(&registry);
+        let mut ctx = NativeContext::new(&mut instance, core::ptr::null_mut(), 0);
+        let ctx = &mut ctx;
+        let base = do_array_new_default(ctx, 0, 2).unwrap();
+        let sub = do_array_new_default(ctx, 1, 2).unwrap();
+        let other = do_array_new_default(ctx, 2, 2).unwrap();
+        let narrow = do_struct_new_default(ctx, 3).unwrap();
+        let wide = do_struct_new_default(ctx, 4).unwrap();
+
+        for (type_idx, object, allowed) in [
+            (0, base, true),
+            (0, sub, true),
+            (1, sub, true),
+            (2, other, true),
+            (1, base, false),
+            (0, other, false),
+            (2, base, false),
+            (0, narrow, false),
+        ] {
+            let case = (type_idx, object);
+            assert_eq!(
+                do_array_get(ctx, type_idx, object, 0, None).is_ok(),
+                allowed,
+                "{case:?}"
+            );
+            assert_eq!(
+                do_array_set(ctx, type_idx, object, 0, 1).is_ok(),
+                allowed,
+                "{case:?}"
+            );
+            assert_eq!(
+                do_array_fill(ctx, type_idx, object, 0, 1, 1).is_ok(),
+                allowed,
+                "{case:?}"
+            );
+            assert_eq!(
+                do_array_copy(ctx, type_idx, 0, object, 0, base, 0, 1).is_ok(),
+                allowed,
+                "{case:?}"
+            );
+            assert_eq!(
+                do_array_copy(ctx, 0, type_idx, base, 0, object, 0, 1).is_ok(),
+                allowed,
+                "{case:?}"
+            );
+        }
+        for (type_idx, object, allowed) in [
+            (3, narrow, true),
+            (4, wide, true),
+            (3, wide, false),
+            (4, narrow, false),
+            (3, base, false),
+        ] {
+            let case = (type_idx, object);
+            assert_eq!(
+                do_struct_get(ctx, type_idx, 0, object, None).is_ok(),
+                allowed,
+                "{case:?}"
+            );
+            assert_eq!(
+                do_struct_set(ctx, type_idx, 0, object, 1).is_ok(),
+                allowed,
+                "{case:?}"
+            );
+        }
+        for array in [base, sub, other] {
+            assert_eq!(do_array_len(ctx, array).unwrap(), 2);
+        }
+    }
 
     #[test]
     fn memory_grow_uses_unsigned_delta_for_32_bit_memories() {
