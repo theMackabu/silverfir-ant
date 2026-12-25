@@ -2,10 +2,11 @@ use crate::collections;
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
     MachineAddr, MachineBlock, MachineBlockId, MachineBlockParam, MachineBranchCond,
-    MachineCallRuntime, MachineCompareKind, MachineConstId, MachineConvertOp, MachineEdge,
-    MachineFloatBinaryOp, MachineFloatWidth, MachineIndexExtend, MachineInst, MachineInstKind,
-    MachineIntBinaryOp, MachineIntUnaryOp, MachineIntWidth, MachineLoadExtension, MachineMemWidth,
-    MachineProgram, MachineReg, MachineRegOwner, MachineShiftOp, MachineSign, MachineStorageType,
+    MachineCallArgs, MachineCallResults, MachineCallRuntime, MachineCallTarget, MachineCompareKind,
+    MachineConstId, MachineConvertOp, MachineEdge, MachineFloatBinaryOp, MachineFloatWidth,
+    MachineFuncId, MachineIndexExtend, MachineInst, MachineInstKind, MachineIntBinaryOp,
+    MachineIntUnaryOp, MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineProgram,
+    MachineReg, MachineRegOwner, MachineResultDst, MachineShiftOp, MachineSign, MachineStorageType,
     MachineTerminator, MachineValue, MACHINE_CTX_REG, MACHINE_MEM0_BASE_REG,
 };
 use crate::vm::jit::machine::peephole;
@@ -3869,6 +3870,112 @@ fn does_not_fuse_cross_block_sign_ext_fact_unless_all_predecessors_agree() {
             ..
         }
     ));
+}
+
+/// One arm of an `if` sign-extends an i32, the other calls a function that
+/// returns an i64 (in r6:r7, or passes on a pair the caller had there), and
+/// the join squares the result.
+fn mul_after_join_with_a_call(call_defines_pair: bool) -> MachineInstKind {
+    let pair = |lo: u16| {
+        collections::vec![
+            MachineValue::Reg(MachineReg(lo)),
+            MachineValue::Reg(MachineReg(lo + 1)),
+        ]
+    };
+    let extend = |dst: u16| MachineInst {
+        kind: MachineInstKind::Int64PairUnary {
+            op: MachineIntUnaryOp::Extend32S,
+            dst_lo: MachineReg(dst),
+            dst_hi: MachineReg(dst + 1),
+            src_lo: MachineValue::Reg(MachineReg(4)),
+            src_hi: MachineValue::Reg(MachineReg(5)),
+        },
+    };
+    let block = |id, params, ops, terminator| MachineBlock {
+        id: MachineBlockId(id),
+        params,
+        ops,
+        terminator,
+    };
+    let edge = |target, args| MachineEdge {
+        target: MachineBlockId(target),
+        args,
+    };
+    let results = if call_defines_pair {
+        MachineCallResults::ScalarGpPair {
+            lo: MachineResultDst::Reg(MachineReg(6)),
+            hi: MachineResultDst::Reg(MachineReg(7)),
+        }
+    } else {
+        MachineCallResults::None
+    };
+    let mut program = MachineProgram {
+        entry: MachineBlockId(0),
+        fp_reg_init_widths: collections::vec![],
+        blocks: collections::vec![
+            block(
+                0,
+                collections::Vec::new(),
+                collections::vec![extend(8)],
+                MachineTerminator::Branch {
+                    cond: MachineBranchCond::Value(MachineValue::Reg(MachineReg(4))),
+                    then_edge: edge(2, pair(8)),
+                    else_edge: edge(1, collections::Vec::new()),
+                },
+            ),
+            block(
+                1,
+                collections::Vec::new(),
+                collections::vec![extend(6)],
+                MachineTerminator::Call {
+                    target: MachineCallTarget::Direct(MachineFuncId(1)),
+                    frame_delta: 0,
+                    args: MachineCallArgs::default(),
+                    results,
+                    success: edge(2, pair(6)),
+                },
+            ),
+            block(
+                2,
+                collections::vec![
+                    MachineBlockParam::gp_word(MachineReg(10)),
+                    MachineBlockParam::gp_word(MachineReg(11)),
+                ],
+                collections::vec![MachineInst {
+                    kind: MachineInstKind::Int64PairBinary {
+                        op: MachineIntBinaryOp::Mul,
+                        dst_lo: MachineReg(12),
+                        dst_hi: MachineReg(13),
+                        lhs_lo: MachineValue::Reg(MachineReg(10)),
+                        lhs_hi: MachineValue::Reg(MachineReg(11)),
+                        rhs_lo: MachineValue::Reg(MachineReg(10)),
+                        rhs_hi: MachineValue::Reg(MachineReg(11)),
+                    },
+                }],
+                MachineTerminator::Return,
+            ),
+        ],
+    };
+    optimize(&mut program, test_config(7, 4, 24, 24, 0));
+    program.blocks[2].ops[0].kind.clone()
+}
+
+#[test]
+fn keeps_i64_mul_of_a_pair_that_a_call_may_have_returned() {
+    let mul = mul_after_join_with_a_call(true);
+    assert!(
+        matches!(mul, MachineInstKind::Int64PairBinary { .. }),
+        "{mul:?}"
+    );
+}
+
+#[test]
+fn fuses_i64_mul_of_a_sign_extended_pair_that_survives_a_call() {
+    let mul = mul_after_join_with_a_call(false);
+    assert!(
+        matches!(mul, MachineInstKind::Int64MulFromSignExt32 { .. }),
+        "{mul:?}"
+    );
 }
 
 #[test]
