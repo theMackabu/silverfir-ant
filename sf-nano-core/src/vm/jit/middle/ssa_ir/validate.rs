@@ -17,6 +17,8 @@ use super::ir::SsaProgram;
 use super::ir::{
     SsaBinding, SsaBlock, SsaEdge, SsaInstView, SsaOp, SsaScalarResultLoc, SsaTerminator, SsaValue,
 };
+#[cfg(any(debug_assertions, test))]
+use super::uses::visit_inst_uses;
 
 #[cfg(any(debug_assertions, test))]
 pub(crate) fn validate_program(program: &SsaProgram) -> Result<(), WasmError> {
@@ -311,28 +313,10 @@ fn validate_cached_slot_value_type(
 #[cfg(any(debug_assertions, test))]
 fn validate_linear_op_uses(program: &SsaProgram, block: &SsaBlock) -> Result<(), WasmError> {
     let mut uses = BTreeMap::<SsaValue, u32>::new();
-    for op_idx in 0..block.ops.len() {
-        match block.view(op_idx, program) {
-            SsaInstView::Spill { src, .. }
-            | SsaInstView::CellSetSlot { src, .. }
-            | SsaInstView::CellSetCache { src, .. } => {
-                *uses.entry(src).or_insert(0) += 1;
-            }
-            SsaInstView::Value { args, .. } => {
-                for arg in args.iter() {
-                    if let Some(value) = arg.as_value() {
-                        *uses.entry(value).or_insert(0) += 1;
-                    }
-                }
-            }
-            SsaInstView::Fill { .. }
-            | SsaInstView::CellGetSlot { .. }
-            | SsaInstView::CellGetCache { .. }
-            | SsaInstView::CellEnsureCache { .. }
-            | SsaInstView::CellReserveCache { .. }
-            | SsaInstView::CellDropCache { .. }
-            | SsaInstView::Call(_) => {}
-        }
+    for inst in &block.ops {
+        visit_inst_uses(inst, program, &block.extra_args, |value| {
+            *uses.entry(value).or_insert(0) += 1;
+        });
     }
     for &count in uses.values() {
         if count > 1 {

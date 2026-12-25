@@ -17,9 +17,9 @@ use crate::collections;
 use crate::{
     value_type::ValueType,
     vm::{
-        jit::middle::ssa_ir::ir::{
-            SsaCallArgs, SsaCallOp, SsaCallOperandLoc, SsaInst, SsaOp, SsaOperand, SsaProgram,
-            SsaScalarResultLoc, SsaTerminator, SsaValue,
+        jit::middle::ssa_ir::{
+            ir::{SsaInst, SsaOp, SsaOperand, SsaProgram, SsaTerminator, SsaValue},
+            uses::{visit_call_uses, visit_inst_uses, visit_terminator_uses},
         },
         jit::wasm::primitive_op::{self, PrimitiveOpKind},
     },
@@ -100,12 +100,12 @@ fn fold_constants_into_operands(
             }
         }
     }
-    mark_terminator_uses(&terminator, value_base, used_in_terminator);
+    // Neither edges nor calls can take a constant in place of a value.
+    let mut keep = |value| mark_value_use(value, value_base, used_in_terminator);
+    visit_terminator_uses(&terminator, &mut keep);
     for inst in &ops {
         if inst.op == SsaOp::CALL {
-            if let Some(call) = program.call_ops.get(inst.meta as usize) {
-                mark_call_op_uses(call, value_base, used_in_terminator);
-            }
+            visit_call_uses(&program.call_ops[usize::from(inst.meta)], &mut keep);
         }
     }
 
@@ -196,43 +196,9 @@ fn fold_constants_into_operands(
     // Pass 3: compute which SSA values are still used, including terminator,
     // then drop dead Const producers.
     for inst in &ops {
-        if inst.op.is_primitive() {
-            for operand in inst.args.iter() {
-                if let Some(value) = operand.as_value() {
-                    mark_value_use(value, value_base, still_used);
-                }
-            }
-            let pool_idx = inst.op.as_primitive_idx().expect("primitive op") as usize;
-            let kind = &program.primitive_pool[pool_idx];
-            let extra_count = primitive_op::stack_effect(kind).0.saturating_sub(2);
-            if extra_count != 0 {
-                let start = inst.meta as usize;
-                let end = start
-                    .checked_add(extra_count)
-                    .expect("primitive extra_args index overflow");
-                if let Some(operands) = extra_args.get(start..end) {
-                    for operand in operands {
-                        if let Some(value) = operand.as_value() {
-                            mark_value_use(value, value_base, still_used);
-                        }
-                    }
-                }
-            }
-        } else {
-            match inst.op {
-                SsaOp::SPILL | SsaOp::CELL_SET_SLOT | SsaOp::CELL_SET_CACHE => {
-                    if let Some(value) = inst.args[0].as_value() {
-                        mark_value_use(value, value_base, still_used);
-                    }
-                }
-                SsaOp::CALL => {
-                    if let Some(call) = program.call_ops.get(inst.meta as usize) {
-                        mark_call_op_uses(call, value_base, still_used);
-                    }
-                }
-                _ => {}
-            }
-        }
+        visit_inst_uses(inst, program, &extra_args, |value| {
+            mark_value_use(value, value_base, still_used)
+        });
     }
     for (index, used) in used_in_terminator.iter().copied().enumerate() {
         if used {
@@ -1023,94 +989,6 @@ fn value_slot_mut<'a, T>(slots: &'a mut [T], base: SsaValue, value: SsaValue) ->
 fn mark_value_use(value: SsaValue, base: SsaValue, used: &mut [bool]) {
     if let Some(slot) = value_slot_mut(used, base, value) {
         *slot = true;
-    }
-}
-
-fn mark_terminator_uses(term: &SsaTerminator, base: SsaValue, used: &mut [bool]) {
-    let mut mark = |value: SsaValue| {
-        mark_value_use(value, base, used);
-    };
-    match term {
-        SsaTerminator::Goto(edge) => {
-            for binding in &edge.bindings {
-                mark(binding.value);
-            }
-        }
-        SsaTerminator::Branch {
-            cond,
-            then_edge,
-            else_edge,
-        } => {
-            mark(*cond);
-            for binding in &then_edge.bindings {
-                mark(binding.value);
-            }
-            for binding in &else_edge.bindings {
-                mark(binding.value);
-            }
-        }
-        SsaTerminator::BrTable { index, entries } => {
-            mark(*index);
-            for edge in entries {
-                for binding in &edge.bindings {
-                    mark(binding.value);
-                }
-            }
-        }
-        SsaTerminator::Return { .. }
-        | SsaTerminator::TrapUnreachable
-        | SsaTerminator::EhThrow { .. }
-        | SsaTerminator::EhThrowRef { .. } => {}
-        SsaTerminator::ReturnScalar { result, .. } => {
-            mark_scalar_result_uses(result, base, used);
-        }
-        SsaTerminator::TailCallDirect { args, .. } => {
-            mark_call_args_uses(args, base, used);
-        }
-        SsaTerminator::TailCallIndirect { index, args, .. } => {
-            mark_call_operand_uses(index, base, used);
-            mark_call_args_uses(args, base, used);
-        }
-        SsaTerminator::TailCallRef {
-            callee_ref, args, ..
-        } => {
-            mark_call_operand_uses(callee_ref, base, used);
-            mark_call_args_uses(args, base, used);
-        }
-    }
-}
-
-fn mark_call_op_uses(call: &SsaCallOp, base: SsaValue, used: &mut [bool]) {
-    match call {
-        SsaCallOp::CallDirect { args, .. } => mark_call_args_uses(args, base, used),
-        SsaCallOp::CallIndirect { index, args, .. } => {
-            mark_call_operand_uses(index, base, used);
-            mark_call_args_uses(args, base, used);
-        }
-        SsaCallOp::CallRef {
-            callee_ref, args, ..
-        } => {
-            mark_call_operand_uses(callee_ref, base, used);
-            mark_call_args_uses(args, base, used);
-        }
-    }
-}
-
-fn mark_call_args_uses(args: &SsaCallArgs, base: SsaValue, used: &mut [bool]) {
-    for arg in &args.live_suffix {
-        mark_value_use(arg.value, base, used);
-    }
-}
-
-fn mark_call_operand_uses(loc: &SsaCallOperandLoc, base: SsaValue, used: &mut [bool]) {
-    if let SsaCallOperandLoc::Live { value, .. } = loc {
-        mark_value_use(*value, base, used);
-    }
-}
-
-fn mark_scalar_result_uses(loc: &SsaScalarResultLoc, base: SsaValue, used: &mut [bool]) {
-    if let SsaScalarResultLoc::Live { value, .. } = loc {
-        mark_value_use(*value, base, used);
     }
 }
 

@@ -46,6 +46,7 @@ use tracked_alloc::collections::BTreeMap;
 use crate::vm::jit::middle::{
     cell::CellId,
     ssa_ir::ir::{DecodedOperand, SsaInst, SsaOp, SsaOperand, SsaProgram, SsaTerminator, SsaValue},
+    ssa_ir::uses::{visit_call_uses, visit_terminator_uses},
 };
 use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
 
@@ -873,7 +874,9 @@ fn single_local_set_use(
         }
         if inst.op == SsaOp::CALL {
             if let Some(call) = program.call_ops.get(inst.meta as usize) {
-                if call_op_uses_value(call, loaded) {
+                let mut used = false;
+                visit_call_uses(call, |value| used |= value == loaded);
+                if used {
                     return None;
                 }
             }
@@ -886,10 +889,9 @@ fn single_local_set_use(
     {
         return None;
     }
-    if terminator_uses_value(&block.terminator, loaded) {
-        return None;
-    }
-    if nonbranch_terminator_uses_value(&block.terminator, loaded) {
+    let mut used = false;
+    visit_terminator_uses(&block.terminator, |value| used |= value == loaded);
+    if used {
         return None;
     }
     set_index
@@ -1126,59 +1128,4 @@ fn apply_rewrite(program: &mut SsaProgram, rewrite: &Rewrite) {
         SsaOp::CELL_SET_SLOT | SsaOp::CELL_SET_CACHE
     ));
     set.args[0] = SsaOperand::value(add_value);
-}
-
-fn call_op_uses_value(
-    call: &crate::vm::jit::middle::ssa_ir::ir::SsaCallOp,
-    value: SsaValue,
-) -> bool {
-    use crate::vm::jit::middle::ssa_ir::ir::{SsaCallOp, SsaCallOperandLoc};
-    let args_use = |args: &crate::vm::jit::middle::ssa_ir::ir::SsaCallArgs| {
-        args.live_suffix.iter().any(|arg| arg.value == value)
-    };
-    let loc_uses = |loc: &SsaCallOperandLoc| matches!(loc, SsaCallOperandLoc::Live { value: v, .. } if *v == value);
-    match call {
-        SsaCallOp::CallDirect { args, .. } => args_use(args),
-        SsaCallOp::CallIndirect { args, index, .. } => args_use(args) || loc_uses(index),
-        SsaCallOp::CallRef {
-            args, callee_ref, ..
-        } => args_use(args) || loc_uses(callee_ref),
-    }
-}
-
-fn nonbranch_terminator_uses_value(terminator: &SsaTerminator, value: SsaValue) -> bool {
-    use crate::vm::jit::middle::ssa_ir::ir::{SsaCallOperandLoc, SsaScalarResultLoc};
-    let loc_uses = |loc: &SsaCallOperandLoc| matches!(loc, SsaCallOperandLoc::Live { value: v, .. } if *v == value);
-    let args_use = |args: &crate::vm::jit::middle::ssa_ir::ir::SsaCallArgs| {
-        args.live_suffix.iter().any(|arg| arg.value == value)
-    };
-    match terminator {
-        SsaTerminator::ReturnScalar { result, .. } => {
-            matches!(result, SsaScalarResultLoc::Live { value: v, .. } if *v == value)
-        }
-        SsaTerminator::TailCallDirect { args, .. } => args_use(args),
-        SsaTerminator::TailCallIndirect { args, index, .. } => args_use(args) || loc_uses(index),
-        SsaTerminator::TailCallRef {
-            args, callee_ref, ..
-        } => args_use(args) || loc_uses(callee_ref),
-        _ => false,
-    }
-}
-
-fn terminator_uses_value(terminator: &SsaTerminator, value: SsaValue) -> bool {
-    let edge_uses = |edge: &crate::vm::jit::middle::ssa_ir::ir::SsaEdge| {
-        edge.bindings.iter().any(|binding| binding.value == value)
-    };
-    match terminator {
-        SsaTerminator::Goto(edge) => edge_uses(edge),
-        SsaTerminator::Branch {
-            cond,
-            then_edge,
-            else_edge,
-        } => *cond == value || edge_uses(then_edge) || edge_uses(else_edge),
-        SsaTerminator::BrTable { index, entries } => {
-            *index == value || entries.iter().any(edge_uses)
-        }
-        _ => false,
-    }
 }

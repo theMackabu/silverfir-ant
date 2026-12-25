@@ -4,10 +4,9 @@ use crate::{
     error::WasmError,
     vm::jit::middle::{
         cell::CellId,
-        ssa_ir::ir::{
-            DecodedOperand, SsaBlock, SsaCallArgs, SsaCallOp, SsaCallOperandLoc, SsaEdge, SsaInst,
-            SsaInstView, SsaOp, SsaOperand, SsaProgram, SsaScalarResultLoc, SsaTerminator,
-            SsaValue,
+        ssa_ir::{
+            ir::{SsaBlock, SsaInst, SsaOp, SsaOperand, SsaProgram, SsaValue},
+            uses::{visit_inst_uses, visit_terminator_uses},
         },
     },
 };
@@ -72,13 +71,6 @@ impl RemainingUses {
     }
 }
 
-fn count_operand_use(operand: SsaOperand, uses: &mut RemainingUses) {
-    if let DecodedOperand::Value(v) = operand.decode() {
-        uses.record(v);
-    }
-    // Const / None operands have no SsaValue reference to track.
-}
-
 /// Use counts for `block`, built in `reuse`'s storage.
 pub(super) fn compute_remaining_uses(
     block: &SsaBlock,
@@ -87,21 +79,8 @@ pub(super) fn compute_remaining_uses(
 ) -> RemainingUses {
     let mut uses = reuse;
     uses.clear();
-    for (inst_idx, inst) in block.ops.iter().enumerate() {
-        for operand in inst.args {
-            count_operand_use(operand, &mut uses);
-        }
-        if inst.op == SsaOp::CALL {
-            count_call_uses(&program.call_ops[inst.meta as usize], &mut uses);
-        } else if inst.op.is_primitive() && !block.extra_args.is_empty() {
-            // Only a decoded view knows how many operands overflow the two
-            // inline ones, and few blocks have any.
-            if let SsaInstView::Value { args, .. } = block.view(inst_idx, program) {
-                for operand in args.iter().skip(inst.args.len()) {
-                    count_operand_use(operand, &mut uses);
-                }
-            }
-        }
+    for inst in &block.ops {
+        visit_inst_uses(inst, program, &block.extra_args, |value| uses.record(value));
     }
 
     // Linear SSA: ops use each value once. Only the terminator's edges may use
@@ -112,84 +91,9 @@ pub(super) fn compute_remaining_uses(
         block.id,
     );
 
-    match &block.terminator {
-        SsaTerminator::Goto(edge) => count_edge_uses(edge, &mut uses),
-        SsaTerminator::Branch {
-            cond,
-            then_edge,
-            else_edge,
-        } => {
-            uses.record(*cond);
-            count_edge_uses(then_edge, &mut uses);
-            count_edge_uses(else_edge, &mut uses);
-        }
-        SsaTerminator::BrTable { index, entries } => {
-            uses.record(*index);
-            for edge in entries {
-                count_edge_uses(edge, &mut uses);
-            }
-        }
-        SsaTerminator::Return { .. }
-        | SsaTerminator::TrapUnreachable
-        | SsaTerminator::EhThrow { .. }
-        | SsaTerminator::EhThrowRef { .. } => {}
-        SsaTerminator::ReturnScalar { result, .. } => {
-            count_scalar_result_loc_use(result, &mut uses);
-        }
-        SsaTerminator::TailCallDirect { args, .. } => count_call_args_uses(args, &mut uses),
-        SsaTerminator::TailCallIndirect { args, index, .. } => {
-            count_call_args_uses(args, &mut uses);
-            count_call_operand_loc_use(index, &mut uses);
-        }
-        SsaTerminator::TailCallRef {
-            args, callee_ref, ..
-        } => {
-            count_call_args_uses(args, &mut uses);
-            count_call_operand_loc_use(callee_ref, &mut uses);
-        }
-    }
+    visit_terminator_uses(&block.terminator, |value| uses.record(value));
 
     uses
-}
-
-fn count_edge_uses(edge: &SsaEdge, uses: &mut RemainingUses) {
-    for binding in &edge.bindings {
-        uses.record(binding.value);
-    }
-}
-
-fn count_call_uses(call: &SsaCallOp, uses: &mut RemainingUses) {
-    match call {
-        SsaCallOp::CallDirect { args, .. } => count_call_args_uses(args, uses),
-        SsaCallOp::CallIndirect { args, index, .. } => {
-            count_call_args_uses(args, uses);
-            count_call_operand_loc_use(index, uses);
-        }
-        SsaCallOp::CallRef {
-            args, callee_ref, ..
-        } => {
-            count_call_args_uses(args, uses);
-            count_call_operand_loc_use(callee_ref, uses);
-        }
-    }
-}
-
-fn count_call_args_uses(args: &SsaCallArgs, uses: &mut RemainingUses) {
-    for arg in &args.live_suffix {
-        uses.record(arg.value);
-    }
-}
-
-fn count_call_operand_loc_use(loc: &SsaCallOperandLoc, uses: &mut RemainingUses) {
-    if let SsaCallOperandLoc::Live { value, .. } = loc {
-        uses.record(*value);
-    }
-}
-
-fn count_scalar_result_loc_use(loc: &SsaScalarResultLoc, uses: &mut RemainingUses) {
-    if let SsaScalarResultLoc::Live { value, .. } = loc {
-        uses.record(*value);
-    }
 }
 
 pub(super) fn single_result(results: &[SsaValue]) -> Result<SsaValue, WasmError> {
