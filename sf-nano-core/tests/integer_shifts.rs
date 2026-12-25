@@ -118,7 +118,7 @@ fn constant_shift_counts_wrap_at_the_width() {
     let mut functions = String::new();
     let mut expected = Vec::new();
     const X: i64 = 0x8123_4567_89ab_cdef_u64 as i64;
-    for count in [0, 1, 31, 32, 33, 63, 64, 65] {
+    for count in 0..=65 {
         for op in ["shl", "shr_s", "shr_u", "rotl", "rotr"] {
             let (x, n) = (X as i32, count as u32);
             let narrow = match op {
