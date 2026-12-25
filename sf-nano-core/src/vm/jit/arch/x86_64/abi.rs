@@ -90,6 +90,41 @@ const _: () = assert!(
     "FP register plan must account for all 16 XMM registers"
 );
 
+/// The GP dynamic registers saved around a C helper call, in push order. RAX
+/// and RDX are backend-owned, not dynamic. Win64 callees preserve RSI and RDI,
+/// which are saved there all the same.
+pub(super) const CALLER_CLOBBERED_GP_DYNAMIC: &[X86Reg] = &[
+    X86Reg::RSI,
+    X86Reg::RDI,
+    X86Reg::R8,
+    X86Reg::R9,
+    X86Reg::R10,
+    X86Reg::R11,
+    X86Reg::RCX,
+];
+
+const _: () = {
+    const fn contains(regs: &[X86Reg], reg: X86Reg) -> bool {
+        let mut n = 0;
+        while n < regs.len() {
+            if regs[n] as u8 == reg as u8 {
+                return true;
+            }
+            n += 1;
+        }
+        false
+    }
+    let mut n = 0;
+    while n < REG_PLAN.gp_dynamic.len() {
+        let reg = REG_PLAN.gp_dynamic[n];
+        assert!(
+            contains(CALLER_CLOBBERED_GP_DYNAMIC, reg) || contains(callconv::CALLEE_SAVED_GP, reg),
+            "a C call may change a dynamic register that is not saved around it"
+        );
+        n += 1;
+    }
+};
+
 #[inline]
 pub(super) fn callee_saved_gp_regs() -> &'static [X86Reg] {
     callconv::CALLEE_SAVED_GP

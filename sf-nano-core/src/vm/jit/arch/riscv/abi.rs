@@ -416,6 +416,44 @@ pub(crate) const fn callee_saved_fp_count() -> usize {
     REG_PLAN.callee_saved_fp.len()
 }
 
+// A C callee preserves s0-s11 and fs0-fs11, which have the same numbers in both
+// banks. RA is not among them: the call itself writes it.
+const _: () = {
+    const fn callee_preserves(reg: u32) -> bool {
+        matches!(reg, 8 | 9 | 18..=27)
+    }
+    let mut n = 0;
+    while n < REG_PLAN.gp_dynamic.len() {
+        let reg = REG_PLAN.gp_dynamic[n] as u8;
+        let mut kept = callee_preserves(reg as u32);
+        let mut m = 0;
+        while m < REG_PLAN.gp_dynamic_caller_saved.len() {
+            kept |= REG_PLAN.gp_dynamic_caller_saved[m] as u8 == reg;
+            m += 1;
+        }
+        assert!(
+            kept,
+            "a C call may change a dynamic register that is not saved around it"
+        );
+        n += 1;
+    }
+    let mut n = 0;
+    while n < REG_PLAN.fp_dynamic.len() {
+        let reg = REG_PLAN.fp_dynamic[n].idx();
+        let mut kept = callee_preserves(reg);
+        let mut m = 0;
+        while m < REG_PLAN.fp_dynamic_caller_saved.len() {
+            kept |= REG_PLAN.fp_dynamic_caller_saved[m].idx() == reg;
+            m += 1;
+        }
+        assert!(
+            kept,
+            "a C call may change a dynamic FP register that is not saved around it"
+        );
+        n += 1;
+    }
+};
+
 #[inline]
 pub(crate) fn gp_dynamic_caller_saved_regs() -> &'static [RiscvReg] {
     REG_PLAN.gp_dynamic_caller_saved

@@ -3164,27 +3164,17 @@ impl<'a> X86_64Backend<'a> {
     /// Save caller-clobbered GP dynamic registers to the system stack before a
     /// C helper call.
     pub(super) fn save_caller_clobbered_gp_dynamic(&mut self) {
-        // Push the caller-clobbered dynamic GP subset. `RAX` and `RDX` are
-        // backend-owned on x86_64, not dynamic.
-        enc::push(&mut self.core.text, X86Reg::RSI);
-        enc::push(&mut self.core.text, X86Reg::RDI);
-        enc::push(&mut self.core.text, X86Reg::R8);
-        enc::push(&mut self.core.text, X86Reg::R9);
-        enc::push(&mut self.core.text, X86Reg::R10);
-        enc::push(&mut self.core.text, X86Reg::R11);
-        enc::push(&mut self.core.text, X86Reg::RCX);
+        for &reg in super::abi::CALLER_CLOBBERED_GP_DYNAMIC {
+            enc::push(&mut self.core.text, reg);
+        }
     }
 
     /// Restore caller-clobbered GP dynamic registers from the system stack
     /// after a C helper call.
     pub(super) fn restore_caller_clobbered_gp_dynamic(&mut self) {
-        enc::pop(&mut self.core.text, X86Reg::RCX);
-        enc::pop(&mut self.core.text, X86Reg::R11);
-        enc::pop(&mut self.core.text, X86Reg::R10);
-        enc::pop(&mut self.core.text, X86Reg::R9);
-        enc::pop(&mut self.core.text, X86Reg::R8);
-        enc::pop(&mut self.core.text, X86Reg::RDI);
-        enc::pop(&mut self.core.text, X86Reg::RSI);
+        for &reg in super::abi::CALLER_CLOBBERED_GP_DYNAMIC.iter().rev() {
+            enc::pop(&mut self.core.text, reg);
+        }
     }
 
     /// Indexed load through one [base + index + disp] instruction. A

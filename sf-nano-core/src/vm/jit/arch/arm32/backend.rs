@@ -775,58 +775,33 @@ impl<'a> Arm32Backend<'a> {
     // ── Caller-saved register spill / restore ────────────────────────────
 
     pub(super) fn spill_caller_saved_gp_regs(&mut self) {
-        // Keep SP 8-byte aligned across helper calls while preserving the
-        // caller-clobbered GP dynamic subset. R9 is platform-defined under
-        // AAPCS, so the JIT cannot rely on host helpers preserving it.
-        self.core
-            .text
-            .emit_u32(enc::sub_imm(Arm32Reg::SP, Arm32Reg::SP, 24, 0));
-        self.core
-            .text
-            .emit_u32(enc::str_imm(Arm32Reg::R0, Arm32Reg::SP, 0));
-        self.core
-            .text
-            .emit_u32(enc::str_imm(Arm32Reg::R1, Arm32Reg::SP, 4));
-        self.core
-            .text
-            .emit_u32(enc::str_imm(Arm32Reg::R2, Arm32Reg::SP, 8));
-        self.core
-            .text
-            .emit_u32(enc::str_imm(Arm32Reg::R3, Arm32Reg::SP, 12));
-        self.core
-            .text
-            .emit_u32(enc::str_imm(Arm32Reg::R9, Arm32Reg::SP, 16));
+        self.core.text.emit_u32(enc::sub_imm(
+            Arm32Reg::SP,
+            Arm32Reg::SP,
+            abi::CALLER_SAVED_GP_BYTES,
+            0,
+        ));
+        for (slot, &reg) in abi::CALLER_SAVED_GP_DYNAMIC.iter().enumerate() {
+            self.core
+                .text
+                .emit_u32(enc::str_imm(reg, Arm32Reg::SP, slot as i32 * 4));
+        }
     }
 
     pub(super) fn restore_caller_saved_gp_regs(&mut self, preserved: &[Arm32Reg]) {
-        if !preserved.contains(&Arm32Reg::R0) {
-            self.core
-                .text
-                .emit_u32(enc::ldr_imm(Arm32Reg::R0, Arm32Reg::SP, 0));
+        for (slot, &reg) in abi::CALLER_SAVED_GP_DYNAMIC.iter().enumerate() {
+            if !preserved.contains(&reg) {
+                self.core
+                    .text
+                    .emit_u32(enc::ldr_imm(reg, Arm32Reg::SP, slot as i32 * 4));
+            }
         }
-        if !preserved.contains(&Arm32Reg::R1) {
-            self.core
-                .text
-                .emit_u32(enc::ldr_imm(Arm32Reg::R1, Arm32Reg::SP, 4));
-        }
-        if !preserved.contains(&Arm32Reg::R2) {
-            self.core
-                .text
-                .emit_u32(enc::ldr_imm(Arm32Reg::R2, Arm32Reg::SP, 8));
-        }
-        if !preserved.contains(&Arm32Reg::R3) {
-            self.core
-                .text
-                .emit_u32(enc::ldr_imm(Arm32Reg::R3, Arm32Reg::SP, 12));
-        }
-        if !preserved.contains(&Arm32Reg::R9) {
-            self.core
-                .text
-                .emit_u32(enc::ldr_imm(Arm32Reg::R9, Arm32Reg::SP, 16));
-        }
-        self.core
-            .text
-            .emit_u32(enc::add_imm(Arm32Reg::SP, Arm32Reg::SP, 24, 0));
+        self.core.text.emit_u32(enc::add_imm(
+            Arm32Reg::SP,
+            Arm32Reg::SP,
+            abi::CALLER_SAVED_GP_BYTES,
+            0,
+        ));
     }
 
     // ── Stack-staged value moves ─────────────────────────────────────────

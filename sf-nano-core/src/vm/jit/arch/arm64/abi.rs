@@ -424,6 +424,41 @@ pub(super) fn fp_machine_reg(index: usize) -> Option<Arm64FpReg> {
 // the caller-clobbered dynamic subset because any of those regs may carry live
 // JIT state when control crosses into a C helper.
 
+// A C callee preserves x19-x29 and the low halves of v8-v15, so vector builds
+// save those too. x30 is not among them: the call itself writes it.
+const _: () = {
+    let mut n = 0;
+    while n < REG_PLAN.gp_dynamic.len() {
+        let reg = REG_PLAN.gp_dynamic[n].index();
+        let mut kept = matches!(reg, 19..=29);
+        let mut m = 0;
+        while m < REG_PLAN.gp_dynamic_caller_saved.len() {
+            kept |= REG_PLAN.gp_dynamic_caller_saved[m].index() == reg;
+            m += 1;
+        }
+        assert!(
+            kept,
+            "a C call may change a dynamic register that is not saved around it"
+        );
+        n += 1;
+    }
+    let mut n = 0;
+    while n < REG_PLAN.fp_dynamic.len() {
+        let reg = REG_PLAN.fp_dynamic[n].index();
+        let mut kept = cfg!(not(sf_has_simd)) && matches!(reg, 8..=15);
+        let mut m = 0;
+        while m < REG_PLAN.fp_dynamic_caller_saved.len() {
+            kept |= REG_PLAN.fp_dynamic_caller_saved[m].index() == reg;
+            m += 1;
+        }
+        assert!(
+            kept,
+            "a C call may change a dynamic FP register that is not saved around it"
+        );
+        n += 1;
+    }
+};
+
 pub(super) fn gp_dynamic_caller_saved_regs() -> &'static [Arm64Reg] {
     REG_PLAN.gp_dynamic_caller_saved
 }
@@ -468,8 +503,7 @@ pub(super) const PRESERVED_HELPER_FRAME_SIZE: u32 = {
 #[cfg(test)]
 mod tests {
     use super::{
-        compile_backend_config, gp, gp_dynamic_caller_saved_regs, map_reg, GP_INTERNAL_SCRATCH,
-        MACHINE_FIXED_REG_COUNT, REG_PLAN,
+        compile_backend_config, gp, map_reg, GP_INTERNAL_SCRATCH, MACHINE_FIXED_REG_COUNT,
     };
     use crate::vm::jit::machine::machine_ir::MachineReg;
 
@@ -488,18 +522,5 @@ mod tests {
             map_reg(MachineReg(MACHINE_FIXED_REG_COUNT + 22)).unwrap(),
             gp(29)
         );
-    }
-
-    #[test]
-    fn helpers_save_every_dynamic_register_a_c_call_may_change() {
-        for reg in REG_PLAN.gp_dynamic {
-            let survives_a_c_call = (19..=29).contains(&reg.index());
-            assert_ne!(
-                gp_dynamic_caller_saved_regs().contains(reg),
-                survives_a_c_call,
-                "x{}",
-                reg.index()
-            );
-        }
     }
 }
