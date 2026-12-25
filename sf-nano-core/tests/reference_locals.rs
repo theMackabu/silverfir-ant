@@ -1,6 +1,9 @@
 //! A local of a reference type that nothing has written is null. Its slot may
 //! hold anything before, and zero is a valid reference.
-use sf_nano_core::{Config, Engine, Instance, Tier, Value};
+use sf_nano_core::{
+    Config, Engine, Import, Instance, InstanceId, Module, RuntimeWorld, Tier, Value,
+};
+use std::{cell::Cell, rc::Rc};
 
 fn run(tier: Tier, wat: &str, argument: i32) -> Result<i32, String> {
     let wasm = wat::parse_str(wat).unwrap();
@@ -93,6 +96,53 @@ fn an_unwritten_local_is_no_function() {
               (table.set 0 (i32.const 0) (local.get $r))
               (call_indirect (type $v) (i32.const 0))))"#;
         assert!(run(tier, wat, 0).is_err(), "{tier:?}");
+    }
+}
+
+/// A call that a host function makes back into the module may run on the stack
+/// of the call that waits for the host, right behind its frame.
+#[test]
+fn locals_are_null_in_a_call_from_a_host_function() {
+    const GUEST: &str = r#"(module
+        (import "" "call" (func $host (param i32) (result i32)))
+        (elem declare func $walk)
+        (func $walk (export "walk") (param $depth i32) (result i32)
+          (local $function funcref) (local $number i64) (local $object externref)
+          (local $sum i32)
+          (local.set $sum
+            (i32.add (i32.add (ref.is_null (local.get $function)) (i64.eqz (local.get $number)))
+                     (ref.is_null (local.get $object))))
+          (local.set $function (ref.func $walk))
+          (local.set $number (i64.const 0x123456789abcdef))
+          ;; numbers that wait on the stack while the host runs
+          (i32.const 1000) (i32.const 2000) (i32.const 3000) (i32.const 4000)
+          (if (result i32) (local.get $depth)
+            (then (call $host (i32.sub (local.get $depth) (i32.const 1))))
+            (else (i32.const 0)))
+          (local.set $depth)
+          drop drop drop drop
+          ;; still set after the host is back
+          (if (i32.or (ref.is_null (local.get $function)) (i64.eqz (local.get $number)))
+            (then unreachable))
+          (i32.add (local.get $sum) (local.get $depth))))"#;
+    for tier in Tier::ALL.iter().copied() {
+        let mut world = RuntimeWorld::new();
+        let guest = Rc::new(Cell::new(None::<InstanceId>));
+        let host = {
+            let (handle, guest) = (world.handle(), Rc::clone(&guest));
+            Import::func("", "call", move |_, arguments, results| {
+                results[0] = handle.invoke(guest.get().unwrap(), 1, arguments)?[0].clone();
+                Ok(())
+            })
+        };
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let module = Module::new("guest", &wat::parse_str(GUEST).unwrap()).unwrap();
+        let id = world.instantiate(&engine, module, &[host]).unwrap();
+        guest.set(Some(id));
+        for depth in [0, 1, 5, 5, 20] {
+            let result = world.handle().invoke(id, 1, &[Value::I32(depth)]).unwrap();
+            assert_eq!(result[0], Value::I32(3 * (depth + 1)), "{tier:?} {depth}");
+        }
     }
 }
 
