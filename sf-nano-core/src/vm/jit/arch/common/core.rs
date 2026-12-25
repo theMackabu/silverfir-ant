@@ -5,7 +5,7 @@ use crate::{
     vm::{
         jit::backend::BackendConfig,
         jit::machine::machine_ir::{
-            fp_reg_index, is_fp_reg, MachineBlock, MachineBlockId, MachineBlockParam,
+            fp_reg_index, is_fp_reg, MachineBlock, MachineBlockId, MachineBlockParam, MachineEdge,
             MachineFloatWidth, MachineFuncId, MachineFunction, MachineFunctionAbi, MachineParamLoc,
             MachineReg, MachineRegOwner, MachineStorageType, MachineTerminator, MachineTrapKind,
             MachineValue, MACHINE_FIXED_REG_COUNT,
@@ -67,6 +67,8 @@ pub(crate) struct CompilerCore<'a> {
     pub labels: collections::Vec<Option<usize>>,
     pub block_labels: collections::Vec<usize>,
     pub edge_stubs: collections::Vec<EdgeStub>,
+    /// Labels for failed calls under a handler, with the handler's block.
+    pub catch_stubs: collections::Vec<(usize, MachineBlockId)>,
     pub resolved_ptr_patches: collections::Vec<LocalPtrPatch>,
     pub local_ptr_patches: collections::Vec<PendingLocalPtrPatch>,
     pub direct_call_patches: collections::Vec<DirectCallPatch>,
@@ -157,6 +159,7 @@ impl<'a> CompilerCore<'a> {
             local_ptr_patches: collections::Vec::new(),
             direct_call_patches: collections::Vec::new(),
             deferred_traps: collections::Vec::new(),
+            catch_stubs: collections::Vec::new(),
             fp_reg_widths,
             #[cfg(any(sf_backend_armv7a, sf_backend_thumbm, sf_backend_riscv32))]
             low32_dead_hi_defs,
@@ -245,6 +248,16 @@ impl<'a> CompilerCore<'a> {
     pub(crate) fn new_label(&mut self) -> usize {
         let label = self.labels.len();
         self.labels.push(None);
+        label
+    }
+
+    /// Where a call goes that returns an error status.
+    pub(crate) fn failed_call_label(&mut self, on_throw: Option<&MachineEdge>) -> usize {
+        let Some(edge) = on_throw else {
+            return self.body_local_error_label;
+        };
+        let label = self.new_label();
+        self.catch_stubs.push((label, edge.target));
         label
     }
 
@@ -628,6 +641,7 @@ fn extend_block_trace(
                     worklist.push(edge.target);
                 }
             }
+            // The handler comes last, with the blocks no trace reaches.
             MachineTerminator::Call { success, .. } => {
                 fallthrough = Some(success.target);
             }

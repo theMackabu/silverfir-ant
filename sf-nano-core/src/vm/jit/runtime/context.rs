@@ -50,8 +50,8 @@ use crate::{
 };
 
 /// Runtime escape state for a single wasm invocation. Thrown wasm exceptions
-/// are carried separately from host-level `WasmError` traps so future
-/// catch-dispatcher blocks can discriminate at the call boundary.
+/// are carried separately from host-level `WasmError` traps, which no
+/// handler catches.
 #[derive(Debug, Default)]
 pub(crate) enum PendingEscape {
     #[default]
@@ -134,7 +134,7 @@ pub(crate) struct NativeContext {
     pub(crate) current_module: *const ModuleInst,
     pub(crate) error: Option<WasmError>,
     /// Pending wasm exception / trap in transit between runtime-call entry
-    /// and the catch-dispatcher block (or the function escape path).
+    /// and the handler that catches it (or the function escape path).
     pub(crate) pending_escape: PendingEscape,
     /// End of the guarded wasm-stack reservation. Only used by the
     /// guard-page signal handler to classify stack overflow faults.
@@ -154,6 +154,9 @@ pub(crate) struct NativeContext {
     synced_module_revision: Option<u64>,
     synced_epoch: Option<usize>,
     dispatch_gp_unit_bytes: u8,
+    /// Whether the last runtime call that catches left `pending_escape` set.
+    /// JIT code reads it.
+    pub(crate) exception_in_flight: u32,
     stack: Option<NativeStack>,
     stack_top: *mut u64,
     activations: u32,
@@ -820,6 +823,7 @@ impl NativeContextBox {
                 synced_module_revision: None,
                 synced_epoch: None,
                 dispatch_gp_unit_bytes: core::mem::size_of::<usize>() as u8,
+                exception_in_flight: 0,
                 stack: None,
                 stack_top: core::ptr::null_mut(),
                 activations: 0,

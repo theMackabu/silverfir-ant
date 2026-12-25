@@ -1152,7 +1152,9 @@ impl<'a> BlockLowerContext<'a> {
 
     fn single_successor_target(&self) -> Option<u32> {
         match &self.block.terminator {
-            SsaTerminator::Goto(edge) => Some(edge.target.0),
+            SsaTerminator::Goto(edge) | SsaTerminator::OnThrow { next: edge, .. } => {
+                Some(edge.target.0)
+            }
             SsaTerminator::Branch {
                 then_edge,
                 else_edge,

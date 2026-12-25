@@ -99,7 +99,10 @@ pub(crate) fn inline_small_calls(
         if body.params != params || body.results != results {
             continue;
         }
-        let extra_ops = body.ops.len() + usize::from(body.local_count) * 2;
+        let mut extra_ops = body.ops.len() + usize::from(body.local_count) * 2;
+        if handler_in(caller.ops.get(index + 1)).is_some() {
+            extra_ops += body.ops.iter().filter(|op| is_call(&op.kind)).count();
+        }
         let Some(local_count) = caller.local_count.checked_add(body.local_count) else {
             continue;
         };
@@ -131,13 +134,20 @@ pub(crate) fn inline_small_calls(
     let mut caller_ops = collections::Vec::with_capacity(old_ops.len());
     caller.ops.reserve(old_ops.len() + added_ops);
     let mut expansion = expansions.iter().peekable();
-    for (index, op) in old_ops.into_iter().enumerate() {
+    let mut old_ops = old_ops.into_iter().enumerate().peekable();
+    while let Some((index, op)) = old_ops.next() {
         offsets[index] = caller.ops.len();
         if let Some(&&(site, body_id, local_base)) = expansion.peek() {
             if site == index {
                 let body = &bodies[usize::from(body_id)];
-                append_body(caller, body, local_base);
+                let handler = handler_in(old_ops.peek().map(|(_, op)| op));
+                append_body(caller, body, local_base, handler, &mut caller_ops);
                 expansion.next();
+                if handler.is_some() {
+                    // The calls in the body have it now, if there are any.
+                    offsets[index + 1] = caller.ops.len();
+                    old_ops.next();
+                }
                 continue;
             }
         }
@@ -163,14 +173,7 @@ fn inline_body(program: SemanticProgram) -> Option<InlineBody> {
         // Expanding a straight-line wrapper leaves all inner calls while
         // growing live locals and frame. Reserve non-leaf expansion for
         // bodies that expose control flow.
-        if program.ops.iter().any(|op| {
-            matches!(
-                op.kind,
-                SemanticOpKind::CallDirect { .. }
-                    | SemanticOpKind::CallIndirect { .. }
-                    | SemanticOpKind::CallRef { .. }
-            )
-        }) {
+        if program.ops.iter().any(|op| is_call(&op.kind)) {
             return None;
         }
         collections::Vec::new()
@@ -181,6 +184,23 @@ fn inline_body(program: SemanticProgram) -> Option<InlineBody> {
         program,
         return_drops,
     })
+}
+
+fn is_call(op: &SemanticOpKind) -> bool {
+    matches!(
+        op,
+        SemanticOpKind::CallDirect { .. }
+            | SemanticOpKind::CallIndirect { .. }
+            | SemanticOpKind::CallRef { .. }
+    )
+}
+
+/// Where exceptions go that a call lets out, given the op after the call.
+fn handler_in(after_call: Option<&SemanticOp>) -> Option<SemanticTarget> {
+    match after_call?.kind {
+        SemanticOpKind::OnThrow { handler } => Some(handler),
+        _ => None,
+    }
 }
 
 fn loop_count(body: &SemanticProgram) -> usize {
@@ -405,7 +425,15 @@ fn structured_return_drops(body: &SemanticProgram) -> Option<collections::Vec<u3
     frames.is_empty().then_some(drops)
 }
 
-fn append_body(caller: &mut SemanticProgram, inline: &InlineBody, local_base: u16) {
+/// `handler` is the one around the call that `inline` replaces, still as an op
+/// of the old caller. `caller_ops` takes the ops with such targets.
+fn append_body(
+    caller: &mut SemanticProgram,
+    inline: &InlineBody,
+    local_base: u16,
+    handler: Option<SemanticTarget>,
+    caller_ops: &mut collections::Vec<usize>,
+) {
     let body = &inline.program;
     for param in (0..body.params).rev() {
         caller.ops.push(SemanticOp {
@@ -444,6 +472,11 @@ fn append_body(caller: &mut SemanticProgram, inline: &InlineBody, local_base: u1
         });
     }
     let body_base = caller.ops.len();
+    // With a handler, every call in the body is followed by one more op.
+    let place = |index: usize| {
+        let calls = body.ops[..index].iter().filter(|op| is_call(&op.kind));
+        body_base + index + handler.map_or(0, |_| calls.count())
+    };
     for (index, op) in body.ops.iter().enumerate() {
         if structured && index + 1 == body.ops.len() {
             break; // The copied function End leaves results on the caller stack.
@@ -472,14 +505,21 @@ fn append_body(caller: &mut SemanticProgram, inline: &InlineBody, local_base: u1
             _ => {}
         }
         if structured {
-            map_targets(&mut op.kind, |index| body_base + index);
+            map_targets(&mut op.kind, place);
         }
         if let Some(types) = body.op_result_types.get(&index) {
             caller
                 .op_result_types
                 .insert(caller.ops.len(), types.clone());
         }
+        let throws = is_call(&op.kind);
         caller.ops.push(op);
+        if let Some(handler) = handler.filter(|_| throws) {
+            caller_ops.push(caller.ops.len());
+            caller.ops.push(SemanticOp {
+                kind: SemanticOpKind::OnThrow { handler },
+            });
+        }
     }
 }
 
@@ -499,7 +539,8 @@ fn map_targets(op: &mut SemanticOpKind, map: impl Fn(usize) -> usize) {
         | SemanticOpKind::BrOnNull { target, .. }
         | SemanticOpKind::BrOnNonNull { target, .. }
         | SemanticOpKind::BrOnCast { target, .. }
-        | SemanticOpKind::BrOnCastFail { target, .. } => relocate(target),
+        | SemanticOpKind::BrOnCastFail { target, .. }
+        | SemanticOpKind::OnThrow { handler: target } => relocate(target),
         SemanticOpKind::BrTable { entries } => {
             for entry in entries {
                 relocate(&mut entry.target);

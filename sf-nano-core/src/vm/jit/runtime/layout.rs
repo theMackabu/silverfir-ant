@@ -71,6 +71,7 @@ pub(crate) struct NativeContextAbiLayout {
     pub globals_len_offset: u32,
     pub store_offset: u32,
     pub current_module_offset: u32,
+    pub exception_in_flight_offset: u32,
     /// Offset of the trailing inline raw-ptr array (`[*mut u64; globals_len]`)
     /// within the runtime context. JIT-emitted `global.get`/`global.set` uses
     /// this as the base for a single indexed load into the tail, followed by
@@ -189,6 +190,8 @@ pub(crate) const fn native_runtime_abi_layout(gp_unit_bytes: u8) -> NativeRuntim
     let globals_len_offset = type_canon_len_offset + ptr;
     let store_offset = globals_len_offset + ptr;
     let current_module_offset = store_offset + ptr;
+    // Like the tail below, a host struct offset: target = host.
+    let exception_in_flight_offset = offset_of!(NativeContext, exception_in_flight) as u32;
     // The inline raw-ptr tail is pinned to the host struct's tail offset
     // (equivalent to `offset_of!(NativeContext, globals_ptrs_tail)` since the
     // marker is the last field of the `#[repr(C)]` struct). This keeps
@@ -223,6 +226,7 @@ pub(crate) const fn native_runtime_abi_layout(gp_unit_bytes: u8) -> NativeRuntim
             globals_len_offset,
             store_offset,
             current_module_offset,
+            exception_in_flight_offset,
             globals_ptrs_inline_offset,
             size,
         },

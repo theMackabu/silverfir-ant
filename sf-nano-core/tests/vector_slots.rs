@@ -246,6 +246,13 @@ fn branches_and_exceptions_carry_vectors_between_scalars() {
                     (block $caught (result {list})
                         (try_table (catch $tag $caught) {arguments} (throw $tag))
                         unreachable)
+                    (return))
+                (func $fail (loop (br_if 0 (i32.const 0))) {arguments} (throw $tag))
+                (func (export \"call\") (result {list})
+                    (i64.const 5)
+                    (block $caught (result {list})
+                        (try_table (catch $tag $caught) (call $fail))
+                        unreachable)
                     (return)))",
             gets(0..types.len()),
         );
@@ -258,6 +265,8 @@ fn branches_and_exceptions_carry_vectors_between_scalars() {
         assert_eq!(got, values, "loop with {types:?}");
         let got = instance.invoke("throw", &[]).unwrap();
         assert_eq!(got, values, "throw with {types:?}");
+        let got = instance.invoke("call", &[]).unwrap();
+        assert_eq!(got, values, "throw in a callee with {types:?}");
     }
 }
 

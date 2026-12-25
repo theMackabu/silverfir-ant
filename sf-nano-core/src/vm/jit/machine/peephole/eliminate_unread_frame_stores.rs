@@ -9,9 +9,8 @@
 //! Besides loads, a frame is read by the callee of a call, from `frame_delta`
 //! up, and by operations not listed in [`leaves_frame_alone`], which are taken
 //! to read all of it, as are returns through the frame. A trap or a return in
-//! registers discards it. Throws caught in the same function are plain
-//! branches, so CFG edges cover them, and cross-call catching must bring a
-//! MachineIR edge to the handler if it is ever built.
+//! registers discards it. A throw caught in the same function is a plain branch,
+//! and a call has an edge to the handler around it, so CFG edges cover both.
 //!
 //! References stay published in the frame, so a word that may hold one is
 //! never removed.
@@ -354,6 +353,7 @@ mod tests {
             },
             results: MachineCallResults::None,
             success: edge(success),
+            on_throw: None,
         }
     }
 

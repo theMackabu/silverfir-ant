@@ -960,6 +960,25 @@ pub(crate) enum SsaCallOp {
         results: FrameSpan,
         result_types: collections::Vec<ValueType>,
     },
+    Exception(ExceptionOp),
+}
+
+/// Runtime operations on the exception in flight. They are calls because
+/// nothing survives them in a register. Their operands are in the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExceptionOp {
+    /// Put the exception a reference names in flight.
+    Raise { exnref: FrameSlot },
+    /// Catch the exception in flight if it has the tag `tag_idx`, or any tag
+    /// if that is `None`, and write its payload and its reference to the
+    /// frame. `payload` and `reference` are empty for what is not wanted.
+    Take {
+        tag_idx: Option<u32>,
+        payload: FrameSpan,
+        reference: FrameSpan,
+    },
+    /// Leave the function with the exception in flight.
+    Rethrow,
 }
 
 /// Explicit CFG terminator.
@@ -974,6 +993,12 @@ pub(crate) enum SsaTerminator {
     BrTable {
         index: SsaValue,
         entries: collections::Vec<SsaEdge>,
+    },
+    /// The block's last call leaves through `handler` if it lets an exception
+    /// out. That edge binds nothing: only the frame is left at that point.
+    OnThrow {
+        next: SsaEdge,
+        handler: SsaEdge,
     },
     Return {
         results: Option<FrameSpan>,

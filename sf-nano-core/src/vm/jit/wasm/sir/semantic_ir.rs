@@ -168,6 +168,31 @@ pub(crate) enum SemanticOpKind {
         arity: u16,
     },
     ThrowRef,
+    /// `throw_ref` under a handler: puts the exception in flight and goes on,
+    /// to the branch to the handler that follows.
+    RaiseRef,
+    /// Follows a call that a `try_table` covers, or a `TakeException`. With an
+    /// exception in flight control goes to `handler`, and otherwise on.
+    OnThrow {
+        handler: SemanticTarget,
+    },
+    /// Starts every block of a handler: from here on the operand stack is just
+    /// `types`, each value in its frame slot and none in a register.
+    StackInFrame {
+        types: collections::Vec<ValueType>,
+    },
+    /// Tries one catch clause on the exception in flight. If it matches, the
+    /// exception is in flight no more, and its payload, of these types, and
+    /// then its reference (if `by_ref`) are in the slots from stack height
+    /// `base` on. No `tag_idx` catches every exception.
+    TakeException {
+        tag_idx: Option<u32>,
+        base: u16,
+        payload: collections::Vec<ValueType>,
+        by_ref: bool,
+    },
+    /// Leaves the function with the exception still in flight.
+    Rethrow,
 }
 
 /// Semantic program for one function body.
@@ -274,7 +299,8 @@ impl SemanticProgram {
                 | SemanticOpKind::BrOnNull { target, .. }
                 | SemanticOpKind::BrOnNonNull { target, .. }
                 | SemanticOpKind::BrOnCast { target, .. }
-                | SemanticOpKind::BrOnCastFail { target, .. } => {
+                | SemanticOpKind::BrOnCastFail { target, .. }
+                | SemanticOpKind::OnThrow { handler: target } => {
                     validate_target(*target, len)?;
                 }
                 SemanticOpKind::BrTable { entries } => {

@@ -3933,6 +3933,7 @@ fn mul_after_join_with_a_call(call_defines_pair: bool) -> MachineInstKind {
                     args: MachineCallArgs::default(),
                     results,
                     success: edge(2, pair(6)),
+                    on_throw: None,
                 },
             ),
             block(

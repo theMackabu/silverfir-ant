@@ -204,6 +204,10 @@ pub(crate) trait ArchBackend<'a>: Sized {
 
     fn lower_trap(&mut self, kind: MachineTrapKind);
     fn lower_unconditional_branch(&mut self, label: usize);
+    /// Reached from a call that failed: branch to `handler` if the status in
+    /// `C_RET0` is `NativeCallStatus::Thrown`, and else on to
+    /// `body_local_error_label`, leaving the status as it is.
+    fn lower_catch_stub(&mut self, handler: usize);
 
     /// Resolve all branch fixups after code generation is complete.
     fn patch_fixups(&mut self) -> Result<(), WasmError>;

@@ -27,7 +27,7 @@ use crate::{
             scratch_lanes::{borrowed_gp_lanes, Operands},
             ssa_ir::{
                 ir::{
-                    SsaArgs, SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaInstView,
+                    SsaArgs, SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaInstView, SsaOp,
                     SsaOperand, SsaProgram, SsaTerminator, SsaValue,
                 },
                 target::SsaTarget,
@@ -53,6 +53,7 @@ use super::{
         compute_block_entry_cache_params, for_each_block_successor, preferred_preserved_for_cached,
     },
     lower_cached_cells::{CachedCell, CachedCells},
+    lower_call::exception_edge,
     lower_const_pool::ConstPoolBuilder,
     lower_context::{BlockLowerContext, BlockLowerScratch, EntryCacheParam, ValueRegs},
     lower_i64::I64Lowering,
@@ -540,8 +541,15 @@ fn lower_function(
                 .unwrap_or_default();
             lower.emit_zero_init_locals(&init_locals)?;
         }
+        let handler = match &block.terminator {
+            SsaTerminator::OnThrow { handler, .. } => Some(MachineBlockId(handler.target.0)),
+            _ => None,
+        };
+        let covered_call =
+            handler.and_then(|_| block.ops.iter().rposition(|inst| inst.op == SsaOp::CALL));
         for inst_idx in 0..block.ops.len() {
             let inst = block.ops[inst_idx];
+            let on_throw = handler.filter(|_| covered_call == Some(inst_idx));
             if cfg!(debug_assertions) {
                 lower.set_borrow_limit(op_borrow_limit(&lower, inst_idx));
             }
@@ -651,6 +659,7 @@ fn lower_function(
                             *results,
                             live_result,
                             continuation,
+                            on_throw,
                         )?;
                         push_lowered_block(
                             current_block,
@@ -670,21 +679,49 @@ fn lower_function(
                     }
                     // Runtime-dispatch targets stay in the current block as
                     // inline runtime-call instructions. They cross the runtime
-                    // ABI boundary but do not produce a MachineIR CFG edge.
+                    // ABI boundary but do not produce a MachineIR CFG edge,
+                    // unless this function catches what they throw.
                     SsaCallOp::CallDirect {
                         callee,
                         args,
                         results,
                         ..
                     } => {
-                        let live_result = inst.result.is_some().then_some(inst.result);
                         lower.lower_call_runtime(
                             *callee,
                             args,
                             *results,
-                            live_result,
+                            on_throw.is_some(),
                             const_pool,
                         )?;
+                        if let Some(handler) = on_throw {
+                            split_after_catching_call(
+                                &mut lower,
+                                handler,
+                                &mut current_block,
+                                &mut current_params,
+                                &mut original_blocks,
+                                &mut extra_blocks,
+                                &mut extra_block_ids,
+                            )?;
+                        }
+                        if inst.result.is_some() {
+                            lower.materialize_runtime_call_result(inst.result, results.start)?;
+                        }
+                    }
+                    SsaCallOp::Exception(op) => {
+                        lower.lower_exception_op(op, const_pool)?;
+                        if let Some(handler) = on_throw {
+                            split_after_catching_call(
+                                &mut lower,
+                                handler,
+                                &mut current_block,
+                                &mut current_params,
+                                &mut original_blocks,
+                                &mut extra_blocks,
+                                &mut extra_block_ids,
+                            )?;
+                        }
                     }
                     SsaCallOp::CallRef {
                         type_idx,
@@ -711,6 +748,7 @@ fn lower_function(
                                 args,
                                 results,
                                 live_result,
+                                on_throw,
                             },
                             result_types,
                             config,
@@ -777,6 +815,7 @@ fn lower_function(
                                 args,
                                 results,
                                 live_result,
+                                on_throw,
                             },
                             result_types,
                             config,
@@ -836,7 +875,7 @@ fn lower_function(
                         *callee,
                         args,
                         runtime_tail_results_span(*return_results),
-                        None,
+                        false,
                         const_pool,
                     )?;
                     return_terminator_from_frame(&current_abi.return_abi)
@@ -1396,6 +1435,7 @@ impl IndirectCallSource {
         type_idx: u32,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         match self {
@@ -1406,11 +1446,12 @@ impl IndirectCallSource {
                     .expect("runtime indirect table dispatch requires a published frame slot"),
                 args,
                 results,
+                catches,
                 const_pool,
             ),
-            IndirectCallSource::Ref { ref_slot } => {
-                lower.build_call_runtime_meta_ref(type_idx, ref_slot, args, results, const_pool)
-            }
+            IndirectCallSource::Ref { ref_slot } => lower.build_call_runtime_meta_ref(
+                type_idx, ref_slot, args, results, catches, const_pool,
+            ),
         }
     }
 }
@@ -1454,6 +1495,7 @@ enum IndirectTransfer {
         args: FrameSpan,
         results: FrameSpan,
         live_result: Option<SsaValue>,
+        on_throw: Option<MachineBlockId>,
     },
     Tail {
         args: FrameSpan,
@@ -1488,6 +1530,14 @@ impl IndirectTransfer {
     }
 
     #[inline]
+    /// The handler around the call.
+    fn on_throw(self) -> Option<MachineBlockId> {
+        match self {
+            Self::Call { on_throw, .. } => on_throw,
+            Self::Tail { .. } => None,
+        }
+    }
+
     fn is_tail(self) -> bool {
         matches!(self, IndirectTransfer::Tail { .. })
     }
@@ -2603,6 +2653,7 @@ fn lower_indirect_dispatch_cluster(
             let IndirectTransfer::Call {
                 results,
                 live_result,
+                on_throw,
                 ..
             } = transfer
             else {
@@ -2629,6 +2680,7 @@ fn lower_indirect_dispatch_cluster(
                     target: continuation,
                     args: result_success_args.clone(),
                 },
+                on_throw: on_throw.map(exception_edge),
             }
         }
         None => MachineTerminator::TailCall {
@@ -2660,6 +2712,7 @@ fn lower_indirect_dispatch_cluster(
             type_idx,
             transfer.callee_args(),
             transfer.runtime_results(),
+            transfer.on_throw().is_some(),
             const_pool,
         );
         emit_indirect_runtime_arg_stores(lower, &carried_args.runtime_arg_stores)?;
@@ -2675,14 +2728,20 @@ fn lower_indirect_dispatch_cluster(
                 lower.materialize_runtime_call_result(value, results.start)?;
             }
         }
-        let runtime_ops = lower.take_ops();
         let runtime_term = match continuation {
-            Some(continuation) => MachineTerminator::Jump(MachineEdge {
-                target: continuation,
-                args: result_success_args.clone(),
-            }),
+            Some(continuation) => {
+                let next = MachineEdge {
+                    target: continuation,
+                    args: result_success_args.clone(),
+                };
+                match transfer.on_throw() {
+                    Some(handler) => lower.branch_if_exception_in_flight(handler, next)?,
+                    None => MachineTerminator::Jump(next),
+                }
+            }
             None => return_terminator_from_frame(lower.current_return_abi()),
         };
+        let runtime_ops = lower.take_ops();
         push_lowered_block(
             runtime_call,
             original_blocks,
@@ -2693,6 +2752,33 @@ fn lower_indirect_dispatch_cluster(
         )?;
     }
     Ok(continuation.map(|id| (id, continuation_params)))
+}
+
+/// Ends the current block after a runtime call under a handler, and goes on in
+/// a new one.
+fn split_after_catching_call(
+    lower: &mut BlockLowerContext<'_>,
+    handler: MachineBlockId,
+    current_block: &mut MachineBlockId,
+    current_params: &mut collections::Vec<MachineBlockParam>,
+    original_blocks: &mut OriginalBlocks,
+    extra_blocks: &mut collections::Vec<MachineBlock>,
+    extra_block_ids: &mut ExtraBlockAllocator,
+) -> Result<(), WasmError> {
+    let continuation = extra_block_ids.alloc();
+    let next = MachineEdge {
+        target: continuation,
+        args: collections::Vec::new(),
+    };
+    let terminator = lower.branch_if_exception_in_flight(handler, next)?;
+    push_lowered_block(
+        core::mem::replace(current_block, continuation),
+        original_blocks,
+        extra_blocks,
+        core::mem::take(current_params),
+        lower.take_ops(),
+        terminator,
+    )
 }
 
 fn push_lowered_block(

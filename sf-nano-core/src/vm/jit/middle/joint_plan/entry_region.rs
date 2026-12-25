@@ -85,6 +85,11 @@ fn local_access_index(kind: &SemanticOpKind) -> Option<u16> {
         | SemanticOpKind::Return { .. }
         | SemanticOpKind::Throw { .. }
         | SemanticOpKind::ThrowRef
-        | SemanticOpKind::AllocExnRef { .. } => None,
+        | SemanticOpKind::AllocExnRef { .. }
+        | SemanticOpKind::RaiseRef
+        | SemanticOpKind::OnThrow { .. }
+        | SemanticOpKind::StackInFrame { .. }
+        | SemanticOpKind::TakeException { .. }
+        | SemanticOpKind::Rethrow => None,
     }
 }

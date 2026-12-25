@@ -14,6 +14,7 @@ use crate::{
             common::{internal_error, run_frame_call_with_status, trap_error, NativeCallStatus},
             context::{NativeContext, PendingEscape},
             frame_values::FrameValues,
+            preserved::{raise_exception_ref, take_exception},
             StoreAccess,
         },
         jit::value_encoding::localize,
@@ -124,8 +125,47 @@ fn invoke_runtime_call(
     frame: *mut u64,
     meta: &RuntimeCallMeta,
 ) -> Result<NativeCallStatus, WasmError> {
+    let status = dispatch_runtime_call(ctx, frame, meta)?;
+    if meta.catches == 0 {
+        return Ok(status);
+    }
+    unsafe {
+        (*ctx).exception_in_flight = u32::from(status == NativeCallStatus::Thrown);
+    }
+    Ok(NativeCallStatus::Ok)
+}
+
+fn dispatch_runtime_call(
+    ctx: *mut NativeContext,
+    frame: *mut u64,
+    meta: &RuntimeCallMeta,
+) -> Result<NativeCallStatus, WasmError> {
     let frame_end = frame.wrapping_add(meta.frame_slots as usize);
     match meta.target_kind()? {
+        RuntimeCallTargetKind::RaiseException => {
+            let raw = unsafe { frame_read(frame, meta.func_idx_source as u16) };
+            raise_exception_ref(
+                unsafe { &mut *ctx },
+                machine_raw_to_ref(raw, active_gp_unit_bytes()),
+            )?;
+            Ok(NativeCallStatus::Thrown)
+        }
+        RuntimeCallTargetKind::TakeException => {
+            let tag_idx = (meta.func_idx_source != u32::MAX).then_some(meta.func_idx_source);
+            let taken = take_exception(
+                unsafe { &mut *ctx },
+                frame,
+                tag_idx,
+                meta.args,
+                meta.results,
+            )?;
+            Ok(if taken {
+                NativeCallStatus::Ok
+            } else {
+                NativeCallStatus::Thrown
+            })
+        }
+        RuntimeCallTargetKind::Rethrow => Ok(NativeCallStatus::Thrown),
         RuntimeCallTargetKind::Immediate => call_runtime_by_local_index(
             ctx,
             frame,
@@ -230,6 +270,9 @@ fn call_host_slots(
     ctx.resume_from_call(stack_top);
     match outcome {
         Ok(()) => {}
+        Err(WasmError {
+            repr: crate::error::ErrorRepr::Exception { exn, tag, .. },
+        }) => return pass_on_exception(ctx, exn, tag).map(Some),
         Err(WasmError {
             repr:
                 crate::error::ErrorRepr::HostThrow { .. }
@@ -457,23 +500,9 @@ fn invoke_runtime_target(
             ctx.pending_escape = PendingEscape::Throw { exn: handle, tag };
             return Ok(NativeCallStatus::Thrown);
         }
-        // Another instance, or a nested call the host made, let an exception
-        // out. It keeps its identity on the way through.
         Err(WasmError {
             repr: crate::error::ErrorRepr::Exception { exn, tag, .. },
-        }) => {
-            let store = ctx
-                .store()
-                .ok_or_else(|| internal_error("runtime-call context is missing store"))?;
-            if exn.world != store.instance_backref().self_id().world() {
-                return Err(trap_error("exception belongs to a different runtime world"));
-            }
-            if store.exn_tag(exn.raw) != Some(tag) {
-                return Err(trap_error("invalid exception reference"));
-            }
-            ctx.pending_escape = PendingEscape::Throw { exn: exn.raw, tag };
-            return Ok(NativeCallStatus::Thrown);
-        }
+        }) => return pass_on_exception(ctx, exn, tag),
         Err(other) => return Err(other),
     };
 
@@ -491,6 +520,26 @@ fn invoke_runtime_target(
     }
 
     Ok(NativeCallStatus::Ok)
+}
+
+/// Another instance, or a nested call the host made, let an exception out. It
+/// keeps its identity on the way through.
+fn pass_on_exception(
+    ctx: &mut NativeContext,
+    exn: crate::RefValue,
+    tag: TagIdentity,
+) -> Result<NativeCallStatus, WasmError> {
+    let store = ctx
+        .store()
+        .ok_or_else(|| internal_error("runtime-call context is missing store"))?;
+    if exn.world != store.instance_backref().self_id().world() {
+        return Err(trap_error("exception belongs to a different runtime world"));
+    }
+    if store.exn_tag(exn.raw) != Some(tag) {
+        return Err(trap_error("invalid exception reference"));
+    }
+    ctx.pending_escape = PendingEscape::Throw { exn: exn.raw, tag };
+    Ok(NativeCallStatus::Thrown)
 }
 
 /// Validate a host-throw payload against the tag signature. A mismatch means
@@ -621,6 +670,7 @@ mod tests {
                 slots: 1,
             },
             frame_slots: 3,
+            catches: 0,
         };
         let mut frame = [7, 5, 99];
 
@@ -688,6 +738,7 @@ mod tests {
                 slots: 1,
             },
             frame_slots: 3,
+            catches: 0,
         };
         let mut frame = [7, 5, 0];
 

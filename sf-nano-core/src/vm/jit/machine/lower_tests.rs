@@ -2599,6 +2599,7 @@ fn lowers_direct_local_call_with_continuation_block() {
             ref args,
             ref results,
             ref success,
+            on_throw: None,
         } => {
             assert_eq!(callee, MachineFuncId(1));
             assert_eq!(frame_delta, u32::from(caller_frame.operand_slot(1).0) * 8);

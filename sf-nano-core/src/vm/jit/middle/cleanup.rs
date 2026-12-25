@@ -265,6 +265,8 @@ impl CacheRunState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EdgeLocation {
+    Next { block: usize },
+    Handler { block: usize },
     Goto { block: usize },
     BranchThen { block: usize },
     BranchElse { block: usize },
@@ -505,7 +507,9 @@ fn edge_location_block(location: EdgeLocation) -> usize {
         EdgeLocation::Goto { block }
         | EdgeLocation::BranchThen { block }
         | EdgeLocation::BranchElse { block }
-        | EdgeLocation::BrTable { block, .. } => block,
+        | EdgeLocation::BrTable { block, .. }
+        | EdgeLocation::Next { block }
+        | EdgeLocation::Handler { block } => block,
     }
 }
 
@@ -699,6 +703,10 @@ fn all_incoming_edge_locations(
                     EdgeLocation::BranchElse { block: block_index },
                 );
             }
+            SsaTerminator::OnThrow { next, handler } => {
+                push(next.target, EdgeLocation::Next { block: block_index });
+                push(handler.target, EdgeLocation::Handler { block: block_index });
+            }
             SsaTerminator::BrTable { entries, .. } => {
                 for (entry_index, edge) in entries.iter().enumerate() {
                     push(
@@ -826,6 +834,10 @@ fn substitute_terminator(terminator: SsaTerminator, subst: &[ValueSubstitution])
                 .into_iter()
                 .map(|edge| substitute_edge(edge, subst))
                 .collect(),
+        },
+        SsaTerminator::OnThrow { next, handler } => SsaTerminator::OnThrow {
+            next: substitute_edge(next, subst),
+            handler,
         },
         SsaTerminator::Return { results } => SsaTerminator::Return { results },
         SsaTerminator::ReturnScalar { result, results } => SsaTerminator::ReturnScalar {
@@ -1040,6 +1052,10 @@ fn remap_terminator_targets(term: &mut SsaTerminator, mapping: &[SsaTarget]) {
             then_edge.target = mapping[then_edge.target.as_usize()];
             else_edge.target = mapping[else_edge.target.as_usize()];
         }
+        SsaTerminator::OnThrow { next, handler } => {
+            next.target = mapping[next.target.as_usize()];
+            handler.target = mapping[handler.target.as_usize()];
+        }
         SsaTerminator::BrTable { entries, .. } => {
             for edge in entries {
                 edge.target = mapping[edge.target.as_usize()];
@@ -1068,6 +1084,10 @@ fn remap_terminator_target_after_single_removal(term: &mut SsaTerminator, remove
         } => {
             remap_target_after_single_removal(&mut then_edge.target, removed_index);
             remap_target_after_single_removal(&mut else_edge.target, removed_index);
+        }
+        SsaTerminator::OnThrow { next, handler } => {
+            remap_target_after_single_removal(&mut next.target, removed_index);
+            remap_target_after_single_removal(&mut handler.target, removed_index);
         }
         SsaTerminator::BrTable { entries, .. } => {
             for edge in entries {
@@ -1104,6 +1124,10 @@ fn visit_outgoing_edges(term: &SsaTerminator, mut visit: impl FnMut(&SsaEdge)) {
         } => {
             visit(then_edge);
             visit(else_edge);
+        }
+        SsaTerminator::OnThrow { next, handler } => {
+            visit(next);
+            visit(handler);
         }
         SsaTerminator::BrTable { entries, .. } => {
             for edge in entries {
@@ -1143,6 +1167,14 @@ fn edge_at(program: &SsaProgram, location: EdgeLocation) -> &SsaEdge {
             SsaTerminator::Branch { else_edge, .. } => else_edge,
             _ => unreachable!("edge location should point at a branch-else edge"),
         },
+        EdgeLocation::Next { block } => match &program.blocks[block].terminator {
+            SsaTerminator::OnThrow { next, .. } => next,
+            _ => unreachable!("edge location should point at a call that is caught"),
+        },
+        EdgeLocation::Handler { block } => match &program.blocks[block].terminator {
+            SsaTerminator::OnThrow { handler, .. } => handler,
+            _ => unreachable!("edge location should point at a call that is caught"),
+        },
         EdgeLocation::BrTable { block, entry } => match &program.blocks[block].terminator {
             SsaTerminator::BrTable { entries, .. } => &entries[entry],
             _ => unreachable!("edge location should point at a br_table edge"),
@@ -1163,6 +1195,14 @@ fn edge_at_mut(program: &mut SsaProgram, location: EdgeLocation) -> &mut SsaEdge
         EdgeLocation::BranchElse { block } => match &mut program.blocks[block].terminator {
             SsaTerminator::Branch { else_edge, .. } => else_edge,
             _ => unreachable!("edge location should point at a branch-else edge"),
+        },
+        EdgeLocation::Next { block } => match &mut program.blocks[block].terminator {
+            SsaTerminator::OnThrow { next, .. } => next,
+            _ => unreachable!("edge location should point at a call that is caught"),
+        },
+        EdgeLocation::Handler { block } => match &mut program.blocks[block].terminator {
+            SsaTerminator::OnThrow { handler, .. } => handler,
+            _ => unreachable!("edge location should point at a call that is caught"),
         },
         EdgeLocation::BrTable { block, entry } => match &mut program.blocks[block].terminator {
             SsaTerminator::BrTable { entries, .. } => &mut entries[entry],

@@ -958,6 +958,7 @@ mod tests {
                 target: MachineBlockId(1),
                 args: collections::vec![MachineValue::Reg(result), MachineValue::Reg(survivor)],
             },
+            on_throw: None,
         };
 
         let mut sources = collections::Vec::new();

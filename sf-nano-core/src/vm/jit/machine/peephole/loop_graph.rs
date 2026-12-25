@@ -300,7 +300,14 @@ pub(super) fn visit_edges(
                 visit(edge);
             }
         }
-        MachineTerminator::Call { success, .. } => visit(success),
+        MachineTerminator::Call {
+            success, on_throw, ..
+        } => {
+            visit(success);
+            if let Some(edge) = on_throw {
+                visit(edge);
+            }
+        }
         MachineTerminator::TailCall { .. }
         | MachineTerminator::Return
         | MachineTerminator::ReturnScalar { .. }
@@ -327,7 +334,14 @@ pub(super) fn visit_edges_mut(
                 visit(edge);
             }
         }
-        MachineTerminator::Call { success, .. } => visit(success),
+        MachineTerminator::Call {
+            success, on_throw, ..
+        } => {
+            visit(success);
+            if let Some(edge) = on_throw {
+                visit(edge);
+            }
+        }
         MachineTerminator::TailCall { .. }
         | MachineTerminator::Return
         | MachineTerminator::ReturnScalar { .. }

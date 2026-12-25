@@ -50,6 +50,15 @@ impl SemanticCfg {
             .and_then(|block| block.range.contains(&semantic_index).then_some(block.id))
     }
 
+    /// Whether `block` belongs to an exception handler. An exception enters it
+    /// straight from a callee, so nothing it needs may be in a register.
+    pub(crate) fn is_handler(semantic: &SemanticProgram, block: &CfgBlock) -> bool {
+        matches!(
+            semantic.ops[block.range.start].kind,
+            SemanticOpKind::StackInFrame { .. }
+        )
+    }
+
     /// `block`'s successors in terminator edge order
     /// (Goto | BranchThen, BranchElse | BrTable(idx)).
     pub(crate) fn successors(
@@ -228,7 +237,8 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
     match kind {
         SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable)
         | SemanticOpKind::Throw { .. }
-        | SemanticOpKind::ThrowRef => ControlKind::Trap,
+        | SemanticOpKind::ThrowRef
+        | SemanticOpKind::Rethrow => ControlKind::Trap,
         SemanticOpKind::ReturnVoid
         | SemanticOpKind::ReturnOne
         | SemanticOpKind::Return { .. }
@@ -242,6 +252,10 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
             target: *target,
             fallthrough: FallthroughEdge::Else,
         },
+        SemanticOpKind::OnThrow { handler } => ControlKind::Branch {
+            target: *handler,
+            fallthrough: FallthroughEdge::Then,
+        },
         SemanticOpKind::BrOnNonNull { target, .. }
         | SemanticOpKind::BrOnCastFail { target, .. } => ControlKind::Branch {
             target: *target,
@@ -253,7 +267,23 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
             fallthrough: FallthroughEdge::Then,
         },
         SemanticOpKind::Else { end_target } => ControlKind::Goto(*end_target),
-        _ => ControlKind::Fallthrough,
+        // Whatever a call lets out leaves the function, unless an `OnThrow`
+        // follows. A `RaiseRef` has the branch to its handler behind it.
+        SemanticOpKind::Primitive(_)
+        | SemanticOpKind::LocalGet { .. }
+        | SemanticOpKind::LocalSet { .. }
+        | SemanticOpKind::LocalTee { .. }
+        | SemanticOpKind::Block { .. }
+        | SemanticOpKind::Loop { .. }
+        | SemanticOpKind::End
+        | SemanticOpKind::TryTable { .. }
+        | SemanticOpKind::CallDirect { .. }
+        | SemanticOpKind::CallIndirect { .. }
+        | SemanticOpKind::CallRef { .. }
+        | SemanticOpKind::AllocExnRef { .. }
+        | SemanticOpKind::RaiseRef
+        | SemanticOpKind::StackInFrame { .. }
+        | SemanticOpKind::TakeException { .. } => ControlKind::Fallthrough,
     }
 }
 

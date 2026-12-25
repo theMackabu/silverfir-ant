@@ -246,6 +246,15 @@ impl<'a> CompileContext<'a> {
             .unwrap_or((0, 0))
     }
 
+    /// Types of the payload an exception with this tag carries.
+    pub(in crate::vm::jit::wasm) fn tag_params(&self, tag_idx: u32) -> &[ValueType] {
+        self.facts
+            .tags
+            .get(tag_idx as usize)
+            .and_then(|tag| self.facts.function_type(tag.type_index))
+            .map_or(&[], |ty| ty.params())
+    }
+
     /// Resolve the block type embedded inside a `TryTable` immediate.
     #[inline]
     pub(in crate::vm::jit::wasm) fn resolve_try_table_block_type(

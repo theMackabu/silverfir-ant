@@ -926,12 +926,22 @@ impl MachineProgram {
                 args,
                 results,
                 success,
+                on_throw,
                 ..
             } => {
                 self.validate_call_target(target, config)?;
                 self.validate_call_args(args, config)?;
                 self.validate_call_results(results, config)?;
-                self.validate_edge(success, source_block, config)
+                self.validate_edge(success, source_block, config)?;
+                let Some(edge) = on_throw else {
+                    return Ok(());
+                };
+                if !edge.args.is_empty() {
+                    return Err(WasmError::internal(
+                        "machine exception edge passes values in registers",
+                    ));
+                }
+                self.validate_edge(edge, source_block, config)
             }
             MachineTerminator::TailCall { target, args } => {
                 self.validate_call_target(target, config)?;

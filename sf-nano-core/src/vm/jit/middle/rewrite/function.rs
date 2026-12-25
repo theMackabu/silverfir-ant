@@ -18,17 +18,17 @@ use crate::{
             cell::{CellId, CellSet},
             cfg::{CfgBlockId, SemanticCfg},
             discipline,
-            frame::{span_slots, value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
+            frame::{slots_of, span_slots, value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
             joint_plan::{
                 init_locals::locals_reads_before_write, CellAccessDecision, CellAccessQuery,
                 JointPlanner,
             },
             ssa_ir::{
                 ir::{
-                    entry_cache_requirements, CellInfo, EntryCacheRequirement, SsaBinding,
-                    SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaCallOperandLoc, SsaEdge,
-                    SsaInst, SsaOp, SsaOperand, SsaProgram, SsaScalarResultLoc, SsaTerminator,
-                    SsaValue,
+                    entry_cache_requirements, CellInfo, EntryCacheRequirement, ExceptionOp,
+                    SsaBinding, SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp,
+                    SsaCallOperandLoc, SsaEdge, SsaInst, SsaOp, SsaOperand, SsaProgram,
+                    SsaScalarResultLoc, SsaTerminator, SsaValue,
                 },
                 target::SsaTarget,
             },
@@ -762,10 +762,46 @@ fn lower_block_body_op(
             values,
             builder,
         ),
+        SemanticOpKind::RaiseRef => {
+            let exnref = call_base_slot(frame, state, 1);
+            lower_exception_op(
+                ExceptionOp::Raise { exnref },
+                1,
+                state,
+                resident_cache,
+                materialized_cache,
+                values,
+                builder,
+            )
+        }
+        SemanticOpKind::TakeException {
+            tag_idx,
+            base,
+            payload,
+            by_ref,
+        } => {
+            let payload = FrameSpan::new(state.operand_slot(frame, *base), slots_of(payload));
+            let reference = FrameSpan::new(payload.end(), u16::from(*by_ref));
+            lower_exception_op(
+                ExceptionOp::Take {
+                    tag_idx: *tag_idx,
+                    payload,
+                    reference,
+                },
+                0,
+                state,
+                resident_cache,
+                materialized_cache,
+                values,
+                builder,
+            )
+        }
         SemanticOpKind::Block { .. }
         | SemanticOpKind::Loop { .. }
         | SemanticOpKind::End
-        | SemanticOpKind::TryTable { .. } => Ok(()),
+        | SemanticOpKind::TryTable { .. }
+        // The block's entry state already says so.
+        | SemanticOpKind::StackInFrame { .. } => Ok(()),
         SemanticOpKind::Else { .. } => Err(WasmError::internal("else must end a block")),
         SemanticOpKind::If { .. }
         | SemanticOpKind::Br { .. }
@@ -782,7 +818,9 @@ fn lower_block_body_op(
         | SemanticOpKind::ReturnOne
         | SemanticOpKind::Return { .. }
         | SemanticOpKind::Throw { .. }
-        | SemanticOpKind::ThrowRef => Err(WasmError::internal(
+        | SemanticOpKind::ThrowRef
+        | SemanticOpKind::OnThrow { .. }
+        | SemanticOpKind::Rethrow => Err(WasmError::internal(
             "control/return op must be block terminator".into(),
         )),
     }
@@ -1124,6 +1162,24 @@ fn lower_call_ref(
             state.finish_call(values, consumed, results, result_types);
         }
     }
+    resident_cache.clear();
+    materialized_cache.clear();
+    Ok(())
+}
+
+/// Emit an operation that takes `consumed` operands, all in the frame.
+fn lower_exception_op(
+    op: ExceptionOp,
+    consumed: u16,
+    state: &mut BlockState,
+    resident_cache: &mut CellSet,
+    materialized_cache: &mut CellSet,
+    values: &mut ValueAlloc,
+    builder: &mut ProgramBuilder,
+) -> Result<(), WasmError> {
+    let call_idx = builder.push_call_op(SsaCallOp::Exception(op))?;
+    state.ops.push(SsaInst::call(call_idx));
+    state.finish_call(values, consumed, 0, &[]);
     resident_cache.clear();
     materialized_cache.clear();
     Ok(())
@@ -1648,6 +1704,58 @@ fn lower_block_terminator(
             Ok(LoweredTerminator::new(SsaTerminator::EhThrowRef {
                 exnref_slot,
             }))
+        }
+        SemanticOpKind::OnThrow { handler } => {
+            let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
+            // The blocks of a handler find everything in the frame.
+            let into_handler = |target: SemanticTarget| {
+                cfg.block_for_semantic_index(target.index().as_usize())
+                    .map(|block| SsaEdge {
+                        target: SsaTarget(block.0),
+                        bindings: collections::Vec::new(),
+                    })
+                    .ok_or_else(|| WasmError::invalid("edge target out of range"))
+            };
+            let handler = into_handler(*handler)?;
+            let next = if matches!(
+                semantic.ops[semantic_index + 1].kind,
+                SemanticOpKind::StackInFrame { .. }
+            ) {
+                into_handler(fallthrough)?
+            } else {
+                maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
+                next_edge(
+                    semantic_index,
+                    semantic.ops.len(),
+                    state,
+                    frame,
+                    values,
+                    cfg,
+                    block_params,
+                    planner,
+                )?
+            };
+            Ok(LoweredTerminator::new(SsaTerminator::OnThrow {
+                next,
+                handler,
+            }))
+        }
+        SemanticOpKind::RaiseRef
+        | SemanticOpKind::TakeException { .. }
+        | SemanticOpKind::StackInFrame { .. } => Err(WasmError::internal(
+            "a branch must follow an exception op in its block",
+        )),
+        SemanticOpKind::Rethrow => {
+            lower_exception_op(
+                ExceptionOp::Rethrow,
+                0,
+                state,
+                resident_cache,
+                materialized_cache,
+                values,
+                builder,
+            )?;
+            Ok(LoweredTerminator::new(SsaTerminator::TrapUnreachable))
         }
         SemanticOpKind::If { else_target, .. } => {
             let cond = state.pop_one()?;

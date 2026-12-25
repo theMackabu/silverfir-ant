@@ -4,7 +4,7 @@ use crate::{
         jit::machine::machine_ir::{
             MachineArgSrc, MachineArgSrcPair, MachineBlockId, MachineBlockParam, MachineBranchCond,
             MachineCallArgs, MachineCallLaneArg, MachineCallResults, MachineCallRuntime,
-            MachineCallTarget, MachineCompareKind, MachineConstId, MachineFrameRegion,
+            MachineCallTarget, MachineCompareKind, MachineConstId, MachineEdge, MachineFrameRegion,
             MachineFuncId, MachineInst, MachineInstKind, MachineIntBinaryOp, MachineLoadExtension,
             MachineMemWidth, MachineParamLoc, MachineReg, MachineRegOwner, MachineResultDst,
             MachineReturnAbi, MachineSign, MachineStorageType, MachineTerminator, MachineTrapKind,
@@ -13,7 +13,7 @@ use crate::{
         jit::middle::{
             frame::{FrameSlot, FrameSpan},
             scratch_lanes::MAX_BORROWED_GP_LANES,
-            ssa_ir::ir::{SsaCallArgs, SsaCallOperandLoc, SsaValue},
+            ssa_ir::ir::{ExceptionOp, SsaCallArgs, SsaCallOperandLoc, SsaValue},
         },
         jit::runtime::runtime_call::{
             RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCallTargetKind,
@@ -23,6 +23,7 @@ use crate::{
 };
 
 use crate::collections;
+use tracked_alloc::boxed::Box;
 
 use super::{
     lower_const_pool::ConstPoolBuilder,
@@ -40,6 +41,14 @@ pub(super) struct LoweredCall {
     pub reload: collections::Vec<usize>,
 }
 
+/// The way to a handler. An exception brings nothing along but the frame.
+pub(super) fn exception_edge(handler: MachineBlockId) -> Box<MachineEdge> {
+    Box::new(MachineEdge {
+        target: handler,
+        args: collections::Vec::new(),
+    })
+}
+
 impl<'a> BlockLowerContext<'a> {
     pub(super) fn lower_call_internal(
         &mut self,
@@ -48,6 +57,7 @@ impl<'a> BlockLowerContext<'a> {
         results: FrameSpan,
         live_result: Option<SsaValue>,
         continuation: MachineBlockId,
+        on_throw: Option<MachineBlockId>,
     ) -> Result<LoweredCall, WasmError> {
         self.publish_register_params_to_frame()?;
         let arg_span = args.frame_span();
@@ -150,6 +160,7 @@ impl<'a> BlockLowerContext<'a> {
                     target: continuation,
                     args: success_args,
                 },
+                on_throw: on_throw.map(exception_edge),
             },
             continuation_params,
             reload: caches.reload,
@@ -306,7 +317,7 @@ impl<'a> BlockLowerContext<'a> {
         func_idx: u32,
         args: &SsaCallArgs,
         results: FrameSpan,
-        live_result: Option<SsaValue>,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> Result<(), WasmError> {
         self.publish_call_args_to_frame(args)?;
@@ -318,18 +329,92 @@ impl<'a> BlockLowerContext<'a> {
         // rather than MIR terminators. Unlike local calls, they do not transfer
         // control to another compiled MachineIR function or create a MachineIR
         // continuation edge; the runtime-call entry returns inline to this
-        // block.
+        // block. With `catches` it does so for exceptions, too, and the caller
+        // has to follow up with `branch_if_exception_in_flight`.
         //
         // The surrounding MIR still makes the call boundary explicit by
         // emitting cached-local save/reload and mem0 cache refresh around the
         // runtime-call instruction sequence.
-        let metadata =
-            self.build_call_runtime_meta_direct(func_idx, args.frame_span(), results, const_pool);
-        self.emit_call_runtime(metadata)?;
-        if let Some(value) = live_result {
-            self.materialize_runtime_call_result(value, results.start)?;
-        }
-        Ok(())
+        let metadata = self.build_call_runtime_meta_direct(
+            func_idx,
+            args.frame_span(),
+            results,
+            catches,
+            const_pool,
+        );
+        self.emit_call_runtime(metadata)
+    }
+
+    pub(super) fn lower_exception_op(
+        &mut self,
+        op: &ExceptionOp,
+        const_pool: &mut ConstPoolBuilder,
+    ) -> Result<(), WasmError> {
+        self.ensure_no_live_values("SSA-IR exception op reached native lowering with live values")?;
+        let (kind, source, args, results) = match *op {
+            ExceptionOp::Raise { exnref } => (
+                RuntimeCallTargetKind::RaiseException,
+                u32::from(exnref.0),
+                RuntimeCallFrameRegion::default(),
+                RuntimeCallFrameRegion::default(),
+            ),
+            ExceptionOp::Take {
+                tag_idx,
+                payload,
+                reference,
+            } => (
+                RuntimeCallTargetKind::TakeException,
+                tag_idx.unwrap_or(u32::MAX),
+                runtime_call_region(payload),
+                runtime_call_region(reference),
+            ),
+            ExceptionOp::Rethrow => (
+                RuntimeCallTargetKind::Rethrow,
+                0,
+                RuntimeCallFrameRegion::default(),
+                RuntimeCallFrameRegion::default(),
+            ),
+        };
+        let metadata = const_pool.call_runtime_meta(RuntimeCallMeta {
+            func_idx_source: source,
+            func_idx_source_kind: kind as u32,
+            expected_type_idx: u32::MAX,
+            type_check_kind: RuntimeCallTypeCheckKind::None as u32,
+            args,
+            results,
+            frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(!matches!(op, ExceptionOp::Rethrow)),
+        });
+        self.emit_call_runtime(metadata)
+    }
+
+    /// Ends a block after a runtime call that catches: go to `handler` if the
+    /// call left an exception in flight, and else to `next`.
+    pub(super) fn branch_if_exception_in_flight(
+        &mut self,
+        handler: MachineBlockId,
+        next: MachineEdge,
+    ) -> Result<MachineTerminator, WasmError> {
+        // The call has emptied all registers but the few its results took.
+        let in_flight = self
+            .borrow_gp_dynamic_regs_if_free(1)?
+            .ok_or_else(|| WasmError::internal("no GP register is free after a call"))?[0];
+        self.emit_machine_inst(MachineInst {
+            kind: MachineInstKind::Load {
+                owner: MachineRegOwner::LinearValue,
+                ty: MachineStorageType::GpWord,
+                dst: in_flight,
+                addr: self
+                    .runtime_addr(self.runtime_abi_layout().context.exception_in_flight_offset),
+                width: MachineMemWidth::U32,
+                extension: MachineLoadExtension::None,
+            },
+        });
+        Ok(MachineTerminator::Branch {
+            cond: MachineBranchCond::Value(MachineValue::Reg(in_flight)),
+            then_edge: *exception_edge(handler),
+            else_edge: next,
+        })
     }
 
     pub(super) fn call_result_placement(
@@ -475,6 +560,7 @@ impl<'a> BlockLowerContext<'a> {
         func_idx: u32,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         // Direct runtime calls carry the Wasm function index as an immediate in
@@ -487,6 +573,7 @@ impl<'a> BlockLowerContext<'a> {
             args: runtime_call_region(args),
             results: runtime_call_region(results),
             frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(catches),
         })
     }
 
@@ -496,6 +583,7 @@ impl<'a> BlockLowerContext<'a> {
         func_idx_slot: FrameSlot,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         // Indirect runtime calls resolve the target at runtime. MachineIR
@@ -509,6 +597,7 @@ impl<'a> BlockLowerContext<'a> {
             args: runtime_call_region(args),
             results: runtime_call_region(results),
             frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(catches),
         })
     }
 
@@ -518,6 +607,7 @@ impl<'a> BlockLowerContext<'a> {
         ref_slot: FrameSlot,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         const_pool.call_runtime_meta(RuntimeCallMeta {
@@ -528,6 +618,7 @@ impl<'a> BlockLowerContext<'a> {
             args: runtime_call_region(args),
             results: runtime_call_region(results),
             frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(catches),
         })
     }
     pub(super) fn build_runtime_call_ops(

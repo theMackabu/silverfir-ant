@@ -76,3 +76,24 @@ fn throwing_it_again_keeps_the_payload() {
         thrown(),
     );
 }
+
+/// The payload is gone from the operand stack by the time of `throw_ref`, and
+/// other values are there instead.
+#[test]
+fn catching_it_again_gives_the_payload_it_was_thrown_with() {
+    let again = |clause: &str, rest: &str| {
+        format!(
+            "(i32.const 1000)
+             (block $again (result i32 f64 {rest})
+                (i32.const 55) (f64.const 1.5)
+                (try_table ({clause} $e $again) (throw_ref (local.get $exn)))
+                unreachable)
+             {}
+             i32.trunc_f64_s i32.add i32.add",
+            if rest.is_empty() { "" } else { "drop" },
+        )
+    };
+    let expected = || Outcome::Returned(vec![Value::I32(1000 + 7 + 8)]);
+    check(&again("catch", ""), expected());
+    check(&again("catch_ref", "exnref"), expected());
+}

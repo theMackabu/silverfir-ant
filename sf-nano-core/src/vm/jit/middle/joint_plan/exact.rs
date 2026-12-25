@@ -479,6 +479,11 @@ fn walk_block(
                     resident,
                 );
             }
+            SemanticOpKind::RaiseRef | SemanticOpKind::TakeException { .. } => {
+                let consumed = u16::from(matches!(op, SemanticOpKind::RaiseRef));
+                events.push(CacheEvent::Call { survivable: false });
+                call_effect(consumed, 0, &[], config, false, plan, window, resident);
+            }
             // Control / branch / return / tail-call ops: the structural prefix
             // already ran; they emit no cached-local op and their stack effect
             // is unobservable at the block boundary.
@@ -502,7 +507,10 @@ fn walk_block(
             | SemanticOpKind::ReturnOne
             | SemanticOpKind::Return { .. }
             | SemanticOpKind::Throw { .. }
-            | SemanticOpKind::ThrowRef => {}
+            | SemanticOpKind::ThrowRef
+            | SemanticOpKind::OnThrow { .. }
+            | SemanticOpKind::StackInFrame { .. }
+            | SemanticOpKind::Rethrow => {}
         }
     }
 

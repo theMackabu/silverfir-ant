@@ -269,7 +269,16 @@ impl<'a> super::backend::Arm64Backend<'a> {
                 args,
                 results,
                 success,
-            } => self.lower_call(target, *frame_delta, args, results, success, fallthrough),
+                on_throw,
+            } => self.lower_call(
+                target,
+                *frame_delta,
+                args,
+                results,
+                success,
+                on_throw.as_deref(),
+                fallthrough,
+            ),
             MachineTerminator::TailCall { target, args } => self.lower_tail_call(target, args),
         }
     }
@@ -785,9 +794,10 @@ impl<'a> super::backend::Arm64Backend<'a> {
         args: &MachineCallArgs,
         results: &MachineCallResults,
         success: &MachineEdge,
+        on_throw: Option<&MachineEdge>,
         fallthrough: Option<MachineBlockId>,
     ) -> Result<(), WasmError> {
-        let body_local_error_label = self.core.body_local_error_label;
+        let failed_label = self.core.failed_call_label(on_throw);
         let continuation_label = self.core.block_label(success.target)?;
         let continuation_is_fallthrough = fallthrough == Some(success.target);
 
@@ -829,7 +839,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
 
         // C_RET0 holds 0 (success) or trap kind (error). Status check
         // propagates to body_local_error_label.
-        self.lower_cbnz(abi::C_RET0, body_local_error_label);
+        self.lower_cbnz(abi::C_RET0, failed_label);
         self.lower_call_result_placement(frame_delta, results)?;
 
         // Continuation: branch only if the next emitted block is not the

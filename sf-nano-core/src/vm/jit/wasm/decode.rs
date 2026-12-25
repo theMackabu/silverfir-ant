@@ -62,7 +62,8 @@ impl SemanticBuilder {
                 | SemanticOpKind::BrOnNull { target: branch, .. }
                 | SemanticOpKind::BrOnNonNull { target: branch, .. }
                 | SemanticOpKind::BrOnCast { target: branch, .. }
-                | SemanticOpKind::BrOnCastFail { target: branch, .. } => *branch = target,
+                | SemanticOpKind::BrOnCastFail { target: branch, .. }
+                | SemanticOpKind::OnThrow { handler: branch } => *branch = target,
                 _ => {}
             }
         }
@@ -203,6 +204,10 @@ struct DecodeControlFrame {
     pending_fixups: collections::Vec<PendingBranchFixup>,
     /// Populated only for `DecodeBlockKind::TryTable` frames.
     try_catches: collections::Vec<DecodeTryCatch>,
+    /// For a `try_table`, its op.
+    try_op: Option<SemanticIndex>,
+    /// Index into [`DecodeContext::handlers`] once something needs one.
+    handler: Option<usize>,
 }
 
 #[inline]
@@ -240,15 +245,17 @@ fn expect_type_index_immediate(imm: &Immediate) -> Result<u32, WasmError> {
     }
 }
 
-#[inline]
-fn is_exn_ref_type(ty: ValueType) -> bool {
-    let ValueType::Ref(ref_ty) = ty else {
-        return false;
-    };
-    matches!(
-        ref_ty.heap_type,
-        HeapType::Abstract(crate::value_type::AbstractHeapType::Exn)
-    )
+/// Where exceptions go that leave a call or a `throw_ref` under a `try_table`.
+struct Handler {
+    try_op: SemanticIndex,
+    /// Types of the operand stack around the `try_table`, below its params.
+    stack: collections::Vec<ValueType>,
+    /// How much of that stack the label of each clause keeps.
+    kept: collections::Vec<u16>,
+    /// The ops that jump here, to patch once the handler has a place.
+    entries: collections::Vec<SemanticIndex>,
+    /// The handler that gets what no clause here matches.
+    enclosing: Option<usize>,
 }
 
 /// Decode-time semantic context.
@@ -261,11 +268,10 @@ struct DecodeContext<'a> {
     unreachable: bool,
     has_vectors: bool,
     type_stack: collections::Vec<ValueType>,
-    exn_tag_stack: collections::Vec<Option<u32>>,
-    local_exn_tags: collections::Vec<Option<u32>>,
+    /// The handlers that calls or throws need, emitted behind the body.
+    handlers: collections::Vec<Handler>,
     /// Types of locals added behind the function's own, for `fold_wide_offset`.
     scratch_locals: collections::Vec<ValueType>,
-    last_static_exn_tag: Option<u32>,
     /// Per-op result types for calls and typed blocks.
     op_result_types: BTreeMap<usize, collections::Vec<ValueType>>,
 }
@@ -286,16 +292,16 @@ impl<'a> DecodeContext<'a> {
                 if_inst_idx: None,
                 pending_fixups: collections::Vec::new(),
                 try_catches: collections::Vec::new(),
+                try_op: None,
+                handler: None,
             }],
             height: 0,
             max_height: 0,
             unreachable: false,
             has_vectors: compile.local_types.contains(&ValueType::V128),
             type_stack: collections::Vec::new(),
-            exn_tag_stack: collections::Vec::new(),
-            local_exn_tags: collections::vec![None; compile.local_count as usize],
+            handlers: collections::Vec::new(),
             scratch_locals: collections::Vec::new(),
-            last_static_exn_tag: None,
             op_result_types: BTreeMap::new(),
         }
     }
@@ -330,7 +336,6 @@ impl<'a> DecodeContext<'a> {
         if !self.unreachable {
             self.height += 1;
             self.max_height = self.max_height.max(self.height);
-            self.exn_tag_stack.push(None);
         }
     }
 
@@ -339,7 +344,6 @@ impl<'a> DecodeContext<'a> {
         if !self.unreachable {
             self.height += count;
             self.max_height = self.max_height.max(self.height);
-            self.exn_tag_stack.extend((0..count).map(|_| None));
         }
     }
 
@@ -347,28 +351,16 @@ impl<'a> DecodeContext<'a> {
     fn pop_values(&mut self, count: usize) {
         if !self.unreachable {
             self.height = self.height.saturating_sub(count);
-            let new_len = self.exn_tag_stack.len().saturating_sub(count);
-            self.exn_tag_stack.truncate(new_len);
         }
     }
 
     #[inline]
     fn push_typed_value(&mut self, ty: ValueType) {
-        self.push_typed_value_with_exn_tag(ty, None);
-    }
-
-    #[inline]
-    fn push_typed_value_with_exn_tag(&mut self, ty: ValueType, exn_tag: Option<u32>) {
         if !self.unreachable {
             self.has_vectors |= ty == ValueType::V128;
             self.type_stack.push(ty);
         }
         self.push_value();
-        if !self.unreachable {
-            if let Some(top) = self.exn_tag_stack.last_mut() {
-                *top = exn_tag.filter(|_| is_exn_ref_type(ty));
-            }
-        }
     }
 
     #[inline]
@@ -414,7 +406,6 @@ impl<'a> DecodeContext<'a> {
     fn set_unreachable(&mut self) {
         if let Some(frame) = self.control.last() {
             self.type_stack.truncate(frame.start_height);
-            self.exn_tag_stack.truncate(frame.start_height);
         }
         self.unreachable = true;
     }
@@ -460,6 +451,8 @@ impl<'a> DecodeContext<'a> {
             if_inst_idx: None,
             pending_fixups: collections::Vec::new(),
             try_catches: collections::Vec::new(),
+            try_op: None,
+            handler: None,
         });
     }
 
@@ -474,29 +467,15 @@ impl<'a> DecodeContext<'a> {
             self.height = frame.start_height + frame.param_count as usize;
             self.type_stack.truncate(frame.start_height);
             self.type_stack.extend_from_slice(&frame.param_types);
-            self.exn_tag_stack.truncate(frame.start_height);
-            self.exn_tag_stack
-                .extend((0..frame.param_count as usize).map(|_| None));
             self.unreachable = false;
         }
     }
 
     fn exit_block(&mut self) -> Option<DecodeControlFrame> {
         let frame = self.control.pop()?;
-        let block_has_exn_result = frame.result_types.iter().any(|ty| is_exn_ref_type(*ty));
-        let static_exn_tag = if block_has_exn_result {
-            self.last_static_exn_tag.take()
-        } else {
-            None
-        };
         self.height = frame.start_height + frame.result_count as usize;
         self.type_stack.truncate(frame.start_height);
         self.type_stack.extend_from_slice(&frame.result_types);
-        self.exn_tag_stack.truncate(frame.start_height);
-        for ty in &frame.result_types {
-            self.exn_tag_stack
-                .push(static_exn_tag.filter(|_| is_exn_ref_type(*ty)));
-        }
         self.unreachable = false;
         Some(frame)
     }
@@ -719,6 +698,132 @@ impl<'a> DecodeContext<'a> {
         }
     }
 
+    /// The handler of the innermost `try_table` around here that has clauses.
+    fn innermost_handler(&mut self) -> Option<usize> {
+        self.handler_within(self.control.len())
+    }
+
+    /// The same among the outermost `depth` frames. A handler is made when
+    /// first asked for.
+    fn handler_within(&mut self, depth: usize) -> Option<usize> {
+        if self.unreachable {
+            return None;
+        }
+        let frame_idx = self.control[..depth]
+            .iter()
+            .rposition(|frame| !frame.try_catches.is_empty())?;
+        if let Some(handler) = self.control[frame_idx].handler {
+            return Some(handler);
+        }
+        let enclosing = self.handler_within(frame_idx);
+        let frame = &mut self.control[frame_idx];
+        let handler = self.handlers.len();
+        frame.handler = Some(handler);
+        self.handlers.push(Handler {
+            try_op: frame.try_op?,
+            stack: self.type_stack[..frame.start_height].to_vec().into(),
+            kept: frame
+                .try_catches
+                .iter()
+                .map(|clause| clause.target_start_height as u16)
+                .collect(),
+            entries: collections::Vec::new(),
+            enclosing,
+        });
+        Some(handler)
+    }
+
+    /// Sends exceptions that the call just emitted lets out to the handler
+    /// around it, if there is one.
+    fn on_throw(&mut self) {
+        if let Some(handler) = self.innermost_handler() {
+            let idx = self.push_op(SemanticOpKind::OnThrow {
+                handler: SemanticTarget::pending(),
+            });
+            self.handlers[handler].entries.push(idx);
+        }
+    }
+
+    fn branch_to_handler(&mut self, handler: usize, height: usize) {
+        let idx = self.push_op(SemanticOpKind::Br {
+            stack_drop: (height - self.handlers[handler].stack.len()) as u32,
+            arity: 0,
+            target: SemanticTarget::pending(),
+        });
+        self.handlers[handler].entries.push(idx);
+    }
+
+    /// Emits the handlers behind the function's last op, so that they stay out
+    /// of the way of the code that does not throw.
+    fn emit_handlers(&mut self) {
+        // An inner handler is made after the ones around it. Going backwards,
+        // all its jumps outward are known when an enclosing one is emitted.
+        while let Some(handler) = self.handlers.pop() {
+            let start = SemanticTarget::new(self.current_index().as_usize());
+            for entry in &handler.entries {
+                self.patch_target(*entry, start);
+            }
+            self.emit_handler(&handler);
+        }
+    }
+
+    fn emit_handler(&mut self, handler: &Handler) {
+        let stack = &handler.stack;
+        let Some(SemanticOpKind::TryTable { catches, .. }) = self
+            .builder
+            .ops
+            .get(handler.try_op.as_usize())
+            .map(|op| op.kind.clone())
+        else {
+            unreachable!("a handler belongs to a try_table");
+        };
+        for (clause, &base) in catches.into_iter().zip(&handler.kept) {
+            self.push_op(SemanticOpKind::StackInFrame {
+                types: stack.clone(),
+            });
+            let payload = clause
+                .tag_idx
+                .map_or(&[][..], |tag_idx| self.compile.tag_params(tag_idx));
+            let mut caught: collections::Vec<_> = stack[..usize::from(base)].to_vec().into();
+            caught.extend_from_slice(payload);
+            let payload = payload.to_vec().into();
+            self.push_op(SemanticOpKind::TakeException {
+                tag_idx: clause.tag_idx,
+                base,
+                payload,
+                by_ref: clause.forwards_exn,
+            });
+            let next_clause = self.current_index().as_usize() + 3;
+            self.push_op(SemanticOpKind::OnThrow {
+                handler: SemanticTarget::new(next_clause),
+            });
+            if clause.forwards_exn {
+                caught.push(ValueType::ref_exn());
+            }
+            // A payload may be the only place a function gets a vector from.
+            self.has_vectors |= caught.contains(&ValueType::V128);
+            let arity = caught.len() as u16 - base;
+            self.max_height = self.max_height.max(caught.len());
+            self.push_op(SemanticOpKind::StackInFrame { types: caught });
+            self.push_op(SemanticOpKind::Br {
+                stack_drop: 0,
+                arity,
+                target: clause.target,
+            });
+        }
+        self.push_op(SemanticOpKind::StackInFrame {
+            types: stack.clone(),
+        });
+        match handler.enclosing {
+            Some(enclosing) => {
+                self.branch_to_handler(enclosing, stack.len());
+            }
+            None => {
+                self.push_op(SemanticOpKind::Rethrow);
+            }
+        }
+    }
+
     fn emit_return(&mut self) {
         let arity = self.compile.results;
         match arity {
@@ -762,6 +867,7 @@ impl<'a> DecodeContext<'a> {
         self.record_result_types(idx, result_types);
         self.pop_typed_values(params as usize);
         self.push_typed_values(result_types);
+        self.on_throw();
     }
 
     fn handle_inline_throw_wrapper(&mut self, wrapper: &ThrowPayload) -> bool {
@@ -853,9 +959,7 @@ impl<'a> DecodeContext<'a> {
             if resolved.forwards_exn {
                 let op_idx = self.push_op(SemanticOpKind::AllocExnRef { tag_idx, arity });
                 self.record_result_types(op_idx, &[ValueType::ref_exn()]);
-                if !self.unreachable {
-                    self.push_typed_value_with_exn_tag(ValueType::ref_exn(), Some(tag_idx));
-                }
+                self.push_typed_value(ValueType::ref_exn());
             }
             self.pop_typed_values(resolved.arity as usize);
             let br_idx = self.push_op(SemanticOpKind::Br {
@@ -865,9 +969,6 @@ impl<'a> DecodeContext<'a> {
             });
             if let Some(fixup_depth) = resolved.pending_fixup_depth {
                 self.register_forward_branch(fixup_depth, br_idx, PendingFixupSite::Target);
-            }
-            if resolved.forwards_exn {
-                self.last_static_exn_tag = Some(tag_idx);
             }
             self.set_unreachable();
         } else {
@@ -899,6 +1000,7 @@ impl<'a> DecodeContext<'a> {
         } else {
             self.push_values(results as usize);
         }
+        self.on_throw();
     }
 
     fn handle_return_call(&mut self, func_idx: u32) {
@@ -956,6 +1058,7 @@ impl<'a> DecodeContext<'a> {
         } else {
             self.push_values(results as usize);
         }
+        self.on_throw();
     }
 
     fn finish(self) -> SemanticProgram {
@@ -987,26 +1090,17 @@ impl<'a> DecodeContext<'a> {
                         .get(*idx as usize)
                         .copied()
                         .unwrap_or(ValueType::I64);
-                    let exn_tag = self.local_exn_tags.get(*idx as usize).copied().flatten();
-                    self.push_typed_value_with_exn_tag(local_ty, exn_tag);
+                    self.push_typed_value(local_ty);
                 }
             }
             OP(LOCAL_SET) => {
                 if let Immediate::LocalIndex(idx) = imm {
-                    let exn_tag = self.exn_tag_stack.last().copied().flatten();
-                    if let Some(slot) = self.local_exn_tags.get_mut(*idx as usize) {
-                        *slot = exn_tag;
-                    }
                     self.pop_typed_values(1);
                     self.push_op(SemanticOpKind::LocalSet { idx: *idx as u16 });
                 }
             }
             OP(LOCAL_TEE) => {
                 if let Immediate::LocalIndex(idx) = imm {
-                    let exn_tag = self.exn_tag_stack.last().copied().flatten();
-                    if let Some(slot) = self.local_exn_tags.get_mut(*idx as usize) {
-                        *slot = exn_tag;
-                    }
                     self.push_op(SemanticOpKind::LocalTee { idx: *idx as u16 });
                 }
             }
@@ -1597,6 +1691,7 @@ impl<'a> DecodeContext<'a> {
                 );
                 if let Some(frame) = self.control.last_mut() {
                     frame.try_catches = decode_catches;
+                    frame.try_op = Some(idx);
                 }
             }
             OP(THROW) => {
@@ -1606,39 +1701,14 @@ impl<'a> DecodeContext<'a> {
                 self.handle_throw(*tag_idx);
             }
             OP(THROW_REF) => {
-                let exn_tag = self.exn_tag_stack.last().copied().flatten();
-                if let Some(tag_idx) = exn_tag {
-                    if let Some(mut resolved) = self.match_throw_to_catch(tag_idx) {
-                        if resolved.forwards_exn {
-                            resolved.stack_drop = resolved.stack_drop.saturating_sub(1);
-                        }
-                        self.pop_typed_values(1);
-                        let br_idx = self.push_op(SemanticOpKind::Br {
-                            stack_drop: resolved.stack_drop,
-                            arity: resolved.arity,
-                            target: resolved.target,
-                        });
-                        if let Some(fixup_depth) = resolved.pending_fixup_depth {
-                            self.register_forward_branch(
-                                fixup_depth,
-                                br_idx,
-                                PendingFixupSite::Target,
-                            );
-                        }
-                        if resolved.forwards_exn {
-                            self.last_static_exn_tag = Some(tag_idx);
-                        }
-                        self.set_unreachable();
-                    } else {
-                        self.pop_typed_values(1);
-                        self.push_op(SemanticOpKind::ThrowRef);
-                        self.set_unreachable();
-                    }
+                self.pop_typed_values(1);
+                if let Some(handler) = self.innermost_handler() {
+                    self.push_op(SemanticOpKind::RaiseRef);
+                    self.branch_to_handler(handler, self.height);
                 } else {
-                    self.pop_typed_values(1);
                     self.push_op(SemanticOpKind::ThrowRef);
-                    self.set_unreachable();
                 }
+                self.set_unreachable();
             }
             OP(BR) => {
                 if let Immediate::LabelIndex(label) = imm {
@@ -2455,6 +2525,7 @@ impl<'a, 'b> OpcodeHandler for SemanticDecodeHandler<'a, 'b> {
         if !self.cx.unreachable {
             self.cx.emit_return();
         }
+        self.cx.emit_handlers();
         Ok(())
     }
 }

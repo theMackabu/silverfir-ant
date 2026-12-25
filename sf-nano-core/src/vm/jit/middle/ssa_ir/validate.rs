@@ -90,6 +90,11 @@ pub(crate) fn validate_program(program: &SsaProgram) -> Result<(), WasmError> {
                 validate_edge(program, then_edge)?;
                 validate_edge(program, else_edge)?;
             }
+            SsaTerminator::OnThrow { next, handler } => {
+                validate_edge(program, next)?;
+                validate_edge(program, handler)?;
+                validate_handler(program, handler)?;
+            }
             SsaTerminator::BrTable { entries, .. } => {
                 for edge in entries {
                     validate_edge(program, edge)?;
@@ -111,6 +116,19 @@ pub(crate) fn validate_program(program: &SsaProgram) -> Result<(), WasmError> {
         validate_cached_cell_slot_types(program)?;
     }
 
+    Ok(())
+}
+
+/// An exception arrives from a callee with nothing but the frame.
+#[cfg(any(debug_assertions, test))]
+fn validate_handler(program: &SsaProgram, edge: &SsaEdge) -> Result<(), WasmError> {
+    let target = edge.target.as_usize();
+    let cached = program.block_entry_cached_cells.get(target);
+    if !program.blocks[target].params.is_empty() || cached.is_some_and(|cells| !cells.is_empty()) {
+        return Err(WasmError::internal(
+            "SSA-IR exception handler expects values in registers",
+        ));
+    }
     Ok(())
 }
 
@@ -173,6 +191,10 @@ fn validate_value_type_coverage(program: &SsaProgram) -> Result<(), WasmError> {
                 check(*cond)?;
                 validate_edge_values(then_edge, &check)?;
                 validate_edge_values(else_edge, &check)?;
+            }
+            SsaTerminator::OnThrow { next, handler } => {
+                validate_edge_values(next, &check)?;
+                validate_edge_values(handler, &check)?;
             }
             SsaTerminator::BrTable { index, entries } => {
                 check(*index)?;

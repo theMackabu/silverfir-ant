@@ -86,8 +86,16 @@ impl<'a> Arm32Backend<'a> {
                 args,
                 results,
                 success,
+                on_throw,
             } => {
-                self.emit_call(target, *frame_delta, args, results, success)?;
+                self.emit_call(
+                    target,
+                    *frame_delta,
+                    args,
+                    results,
+                    success,
+                    on_throw.as_deref(),
+                )?;
             }
 
             MachineTerminator::TailCall { target, args } => {

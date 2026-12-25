@@ -348,7 +348,7 @@ pub(super) fn is_local_jit_call(
             table_dispatch_modes.get(*table_idx as usize).copied(),
             Some(TableDispatchMode::FixedLocalOnly { .. })
         ),
-        Some(SsaCallOp::CallRef { .. }) | None => false,
+        Some(SsaCallOp::CallRef { .. } | SsaCallOp::Exception(_)) | None => false,
     }
 }
 
@@ -1499,6 +1499,10 @@ fn for_each_block_successor_reverse(terminator: &SsaTerminator, mut visit: impl 
             visit(else_edge.target.as_usize());
             visit(then_edge.target.as_usize());
         }
+        SsaTerminator::OnThrow { next, handler } => {
+            visit(handler.target.as_usize());
+            visit(next.target.as_usize());
+        }
         SsaTerminator::BrTable { entries, .. } => {
             for entry in entries.iter().rev() {
                 visit(entry.target.as_usize());
@@ -1525,6 +1529,10 @@ pub(super) fn for_each_block_successor(terminator: &SsaTerminator, mut visit: im
         } => {
             visit(then_edge.target.as_usize());
             visit(else_edge.target.as_usize());
+        }
+        SsaTerminator::OnThrow { next, handler } => {
+            visit(next.target.as_usize());
+            visit(handler.target.as_usize());
         }
         SsaTerminator::BrTable { entries, .. } => {
             for entry in entries {

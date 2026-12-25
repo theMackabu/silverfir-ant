@@ -438,6 +438,7 @@ fn edge_by_number(terminator: &MachineTerminator, number: u32) -> Option<&Machin
         (MachineTerminator::Branch { else_edge, .. }, 1) => Some(else_edge),
         (MachineTerminator::JumpTable { entries, .. }, _) => entries.get(number as usize),
         (MachineTerminator::Call { success, .. }, 0) => Some(success),
+        (MachineTerminator::Call { on_throw, .. }, 1) => on_throw.as_deref(),
         _ => None,
     }
 }
@@ -1460,6 +1461,7 @@ mod tests {
                     ty: MachineStorageType::GpWord,
                 },
                 success,
+                on_throw: None,
             },
         )
     }
@@ -1772,6 +1774,7 @@ mod tests {
                             MachineValue::Reg(MachineReg(5)),
                         ],
                     ),
+                    on_throw: None,
                 },
             ),
             cfg_block(

@@ -62,6 +62,7 @@ pub(crate) fn visit_call_uses(call: &SsaCallOp, mut visit: impl FnMut(SsaValue))
             visit_call_args(args, &mut visit);
             visit_call_operand(callee_ref, &mut visit);
         }
+        SsaCallOp::Exception(_) => {}
     }
 }
 
@@ -83,6 +84,10 @@ pub(crate) fn visit_terminator_uses(terminator: &SsaTerminator, mut visit: impl 
             for edge in entries {
                 visit_edge(edge, &mut visit);
             }
+        }
+        SsaTerminator::OnThrow { next, handler } => {
+            visit_edge(next, &mut visit);
+            visit_edge(handler, &mut visit);
         }
         SsaTerminator::ReturnScalar { result, .. } => match result {
             SsaScalarResultLoc::Live { value, .. } => visit(*value),

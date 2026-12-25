@@ -46,7 +46,13 @@ fn loop_headers(blocks: &[MachineBlock], entry: MachineBlockId) -> collections::
                 ..
             } => [then_edge, else_edge].get(n).copied(),
             MachineTerminator::JumpTable { entries, .. } => entries.get(n),
-            MachineTerminator::Call { success, .. } => (n == 0).then_some(success),
+            MachineTerminator::Call {
+                success, on_throw, ..
+            } => match n {
+                0 => Some(success),
+                1 => on_throw.as_deref(),
+                _ => None,
+            },
             MachineTerminator::TailCall { .. }
             | MachineTerminator::Return
             | MachineTerminator::ReturnScalar { .. }
@@ -211,6 +217,11 @@ fn compile_function_impl<'a, A: ArchBackend<'a>>(
         let target_label = b.core().block_label(edge.target)?;
         b.lower_unconditional_branch(target_label);
         b.core_mut().current_edge_target = None;
+    }
+    for (label, handler) in core::mem::take(&mut b.core_mut().catch_stubs) {
+        b.core_mut().bind_label(label);
+        let handler = b.core().block_label(handler)?;
+        b.lower_catch_stub(handler);
     }
     #[cfg(sf_has_debug_regions)]
     {

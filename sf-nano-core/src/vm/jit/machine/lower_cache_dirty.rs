@@ -240,6 +240,9 @@ fn is_direct_local_ssa_call(program: &SsaProgram, is_local_func: &[bool], call_i
             .get(*callee as usize)
             .copied()
             .unwrap_or(false),
-        Some(SsaCallOp::CallIndirect { .. } | SsaCallOp::CallRef { .. }) | None => false,
+        Some(
+            SsaCallOp::CallIndirect { .. } | SsaCallOp::CallRef { .. } | SsaCallOp::Exception(_),
+        )
+        | None => false,
     }
 }

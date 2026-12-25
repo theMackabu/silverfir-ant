@@ -17,7 +17,10 @@ use crate::{
             MachineReturnAbi, MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue,
             MACHINE_CTX_REG, MACHINE_FP_REG, MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
         },
-        jit::runtime::{code::NativeRootEntry, code_buf::CodeBuffer, context::ctx_offset},
+        jit::runtime::{
+            code::NativeRootEntry, code_buf::CodeBuffer, common::NativeCallStatus,
+            context::ctx_offset,
+        },
     },
 };
 
@@ -729,6 +732,17 @@ impl<'a> ArchBackend<'a> for X86_64Backend<'a> {
 
     fn lower_trap(&mut self, kind: MachineTrapKind) {
         self.lower_trap_dispatch(kind);
+    }
+
+    fn lower_catch_stub(&mut self, handler: usize) {
+        enc::cmp_ri_32(
+            &mut self.core.text,
+            super::abi::C_RET0,
+            NativeCallStatus::Thrown as i32,
+        );
+        self.emit_jcc(Cc::E, handler);
+        let body_local_error_label = self.core.body_local_error_label;
+        self.emit_jmp(body_local_error_label);
     }
 
     fn lower_unconditional_branch(&mut self, label: usize) {

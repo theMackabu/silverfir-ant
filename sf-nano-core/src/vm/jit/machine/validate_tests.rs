@@ -339,6 +339,7 @@ fn rejects_a_call_whose_success_edge_moves_or_loses_a_value() {
                         target: MachineBlockId(1),
                         args: collections::vec![arg],
                     },
+                    on_throw: None,
                 },
             },
             MachineBlock {

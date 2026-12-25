@@ -21,7 +21,10 @@ use crate::{
             MachineValue, MACHINE_CTX_REG, MACHINE_FP_REG, MACHINE_MEM0_BASE_REG,
             MACHINE_MEM0_SIZE_REG,
         },
-        jit::runtime::{code::NativeRootEntry, code_buf::CodeBuffer, context::ctx_offset},
+        jit::runtime::{
+            code::NativeRootEntry, code_buf::CodeBuffer, common::NativeCallStatus,
+            context::ctx_offset,
+        },
     },
 };
 
@@ -257,6 +260,15 @@ impl<'a> ArchBackend<'a> for Arm32Backend<'a> {
         // through the unified Return tail.
         let body_local_error = self.core.body_local_error_label;
         self.emit_branch(BranchFixupKind::B, body_local_error);
+    }
+
+    fn lower_catch_stub(&mut self, handler: usize) {
+        self.core
+            .text
+            .emit_u32(enc::cmp_imm(C_RET0, NativeCallStatus::Thrown as u32, 0));
+        self.emit_branch(BranchFixupKind::BCond(Cond::Eq), handler);
+        let body_local_error_label = self.core.body_local_error_label;
+        self.emit_branch(BranchFixupKind::B, body_local_error_label);
     }
 
     fn lower_unconditional_branch(&mut self, label: usize) {
@@ -1018,9 +1030,10 @@ impl<'a> Arm32Backend<'a> {
         args: &MachineCallArgs,
         results: &MachineCallResults,
         success: &MachineEdge,
+        on_throw: Option<&MachineEdge>,
     ) -> Result<(), WasmError> {
         let fp_reg = map_fixed_reg(MACHINE_FP_REG);
-        let body_local_error_label = self.core.body_local_error_label;
+        let failed_label = self.core.failed_call_label(on_throw);
         emit_call_arg_lanes::<Self>(self, args)?;
 
         let callee_fp_idx = self.gp_scratch.alloc();
@@ -1079,8 +1092,8 @@ impl<'a> Arm32Backend<'a> {
         }
 
         // --- callee returns here. R0 holds 0 (success) or trap kind (error).
-        // Status check propagates errors to body_local_error_label.
-        self.emit_status_check_to(body_local_error_label);
+        // Status check propagates errors to `failed_label`.
+        self.emit_status_check_to(failed_label);
 
         // Continuation: branch to the continuation block. The block layout
         // pass already prefers placing the continuation immediately after

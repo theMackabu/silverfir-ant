@@ -97,16 +97,21 @@ pub(crate) fn structural_action(op: &SemanticOpKind) -> StructuralAction {
         SemanticOpKind::LocalGet { .. } => StructuralAction::PrimitiveFill { pop: 0, push: 1 },
         SemanticOpKind::LocalSet { .. } => StructuralAction::PrimitiveFill { pop: 1, push: 0 },
         SemanticOpKind::LocalTee { .. } => StructuralAction::PrimitiveFill { pop: 1, push: 1 },
-        SemanticOpKind::Block { .. } | SemanticOpKind::End | SemanticOpKind::TryTable { .. } => {
-            StructuralAction::None
-        }
+        SemanticOpKind::Block { .. }
+        | SemanticOpKind::End
+        | SemanticOpKind::TryTable { .. }
+        | SemanticOpKind::OnThrow { .. }
+        | SemanticOpKind::StackInFrame { .. }
+        | SemanticOpKind::Rethrow => StructuralAction::None,
         // Only the loop's typed parameter suffix is part of its re-entry
         // contract. Keep that suffix live so the loop header and backedges can
         // exchange it through SSA block params instead of a frame round trip.
         // A void loop still has `params == 0` and therefore spills everything,
         // preserving the old boundary behavior for values below the loop.
         SemanticOpKind::Loop { params, .. } => carry(*params, 0),
-        SemanticOpKind::AllocExnRef { .. } => StructuralAction::SpillAll,
+        SemanticOpKind::AllocExnRef { .. }
+        | SemanticOpKind::RaiseRef
+        | SemanticOpKind::TakeException { .. } => StructuralAction::SpillAll,
         SemanticOpKind::If { params, .. } => carry(*params, 1),
         SemanticOpKind::Else { .. } => StructuralAction::ElsePlannerFill,
         SemanticOpKind::Br { arity, .. } => carry(*arity, 0),

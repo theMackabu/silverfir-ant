@@ -338,9 +338,7 @@ impl<'a> Caller<'a> {
     /// params; a mistyped throw surfaces to wasm as
     /// `WasmError::trap("host threw mistyped exception")`.
     ///
-    /// The interpreter can catch host throws with `try_table`. The JIT
-    /// currently propagates host throws to the embedder even when the caller
-    /// has a matching handler; catching them across a call is not implemented.
+    /// The guest can catch it with a `try_table` around the call.
     #[inline]
     pub fn throw(tag: TagIdentity, args: impl Into<collections::Vec<crate::Value>>) -> WasmError {
         WasmError {

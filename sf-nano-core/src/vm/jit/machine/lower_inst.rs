@@ -49,7 +49,10 @@ impl<'a> BlockLowerContext<'a> {
         // Clone the terminator to avoid borrow conflict with self.
         let terminator = self.block().terminator.clone();
         match &terminator {
-            SsaTerminator::Goto(edge) => Ok(MachineTerminator::Jump(self.lower_edge(edge)?)),
+            // The call has already branched to the handler.
+            SsaTerminator::Goto(edge) | SsaTerminator::OnThrow { next: edge, .. } => {
+                Ok(MachineTerminator::Jump(self.lower_edge(edge)?))
+            }
             SsaTerminator::Branch {
                 cond,
                 then_edge,

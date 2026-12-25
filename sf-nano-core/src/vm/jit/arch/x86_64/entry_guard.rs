@@ -58,7 +58,9 @@ fn targets_entry(term: &MachineTerminator, entry: MachineBlockId) -> bool {
         MachineTerminator::JumpTable { entries, .. } => {
             entries.iter().any(|edge| edge.target == entry)
         }
-        MachineTerminator::Call { success, .. } => success.target == entry,
+        MachineTerminator::Call {
+            success, on_throw, ..
+        } => success.target == entry || on_throw.as_ref().is_some_and(|edge| edge.target == entry),
         MachineTerminator::TailCall { .. }
         | MachineTerminator::Return
         | MachineTerminator::ReturnScalar { .. }

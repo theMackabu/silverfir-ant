@@ -32,7 +32,7 @@ use crate::{
 use super::{
     entry_region::analyze_block_local_summaries,
     exact,
-    facts::{BlockPlan, EntryState, FunctionPlan},
+    facts::{BlockPlan, EntryState, FunctionPlan, RowSpan},
     region_solver::{solve_public_cache_sets, ResidencyPolicy},
 };
 
@@ -109,9 +109,14 @@ pub(crate) fn build_plan(
     let blocks = block_entries
         .into_iter()
         .zip(solution.block_residents)
-        .map(|(entry, planned_residents)| BlockPlan {
+        .zip(&cfg.blocks)
+        .map(|((entry, planned_residents), block)| BlockPlan {
             entry,
-            planned_residents,
+            planned_residents: if SemanticCfg::is_handler(semantic, block) {
+                RowSpan::default()
+            } else {
+                planned_residents
+            },
             ..Default::default()
         })
         .collect();
@@ -201,6 +206,14 @@ impl PrepareState {
             self.type_stack.extend_from_slice(&frame.result_types);
         }
         self.unreachable = true;
+    }
+
+    fn start_from_frame(&mut self, types: &[ValueType]) {
+        self.height = types.len() as u16;
+        self.spill_depth = self.height;
+        self.type_stack.clear();
+        self.type_stack.extend_from_slice(types);
+        self.unreachable = false;
     }
 
     fn local_type(&self, idx: u16) -> ValueType {
@@ -501,6 +514,16 @@ fn apply_semantic_effect(
                 push_result_types(&mut state.type_stack, 1, op_index, op_result_types);
             }
         }
+        SemanticOpKind::RaiseRef => {
+            if !state.unreachable {
+                state.height = state.height.saturating_sub(1);
+                state.spill_depth = state.height;
+                state.type_stack.truncate(state.height as usize);
+            }
+        }
+        SemanticOpKind::OnThrow { .. } | SemanticOpKind::TakeException { .. } => {}
+        SemanticOpKind::StackInFrame { types } => state.start_from_frame(types),
+        SemanticOpKind::Rethrow => state.mark_unreachable(),
         SemanticOpKind::ReturnVoid
         | SemanticOpKind::ReturnOne
         | SemanticOpKind::Return { .. }
@@ -706,6 +729,11 @@ pub(crate) fn compute_lightweight_plan(
             .get(block_index)
             .is_some_and(|block| block.range.start == op_index);
         if is_block_start {
+            // Such a block starts with this state rather than going over to it.
+            if let SemanticOpKind::StackInFrame { types } = &semantic_op.kind {
+                state.start_from_frame(types);
+                live_units = state.live_budget_units(gp_unit_bytes);
+            }
             // Capture block entry state with full stack_types for spilled value fills.
             // A block takes no more values in lanes than its edges carry.
             let live = state.height - state.spill_depth.min(state.height);

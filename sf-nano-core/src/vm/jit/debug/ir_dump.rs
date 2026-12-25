@@ -445,6 +445,7 @@ fn render_call(bop: &SsaCallOp) -> String {
             results.start.0,
             results.start.0 + results.count,
         ),
+        SsaCallOp::Exception(op) => format!("{op:?}"),
         SsaCallOp::CallRef {
             type_idx,
             callee_ref,
@@ -487,6 +488,12 @@ fn render_lir_terminator(term: &SsaTerminator) -> String {
                 entries.iter().map(|e| format!("b{}", e.target.0)).collect();
             format!("br_table v{} [{}]", index.0, targets.join(", "))
         }
+        SsaTerminator::OnThrow { next, handler } => format!(
+            "goto b{} [{}] on_throw b{}",
+            next.target.0,
+            render_lir_bindings(&next.bindings),
+            handler.target.0,
+        ),
         SsaTerminator::Return { results } => match results {
             Some(span) => format!("return fp[{}..{})", span.start.0, span.start.0 + span.count),
             None => "return void".into(),
@@ -1712,8 +1719,10 @@ fn render_machine_term(term: &MachineTerminator) -> String {
             frame_delta,
             args,
             success,
+            on_throw,
             ..
-        } => match target {
+        } => {
+            let call = match target {
             MachineCallTarget::Direct(callee) => format!(
                 "call f{} frame_delta={} frame_params={} lane_args=[{}] success=b{} [{}]",
                 callee.0,
@@ -1736,7 +1745,12 @@ fn render_machine_term(term: &MachineTerminator) -> String {
                 success.target.0,
                 medge_args(&success.args)
             ),
-        },
+            };
+            match on_throw {
+                Some(edge) => format!("{call} on_throw=b{}", edge.target.0),
+                None => call,
+            }
+        }
         MachineTerminator::TailCall { target, args } => match target {
             MachineCallTarget::Direct(callee) => {
                 format!(
