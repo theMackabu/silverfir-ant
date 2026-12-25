@@ -188,3 +188,52 @@ fn file_access_uses_each_contexts_preopened_directory() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn random_bytes_do_not_follow_from_the_time() {
+    let wasm = wat::parse_str(
+        r#"(module
+        (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "fill") (param i32 i32) (result i32)
+            (call $random (local.get 0) (local.get 1)))
+        (func (export "read") (param i32) (result i64) (i64.load (local.get 0))))"#,
+    )
+    .unwrap();
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let imports = wasi_imports(WasiContextBuilder::new().build());
+        let mut instance = Instance::new(&engine, &wasm, &imports).unwrap();
+        let mut fill =
+            |at: i32, len: i32| instance.invoke("fill", &[Value::I32(at), Value::I32(len)]);
+        let nanos = || {
+            let now = std::time::SystemTime::now();
+            let since = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+            since.as_nanos() as u64
+        };
+        let before = nanos();
+        assert_eq!(fill(64, 8).unwrap().as_slice(), &[Value::I32(0)]);
+        let after = nanos();
+        assert_eq!(fill(0, 0).unwrap().as_slice(), &[Value::I32(0)]);
+        assert!(fill(65535, 2).is_err(), "{tier:?}");
+        let bytes = match instance
+            .invoke("read", &[Value::I32(64)])
+            .unwrap()
+            .as_slice()
+        {
+            [Value::I64(bytes)] => bytes.to_le_bytes(),
+            other => panic!("unexpected result: {other:?}"),
+        };
+        // They used to come from this generator, seeded with the time.
+        let from_time = |mut state: u64| {
+            bytes.iter().all(|&byte| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8 == byte
+            })
+        };
+        assert!(!(before..=after).any(from_time), "{tier:?}");
+        assert_ne!(bytes, [0; 8], "{tier:?}");
+    }
+}

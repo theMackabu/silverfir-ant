@@ -274,6 +274,28 @@ fn path_error_to_errno(e: &std::io::Error) -> i32 {
     }
 }
 
+/// Bytes for keys and the like, from the generator of the operating system.
+#[cfg(unix)]
+fn fill_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+/// Bytes for keys and the like, from the generator of the operating system.
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        // RtlGenRandom
+        #[link_name = "SystemFunction036"]
+        fn rtl_gen_random(buffer: *mut u8, len: u32) -> u8;
+    }
+    // The length came from a u32.
+    if unsafe { rtl_gen_random(bytes.as_mut_ptr(), bytes.len() as u32) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn write_and_flush(mut out: impl Write, bytes: &[u8]) -> std::io::Result<()> {
     out.write_all(bytes)?;
     out.flush()
@@ -1598,7 +1620,7 @@ impl WasiCtx {
     }
 
     // ---------------------------------------------------------------------------
-    // random_get — simple xorshift PRNG (no external deps)
+    // random_get
     // ---------------------------------------------------------------------------
 
     pub(super) fn random_get(
@@ -1612,32 +1634,16 @@ impl WasiCtx {
 
         let mem = get_mem(caller)?;
 
-        // Seed from current time
-        let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_nanos() as u64,
-            Err(_) => 0xDEAD_BEEF_CAFE_BABE,
-        };
-        let mut state = if seed == 0 {
-            0xDEAD_BEEF_CAFE_BABE
-        } else {
-            seed
-        };
-
         let start = buf_ptr as usize;
         let end = start + buf_len as usize;
         if end > mem.len() {
             return Err(WasmError::trap("memory access out of bounds"));
         }
 
-        for byte in &mut mem[start..end] {
-            // xorshift64
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = (state & 0xFF) as u8;
-        }
-
-        results[0] = Value::I32(ERRNO_SUCCESS);
+        results[0] = Value::I32(match fill_random(&mut mem[start..end]) {
+            Ok(()) => ERRNO_SUCCESS,
+            Err(_) => ERRNO_IO,
+        });
         Ok(())
     }
 
