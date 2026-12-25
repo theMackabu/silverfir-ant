@@ -145,10 +145,6 @@ fn invoke(
         .map(|values| values.to_vec())
 }
 
-fn jit_tiers() -> impl Iterator<Item = &'static Tier> {
-    Tier::ALL.iter().filter(|tier| tier.as_str() == "jit")
-}
-
 fn on_deep_stack(run: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(512 << 20)
@@ -161,7 +157,7 @@ fn on_deep_stack(run: impl FnOnce() + Send + 'static) {
 #[test]
 fn nested_activations_keep_every_suspended_frame() {
     on_deep_stack(|| {
-        for &tier in jit_tiers() {
+        for &tier in Tier::ALL {
             let guest = guest(Config::new().tier(tier));
             for (depth, seed) in [(0, 5), (1, 9), (2, -4), (7, 1234), (40, 77), (300, 3)] {
                 let out = invoke(&guest, "spin", &[Value::I32(depth), Value::I32(seed)]).unwrap();
@@ -205,12 +201,48 @@ fn memory_grown_by_a_nested_activation_is_visible_to_its_caller() {
 #[test]
 fn recursion_through_the_host_is_bounded_by_one_stack() {
     on_deep_stack(|| {
-        for &tier in jit_tiers() {
+        for &tier in Tier::ALL {
             let guest = guest(Config::new().tier(tier).wasm_stack_bytes(64 * 1024));
             let runaway = invoke(&guest, "spin", &[Value::I32(1_000_000), Value::I32(1)]);
             assert!(runaway.is_err(), "{tier:?}");
             let out = invoke(&guest, "spin", &[Value::I32(12), Value::I32(6)]).unwrap();
             assert_eq!(out, [Value::I32(expected_spin(12, 6))], "{tier:?}");
+        }
+    });
+}
+
+/// The guest needs no operand stack at all, so only the depth can end this:
+/// through one instance, and through two that call each other.
+#[cfg(sf_interp)]
+#[test]
+fn recursion_without_any_operands_ends_too() {
+    const F: usize = 1;
+    let wasm =
+        wat::parse_str(r#"(module (import "h" "h" (func $h)) (func (export "f") (call $h)))"#)
+            .unwrap();
+    on_deep_stack(move || {
+        for instances in [1, 2] {
+            let engine = Engine::new(Config::new().tier(Tier::Interp)).unwrap();
+            let mut world = RuntimeWorld::new();
+            let ids = Rc::new(RefCell::new(Vec::<InstanceId>::new()));
+            let depth = Rc::new(Cell::new(0));
+            for this in 0..instances {
+                let (handle, peers, calls) = (world.handle(), Rc::clone(&ids), Rc::clone(&depth));
+                let host = Import::func("h", "h", move |_, _, _| {
+                    calls.set(calls.get() + 1);
+                    let next = peers.borrow()[(this + 1) % instances];
+                    handle.call(next, F, &[], &mut [])
+                });
+                let module = Module::new("guest", &wasm).unwrap();
+                let id = world.instantiate(&engine, module, &[host]).unwrap();
+                ids.borrow_mut().push(id);
+            }
+            let first = ids.borrow()[0];
+            for _ in 0..2 {
+                depth.set(0);
+                assert!(world.handle().call(first, F, &[], &mut []).is_err());
+                assert!((300..400).contains(&depth.get()), "{}", depth.get());
+            }
         }
     });
 }
