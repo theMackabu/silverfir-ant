@@ -35,6 +35,8 @@ pub(super) enum ThrowPayloadOp {
     RefFunc(u32),
 }
 
+/// A throw of all the parameters in order, followed by `payload_ops`. That is
+/// what a caller has on its stack after pushing the constants.
 #[derive(Clone, Debug)]
 pub(super) struct ThrowPayload {
     pub(super) tag_idx: Option<u32>,
@@ -133,7 +135,7 @@ fn analyze_throw(
         match op {
             Opcode::LOCAL_GET => {
                 let idx = code.read_leb128_u32().ok()?;
-                if idx != next_param || idx >= params {
+                if idx != next_param || idx >= params || !payload_ops.is_empty() {
                     return None;
                 }
                 next_param = next_param.saturating_add(1);
@@ -150,7 +152,8 @@ fn analyze_throw(
             Opcode::F64_CONST => {
                 payload_ops.push(ThrowPayloadOp::F64Const(code.read_f64().ok()?.to_bits()));
             }
-            Opcode::REF_FUNC => {
+            // The index counts the functions of the module it is in.
+            Opcode::REF_FUNC if core::ptr::eq(store, owner_store) => {
                 payload_ops.push(ThrowPayloadOp::RefFunc(code.read_leb128_u32().ok()?));
             }
             Opcode::THROW => {
@@ -171,7 +174,7 @@ fn analyze_throw(
 
     let (caller_tag_idx, tag_identity, tag_arity) = throw_tag(store, owner_store, tag_idx)?;
     let payload_arity = next_param as usize + payload_ops.len();
-    if payload_arity != tag_arity {
+    if next_param != params || payload_arity != tag_arity {
         return None;
     }
 
