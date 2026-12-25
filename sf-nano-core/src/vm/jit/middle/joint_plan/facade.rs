@@ -84,6 +84,7 @@ impl<'a> JointPlanner<'a> {
         FunctionSetupDecision {
             gp_unit_bytes: self.plan.gp_unit_bytes,
             gp_dynamic_budget: self.plan.gp_dynamic_budget,
+            gp_scratch_reserve: self.plan.gp_scratch_reserve,
             fp_dynamic_budget: self.plan.fp_dynamic_budget,
         }
     }

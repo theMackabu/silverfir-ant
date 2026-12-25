@@ -96,6 +96,7 @@ pub(crate) fn build_plan(
     let mut plan = FunctionPlan {
         gp_unit_bytes: config.gp_unit_bytes,
         gp_dynamic_budget,
+        gp_scratch_reserve: config.gp_internal_scratch,
         fp_dynamic_budget,
         blocks,
         resident_arena: solution.resident_arena,

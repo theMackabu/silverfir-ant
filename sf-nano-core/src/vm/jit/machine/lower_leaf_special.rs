@@ -999,7 +999,7 @@ impl<'a> BlockLowerContext<'a> {
         let fp_load_usable = spec.ty.float_width().is_some()
             && (spec.memidx != 0
                 || self.dead_value_reg(addr_value).is_some()
-                || self.borrow_free_gp_dynamic_regs(1).is_ok());
+                || self.borrow_gp_dynamic_regs_if_free(1)?.is_some());
         let dst = if let Some(width) = spec.ty.float_width().filter(|_| fp_load_usable) {
             self.alloc_float_value(single_result(results)?, width)?
         } else {
@@ -1780,8 +1780,7 @@ impl<'a> BlockLowerContext<'a> {
         // zero residual silently shifts the final memory address (for example,
         // `load8` from memidx!=0 starts reading at `addr+1`).
         if let Some(check_reg) = self
-            .borrow_free_gp_dynamic_regs(1)
-            .ok()
+            .borrow_gp_dynamic_regs_if_free(1)?
             .map(|s| s[0])
             .filter(|r| *r != addr32 && *r != scratch)
         {
@@ -1872,14 +1871,13 @@ impl<'a> BlockLowerContext<'a> {
         //
         // Guard: the borrowed register must differ from addr32.  When
         // addr32 came from dead_value_reg it is back in the free pool,
-        // so borrow_free_gp_dynamic_regs can hand it out again. If that
+        // so borrowing can hand it out again. If that
         // happens, `check_reg = addr32 + access_bytes` silently corrupts
         // addr32 while the caller believes residual is 0 (untouched).
         // Filtering it out forces the in-place fallback path below,
         // which correctly reports the residual for later subtraction.
         if let Some(check_reg) = self
-            .borrow_free_gp_dynamic_regs(1)
-            .ok()
+            .borrow_gp_dynamic_regs_if_free(1)?
             .map(|s| s[0])
             .filter(|r| *r != addr32)
         {

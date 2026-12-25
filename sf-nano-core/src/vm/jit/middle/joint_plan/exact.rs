@@ -292,6 +292,7 @@ fn walk_block(
     let budget = BankBudget {
         gp_unit_bytes: plan.gp_unit_bytes,
         gp_live_budget: plan.gp_dynamic_budget,
+        gp_scratch_reserve: plan.gp_scratch_reserve,
         fp_live_budget: plan.fp_dynamic_budget,
     };
     let local_types = semantic.local_types.as_slice();

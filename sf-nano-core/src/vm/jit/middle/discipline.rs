@@ -23,6 +23,7 @@ use crate::{
             budget::{count_live_bank_budget_units, gp_value_budget_units},
             cell::{CellId, CellSet},
             frame::{FrameLayoutPlan, FrameSlot},
+            scratch_lanes::{borrowed_gp_lanes, MAX_BORROWED_GP_LANES},
             ssa_ir::ir::SsaValue,
         },
         jit::wasm::{
@@ -232,6 +233,8 @@ pub(crate) fn cached_cell_get_can_source_alias(ty: ValueType, gp_unit_bytes: u8)
 pub(crate) struct BankBudget {
     pub gp_unit_bytes: u8,
     pub gp_live_budget: u8,
+    /// GP lanes outside `gp_live_budget` that lowering may always borrow.
+    pub gp_scratch_reserve: u8,
     pub fp_live_budget: u8,
 }
 
@@ -602,7 +605,8 @@ impl Window {
     /// Spill bottom transients (and, if none remain, evict the highest-numbered
     /// resident cached local) until the alias-discounted live window plus the
     /// resident cache fits the dynamic-bank budget, with room for an op that
-    /// consumes `operand_count` operands and pushes `result_units`.
+    /// consumes `operand_count` operands and pushes `result_units`, and for the
+    /// lanes `borrower` borrows beyond the reserve.
     ///
     /// Spilling may reach the op's own operands. Those are filled again before
     /// the op, so its need is measured anew after every step.
@@ -618,14 +622,30 @@ impl Window {
         budget: BankBudget,
         operand_count: u16,
         result_units: (usize, usize),
+        borrower: Option<&PrimitiveOpKind>,
     ) -> Result<(), WasmError> {
+        let gp_reserve = usize::from(budget.gp_scratch_reserve);
         loop {
             let (extra_gp, extra_fp) =
                 self.required_capacity(operand_count, result_units, budget.gp_unit_bytes, resident);
             let (gp_live, fp_live) = self.effective_live_units(resident, budget.gp_unit_bytes);
             let (gp_cache, fp_cache) =
                 count_cached_cell_budget_units(resident, cell_types, budget.gp_unit_bytes);
-            if gp_live + gp_cache + extra_gp <= budget.gp_live_budget as usize
+            let gp_used = gp_live + gp_cache + extra_gp;
+            // Few ops borrow beyond the reserve, so ask only when it matters.
+            let borrowed = match borrower {
+                Some(op)
+                    if gp_used + MAX_BORROWED_GP_LANES
+                        > gp_reserve + usize::from(budget.gp_live_budget) =>
+                {
+                    borrowed_gp_lanes(op, || {
+                        self.type_at_stack_index(self.stack_height.checked_sub(1)?)
+                    })
+                    .saturating_sub(gp_reserve)
+                }
+                _ => 0,
+            };
+            if gp_used + borrowed <= budget.gp_live_budget as usize
                 && fp_live + fp_cache + extra_fp <= budget.fp_live_budget as usize
             {
                 return Ok(());
@@ -748,6 +768,10 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
             }
             .unwrap_or(ValueType::I64);
             let result_units = result_budget_units(result_ty, push, budget.gp_unit_bytes);
+            let borrower = match op {
+                SemanticOpKind::Primitive(kind) => Some(kind),
+                _ => None,
+            };
             window.ensure_capacity(
                 driver,
                 frame,
@@ -756,6 +780,7 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
                 budget,
                 pop,
                 result_units,
+                borrower,
             )?;
             window.fill(driver, frame, pop);
             // The pre-fill check accounts for both restored operands and the
@@ -779,7 +804,7 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
         }
         StructuralAction::ElsePlannerFill => {}
     }
-    window.ensure_capacity(driver, frame, resident, cell_types, budget, 0, (0, 0))?;
+    window.ensure_capacity(driver, frame, resident, cell_types, budget, 0, (0, 0), None)?;
     Ok(())
 }
 
@@ -886,6 +911,7 @@ mod tests {
             BankBudget {
                 gp_unit_bytes: 8,
                 gp_live_budget: 3,
+                gp_scratch_reserve: 1,
                 fp_live_budget: 0,
             },
             || None,
@@ -923,6 +949,7 @@ mod tests {
             BankBudget {
                 gp_unit_bytes: 8,
                 gp_live_budget: 8,
+                gp_scratch_reserve: 1,
                 fp_live_budget: 0,
             },
             || None,
@@ -954,6 +981,7 @@ mod tests {
         let budget = BankBudget {
             gp_unit_bytes: 8,
             gp_live_budget: 0,
+            gp_scratch_reserve: 1,
             fp_live_budget: 3,
         };
 
@@ -997,6 +1025,7 @@ mod tests {
                 BankBudget {
                     gp_unit_bytes: 8,
                     gp_live_budget: 4,
+                    gp_scratch_reserve: 1,
                     fp_live_budget: 2,
                 },
                 || Some(ValueType::F64),
@@ -1034,6 +1063,7 @@ mod tests {
             BankBudget {
                 gp_unit_bytes: 8,
                 gp_live_budget: 1,
+                gp_scratch_reserve: 1,
                 fp_live_budget: 0,
             },
             || None,

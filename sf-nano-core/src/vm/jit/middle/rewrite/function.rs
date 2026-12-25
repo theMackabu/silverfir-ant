@@ -252,6 +252,7 @@ pub(crate) fn rewrite_function(
     let mut state = BlockState::new(
         setup.gp_unit_bytes,
         setup.gp_dynamic_budget,
+        setup.gp_scratch_reserve,
         setup.fp_dynamic_budget,
     );
     let mut resident_cache = CellSet::default();
