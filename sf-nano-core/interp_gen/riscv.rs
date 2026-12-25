@@ -1386,7 +1386,8 @@ impl RiscV {
             (x, y)
         };
         self.br_far(a, "beq", ys, "zero", &st.slow);
-        if signed {
+        // rem_s needs no such edge: MIN % -1 is 0 by definition.
+        if signed && !rem {
             let go = a.fresh("div");
             a.ins(&format!("li {T5}, -1"));
             a.ins(&format!("bne {ys}, {T5}, {go}"));

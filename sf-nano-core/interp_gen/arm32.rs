@@ -875,7 +875,9 @@ impl Arm32 {
         a.ins(&format!("mov {T3}, {y}"));
         a.ins(&format!("cmp {T3}, #0"));
         a.ins(&format!("beq {}", st.slow));
-        if signed {
+        // rem_s needs no such edge: sdiv wraps MIN/-1 to MIN and mls then
+        // yields the correct 0.
+        if signed && !rem {
             let go = a.fresh("div");
             a.ins(&format!("cmn {T3}, #1")); // y == -1 ?
             a.ins(&format!("bne {go}"));
