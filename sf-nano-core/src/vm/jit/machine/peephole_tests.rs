@@ -6,7 +6,7 @@ use crate::vm::jit::machine::machine_ir::{
     MachineFloatBinaryOp, MachineFloatWidth, MachineIndexExtend, MachineInst, MachineInstKind,
     MachineIntBinaryOp, MachineIntUnaryOp, MachineIntWidth, MachineLoadExtension, MachineMemWidth,
     MachineProgram, MachineReg, MachineRegOwner, MachineShiftOp, MachineSign, MachineStorageType,
-    MachineTerminator, MachineValue, MACHINE_CTX_REG,
+    MachineTerminator, MachineValue, MACHINE_CTX_REG, MACHINE_MEM0_BASE_REG,
 };
 use crate::vm::jit::machine::peephole::optimize;
 
@@ -1699,6 +1699,45 @@ fn reuses_identical_loads_when_memory_stays_unchanged() {
             ..
         }
     ));
+}
+
+#[test]
+fn reloads_the_memory_base_after_every_growth() {
+    let grow = MachineInst {
+        kind: MachineInstKind::MemoryGrow {
+            mem_idx: 0,
+            dst: MachineReg(7),
+            delta: MachineValue::Imm64(1),
+        },
+    };
+    let reload = MachineInst {
+        kind: MachineInstKind::Load {
+            owner: MachineRegOwner::LinearValue,
+            ty: MachineStorageType::GpWord,
+            dst: MACHINE_MEM0_BASE_REG,
+            addr: MachineAddr {
+                base: MACHINE_CTX_REG,
+                offset: 8,
+            },
+            width: MachineMemWidth::U64,
+            extension: MachineLoadExtension::None,
+        },
+    };
+    let ops = collections::vec![grow.clone(), reload.clone(), grow, reload];
+    let mut program = MachineProgram {
+        entry: MachineBlockId(0),
+        fp_reg_init_widths: collections::vec![],
+        blocks: collections::vec![MachineBlock {
+            id: MachineBlockId(0),
+            params: collections::Vec::new(),
+            ops: ops.clone(),
+            terminator: MachineTerminator::Return,
+        }],
+    };
+
+    optimize(&mut program, test_config(7, 8, 10, 10, 0));
+
+    assert_eq!(program.blocks[0].ops, ops);
 }
 
 #[test]

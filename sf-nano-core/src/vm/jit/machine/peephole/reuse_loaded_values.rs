@@ -86,11 +86,14 @@ pub(super) fn reuse_loaded_values(
             | MachineInstKind::MemoryInit { .. }
             | MachineInstKind::TableFill { .. }
             | MachineInstKind::TableCopy { .. }
-            | MachineInstKind::TableInit { .. }
-            | MachineInstKind::TableGrow { .. } => {
+            | MachineInstKind::TableInit { .. } => {
                 tracked.retain(|entry| !unknown_store_may_alias(entry.addr.base));
             }
-            MachineInstKind::CallRuntime(_)
+            // Growing moves a memory or table and rewrites the views of it that
+            // the runtime context holds.
+            MachineInstKind::MemoryGrow { .. }
+            | MachineInstKind::TableGrow { .. }
+            | MachineInstKind::CallRuntime(_)
             | MachineInstKind::RefFunc { .. }
             | MachineInstKind::RefAsNonNull { .. }
             | MachineInstKind::RefAbsolutize { .. }
@@ -108,6 +111,9 @@ pub(super) fn reuse_loaded_values(
             | MachineInstKind::StructSet { .. }
             | MachineInstKind::ArrayNew { .. }
             | MachineInstKind::ArrayNewDefault { .. }
+            | MachineInstKind::ArrayNewFixed { .. }
+            | MachineInstKind::ArrayNewData { .. }
+            | MachineInstKind::ArrayNewElem { .. }
             | MachineInstKind::ArrayGet { .. }
             | MachineInstKind::ArraySet { .. }
             | MachineInstKind::ArrayLen { .. }
