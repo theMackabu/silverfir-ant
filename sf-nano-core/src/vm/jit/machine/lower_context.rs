@@ -904,6 +904,13 @@ impl<'a> BlockLowerContext<'a> {
         })
     }
 
+    pub(super) fn shares_its_register(&self, value: SsaValue) -> bool {
+        self.values
+            .iter()
+            .position(|entry| entry.value == value)
+            .is_some_and(|index| self.shares_register(index))
+    }
+
     pub(super) fn remaining_use_count(&self, value: SsaValue) -> u32 {
         self.remaining_uses.count(value)
     }

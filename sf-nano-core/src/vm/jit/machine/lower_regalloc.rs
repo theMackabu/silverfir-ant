@@ -551,8 +551,10 @@ impl<'a> BlockLowerContext<'a> {
             .map(|entry| entry.reg)
     }
 
+    /// The register of a value that nothing reads again, for the current op to
+    /// overwrite.
     pub(super) fn dead_value_reg(&self, value: SsaValue) -> Option<MachineReg> {
-        if self.remaining_use_count(value) != 0 {
+        if self.remaining_use_count(value) != 0 || self.shares_its_register(value) {
             return None;
         }
         let reg = self.try_value_reg(value)?;

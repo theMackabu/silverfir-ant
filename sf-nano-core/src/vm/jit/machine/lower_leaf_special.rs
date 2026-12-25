@@ -855,11 +855,17 @@ impl<'a> BlockLowerContext<'a> {
         let index_value = single_arg(args)?.unwrap_value();
         let index_is_64 = self.memory_index_is_64(index_value);
         let index = self.use_table_index_word(index_value)?;
+        // Allocating the result lets go of the index, so note its register.
+        let dead_index = self.dead_value_reg(index_value);
         let dst = self.alloc_result_value(single_result(results)?)?;
-        let (continuation_ops, terminator) = if self.remaining_use_count(index_value) == 0
-            && dst != index
-            && self.is_linear_value_reg(index)
-        {
+        // The register of an index that died here may also come back as the
+        // borrowed one. The access after the bounds check reads the index again,
+        // so then it has to stay there, and the table length goes elsewhere.
+        let lane = match dead_index.filter(|&reg| reg != dst) {
+            Some(reg) => reg,
+            None => self.borrow_free_gp_dynamic_regs(1)?[0],
+        };
+        let (continuation_ops, terminator) = if lane == index {
             let continuation_ops =
                 self.lower_table_access_continuation_from_index64(table_idx, dst, index, dst)?;
             let terminator = self.lower_table_bounds_check(
@@ -874,7 +880,7 @@ impl<'a> BlockLowerContext<'a> {
             (continuation_ops, terminator)
         } else {
             let index64 = dst;
-            let table_len = self.borrow_free_gp_dynamic_regs(1)?[0];
+            let table_len = lane;
             let continuation_ops = self.lower_table_access_continuation(
                 table_idx,
                 index,
