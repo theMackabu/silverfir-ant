@@ -40,4 +40,18 @@ pub fn print_test_summary(suites: &[TestSuite], total_duration: std::time::Durat
         }
     );
     println!("Duration: {:.2?}", total_duration);
+
+    // Also in a quiet run, whose log is all that is left of a failure.
+    for suite in suites {
+        for test in suite.test_results.iter().filter(|test| test.failed()) {
+            println!();
+            println!(
+                "FAILED {} / {} ({:.2?})",
+                suite.name, test.name, test.duration
+            );
+            for failure in &test.failures {
+                println!("  {}: {}", failure.failure_type, failure.message);
+            }
+        }
+    }
 }
