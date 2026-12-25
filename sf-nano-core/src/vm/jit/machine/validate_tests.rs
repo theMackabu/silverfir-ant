@@ -3,12 +3,12 @@ use crate::vm::jit::backend::BackendConfig;
 
 use crate::vm::jit::machine::machine_ir::{
     MachineAddr, MachineArgSrc, MachineBlock, MachineBlockId, MachineBlockParam, MachineCallArgs,
-    MachineCallLaneArg, MachineCallRuntime, MachineCallTarget, MachineCompareKind,
-    MachineConstData, MachineConstId, MachineEdge, MachineFuncId, MachineFunction, MachineInst,
-    MachineInstKind, MachineIntBinaryOp, MachineIntWidth, MachineLoadExtension, MachineMemWidth,
-    MachineModule, MachineProgram, MachineReg, MachineRegOwner, MachineResultSrc,
-    MachineReturnValue, MachineSign, MachineStorageType, MachineTerminator, MachineTrapKind,
-    MachineValue, MACHINE_FP_REG,
+    MachineCallLaneArg, MachineCallResults, MachineCallRuntime, MachineCallTarget,
+    MachineCompareKind, MachineConstData, MachineConstId, MachineEdge, MachineFuncId,
+    MachineFunction, MachineInst, MachineInstKind, MachineIntBinaryOp, MachineIntWidth,
+    MachineLoadExtension, MachineMemWidth, MachineModule, MachineProgram, MachineReg,
+    MachineRegOwner, MachineResultSrc, MachineReturnValue, MachineSign, MachineStorageType,
+    MachineTerminator, MachineTrapKind, MachineValue, MACHINE_FP_REG,
 };
 use crate::vm::jit::middle::frame::FrameSlot;
 
@@ -315,4 +315,39 @@ fn rejects_out_of_range_helper_metadata() {
 
     let err = module.validate().unwrap_err();
     assert!(err.message().contains("out-of-range const"));
+}
+
+#[test]
+fn rejects_a_call_that_moves_a_value_on_its_success_edge() {
+    let program = |arg| MachineProgram {
+        entry: MachineBlockId(0),
+        fp_reg_init_widths: collections::vec![],
+        blocks: collections::vec![
+            MachineBlock {
+                id: MachineBlockId(0),
+                params: collections::Vec::new(),
+                ops: collections::Vec::new(),
+                terminator: MachineTerminator::Call {
+                    target: MachineCallTarget::Direct(MachineFuncId(0)),
+                    frame_delta: 0,
+                    args: MachineCallArgs::default(),
+                    results: MachineCallResults::None,
+                    success: MachineEdge {
+                        target: MachineBlockId(1),
+                        args: collections::vec![arg],
+                    },
+                },
+            },
+            MachineBlock {
+                id: MachineBlockId(1),
+                params: collections::vec![MachineBlockParam::gp_word(MachineReg(4))],
+                ops: collections::Vec::new(),
+                terminator: MachineTerminator::Return,
+            },
+        ],
+    };
+    let check = |arg| program(arg).validate_call_success_edges();
+    assert!(check(MachineValue::Reg(MachineReg(4))).is_ok());
+    assert!(check(MachineValue::Reg(MachineReg(5))).is_err());
+    assert!(check(MachineValue::Imm64(0)).is_err());
 }

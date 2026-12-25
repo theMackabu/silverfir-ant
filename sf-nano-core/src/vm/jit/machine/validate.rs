@@ -94,12 +94,36 @@ impl MachineProgram {
             self.validate_term(&block.terminator, index, config)?;
         }
 
-        Ok(())
+        self.validate_call_success_edges()
     }
 
     #[cfg(not(any(debug_assertions, test)))]
     #[inline]
     pub(crate) fn validate(&self, _config: BackendConfig) -> Result<(), WasmError> {
+        Ok(())
+    }
+
+    /// Backends emit no moves on a call's success edge, so every argument must
+    /// already be in the register of its parameter. Peephole passes rewrite
+    /// edges, so this is also checked after them.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn validate_call_success_edges(&self) -> Result<(), WasmError> {
+        for block in &self.blocks {
+            let MachineTerminator::Call { success, .. } = &block.terminator else {
+                continue;
+            };
+            let params = &self.blocks[success.target.as_usize()].params;
+            let in_place = params.len() == success.args.len()
+                && params.iter().zip(&success.args).all(|(param, arg)| {
+                    matches!(arg, MachineValue::Reg(reg) | MachineValue::ReservedReg(reg)
+                        if *reg == param.reg)
+                });
+            if !in_place {
+                return Err(WasmError::internal(
+                    "machine call success edge needs a register move",
+                ));
+            }
+        }
         Ok(())
     }
 
