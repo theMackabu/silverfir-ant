@@ -98,6 +98,7 @@ impl ConstExpr {
                 REF_NULL => {
                     let heap_type = HeapType::parse(&mut code)?;
                     let reftype = ValueType::Ref(RefType::new(true, heap_type));
+                    super::validate_valtype_ref(&reftype, module.types().len())?;
                     stack.push(reftype);
                 }
                 REF_FUNC => {

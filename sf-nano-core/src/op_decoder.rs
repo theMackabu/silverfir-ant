@@ -507,7 +507,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 let len = payload.read_leb128_u32()?;
                 let mut vec = collections::Vec::new();
                 for _ in 0..len {
-                    let valtype: ValueType = payload.read_u8()?.try_into()?;
+                    let valtype = ValueType::parse(payload)?;
                     valtype.ensure_enabled_in_build()?;
                     vec.push(valtype);
                 }

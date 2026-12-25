@@ -78,6 +78,13 @@ fn is_exn_ref_sink(ty: ValueType) -> bool {
     )
 }
 
+/// `reference` moved to another hierarchy. It is null after that only if it
+/// was before.
+fn converted(reference: ValueType, heap_type: HeapType) -> ValueType {
+    let nullable = matches!(reference, ValueType::Ref(ref_type) if ref_type.nullable);
+    ValueType::Ref(RefType::new(nullable, heap_type))
+}
+
 #[inline]
 fn expect_tag_index_immediate(imm: &Immediate) -> Result<u32, WasmError> {
     match imm {
@@ -304,13 +311,7 @@ impl<'a> FunctionValidator<'a> {
         match block_type {
             BlockType::Empty => Ok(ControlSignature::Empty),
             BlockType::ValueType(value_type) => {
-                if let ValueType::Ref(ref_type) = value_type {
-                    if let HeapType::Concrete(idx) = ref_type.heap_type {
-                        if idx as usize >= self.module.types().len() {
-                            return Err(WasmError::invalid("unknown type"));
-                        }
-                    }
-                }
+                self.check_type_exists(&value_type)?;
                 Ok(ControlSignature::Single(value_type))
             }
             BlockType::TypeIndex(type_index) => self
@@ -321,6 +322,27 @@ impl<'a> FunctionValidator<'a> {
                 .map(ControlSignature::Indexed)
                 .ok_or_else(|| WasmError::malformed("block type index out of range")),
         }
+    }
+
+    fn check_type_exists(&self, value_type: &ValueType) -> Result<(), WasmError> {
+        super::validate_valtype_ref(value_type, self.module.types().len())
+    }
+
+    fn get_ref_type(&self, imm: &Immediate) -> Result<ValueType, WasmError> {
+        let ref_type = expect_ref_type_immediate(imm)?;
+        self.check_type_exists(&ref_type)?;
+        Ok(ref_type)
+    }
+
+    /// Pop the operand of a cast or test against `target`: any reference of
+    /// the hierarchy that `target` belongs to.
+    fn pop_same_hierarchy(&mut self, target: ValueType) -> Result<ValueType, WasmError> {
+        let ValueType::Ref(target) = target else {
+            return Err(WasmError::invalid("invalid ref type"));
+        };
+        let top = target.heap_type.top_type(self.module.types());
+        self.context
+            .pop_val(Some(ValueType::Ref(RefType::new(true, top))))
     }
 
     fn get_local_type(&self, imm: &Immediate) -> Result<ValueType, WasmError> {
@@ -849,6 +871,7 @@ impl<'a> FunctionValidator<'a> {
                     return Err(WasmError::invalid("invalid select types size"));
                 }
                 let select_type = select_types[0];
+                self.check_type_exists(&select_type)?;
                 self.context.pop_val(Some(I32))?;
                 self.context.pop_val(Some(select_type))?;
                 self.context.pop_val(Some(select_type))?;
@@ -950,7 +973,7 @@ impl<'a> FunctionValidator<'a> {
                 self.context.push_val(size_type)
             }
             REF_NULL => {
-                let ref_type = expect_ref_type_immediate(imm)?;
+                let ref_type = self.get_ref_type(imm)?;
                 if !ref_type.is_ref() {
                     return Err(WasmError::invalid("invalid ref type"));
                 }
@@ -1459,16 +1482,15 @@ impl<'a> FunctionValidator<'a> {
                 if fieldidx as usize >= struct_type.fields.len() {
                     return Err(WasmError::invalid("Field index out of bounds"));
                 }
-                let structref = self.context.pop_val(None)?;
-                let expected_struct_ref =
-                    ValueType::Ref(RefType::new(true, HeapType::Concrete(typeidx)));
-                if !structref.is_subtype_of(&expected_struct_ref, &self.context.types)
-                    && structref != ValueType::Unknown
-                {
-                    return Err(WasmError::invalid("struct.get requires struct reference"));
+                let storage = struct_type.fields[fieldidx as usize].storage;
+                if matches!(storage, StorageType::Packed(_)) == matches!(op, STRUCT_GET) {
+                    return Err(WasmError::invalid(
+                        "struct.get is for unpacked fields, struct.get_s/u for packed ones",
+                    ));
                 }
-                let field_type = struct_type.fields[fieldidx as usize].storage.to_valtype();
-                self.context.push_val(field_type)?;
+                let struct_ref = ValueType::Ref(RefType::new(true, HeapType::Concrete(typeidx)));
+                self.context.pop_val(Some(struct_ref))?;
+                self.context.push_val(storage.to_valtype())?;
                 Ok(())
             }
             STRUCT_SET => {
@@ -1492,18 +1514,9 @@ impl<'a> FunctionValidator<'a> {
                     return Err(WasmError::invalid("Cannot set immutable field"));
                 }
                 let field_type = struct_type.fields[fieldidx as usize].storage.to_valtype();
-                let value = self.context.pop_val(None)?;
-                let structref = self.context.pop_val(None)?;
-                if !value.is_subtype_of(&field_type, &self.context.types) {
-                    return Err(WasmError::invalid("struct.set value type mismatch"));
-                }
-                let expected_struct_ref =
-                    ValueType::Ref(RefType::new(true, HeapType::Concrete(typeidx)));
-                if !structref.is_subtype_of(&expected_struct_ref, &self.context.types)
-                    && structref != ValueType::Unknown
-                {
-                    return Err(WasmError::invalid("struct.set requires struct reference"));
-                }
+                self.context.pop_val(Some(field_type))?;
+                let struct_ref = ValueType::Ref(RefType::new(true, HeapType::Concrete(typeidx)));
+                self.context.pop_val(Some(struct_ref))?;
                 Ok(())
             }
             ARRAY_NEW => {
@@ -1804,20 +1817,22 @@ impl<'a> FunctionValidator<'a> {
                 Ok(())
             }
             REF_TEST | REF_TEST_NULL => {
-                let _ref_type = expect_ref_type_immediate(imm)?;
-                let _popped = self.context.pop_ref_type()?;
+                let ref_type = self.get_ref_type(imm)?;
+                self.pop_same_hierarchy(ref_type)?;
                 self.context.push_val(I32)?;
                 Ok(())
             }
             REF_CAST | REF_CAST_NULL => {
-                let ref_type = expect_ref_type_immediate(imm)?;
-                let _popped = self.context.pop_ref_type()?;
+                let ref_type = self.get_ref_type(imm)?;
+                self.pop_same_hierarchy(ref_type)?;
                 self.context.push_val(ref_type)?;
                 Ok(())
             }
             BR_ON_CAST => {
                 let actual_ref = self.context.pop_ref_type()?;
                 let (label_idx, rt1, rt2) = expect_br_on_cast_immediate(imm)?;
+                self.check_type_exists(&rt1)?;
+                self.check_type_exists(&rt2)?;
                 if !rt2.is_subtype_of(&rt1, self.module.types()) {
                     return Err(WasmError::invalid("type mismatch"));
                 }
@@ -1845,6 +1860,8 @@ impl<'a> FunctionValidator<'a> {
             BR_ON_CAST_FAIL => {
                 let actual_ref = self.context.pop_ref_type()?;
                 let (label_idx, rt1, rt2) = expect_br_on_cast_immediate(imm)?;
+                self.check_type_exists(&rt1)?;
+                self.check_type_exists(&rt2)?;
                 if !rt2.is_subtype_of(&rt1, self.module.types()) {
                     return Err(WasmError::invalid("type mismatch"));
                 }
@@ -1870,21 +1887,15 @@ impl<'a> FunctionValidator<'a> {
                 Ok(())
             }
             ANY_CONVERT_EXTERN => {
-                let _popped = self.context.pop_ref_type()?;
-                let anyref = ValueType::Ref(RefType::new(
-                    true,
-                    HeapType::Abstract(AbstractHeapType::Any),
-                ));
-                self.context.push_val(anyref)?;
+                let external = self.context.pop_val(Some(ValueType::externref()))?;
+                let any = HeapType::Abstract(AbstractHeapType::Any);
+                self.context.push_val(converted(external, any))?;
                 Ok(())
             }
             EXTERN_CONVERT_ANY => {
-                let _popped = self.context.pop_ref_type()?;
-                let externref = ValueType::Ref(RefType::new(
-                    true,
-                    HeapType::Abstract(AbstractHeapType::Extern),
-                ));
-                self.context.push_val(externref)?;
+                let internal = self.context.pop_val(Some(ValueType::anyref()))?;
+                let external = HeapType::Abstract(AbstractHeapType::Extern);
+                self.context.push_val(converted(internal, external))?;
                 Ok(())
             }
         }
