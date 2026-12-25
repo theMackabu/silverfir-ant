@@ -1710,7 +1710,7 @@ fn lower_block_terminator(
             )?))
         }
         SemanticOpKind::Throw { tag_idx, arity } => {
-            publish_payload_prefix(0, *arity, *arity, state, frame)?;
+            publish_payload_prefix(0, *arity, *arity, state, frame, values)?;
             let args = FrameSpan::new(call_base_slot(frame, state.height(), *arity), *arity);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrow {
                 tag_idx: *tag_idx,
@@ -1718,7 +1718,7 @@ fn lower_block_terminator(
             }))
         }
         SemanticOpKind::ThrowRef => {
-            publish_payload_prefix(0, 1, 1, state, frame)?;
+            publish_payload_prefix(0, 1, 1, state, frame, values)?;
             let exnref_slot = call_base_slot(frame, state.height(), 1);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrowRef {
                 exnref_slot,
@@ -1806,7 +1806,7 @@ fn lower_block_terminator(
             target,
         } => {
             let in_frame = payload_values_in_frame(*target, *arity, rewrite_cfg, planner)?;
-            publish_payload_prefix(*stack_drop, *arity, in_frame, state, frame)?;
+            publish_payload_prefix(*stack_drop, *arity, in_frame, state, frame, values)?;
             Ok(LoweredTerminator::new(SsaTerminator::Goto(edge_to_target(
                 *target,
                 state,
@@ -2502,23 +2502,42 @@ fn payload_values_in_frame(
     Ok(arity.saturating_sub(planner.target_entry(target_block).live_value_count()))
 }
 
-/// Store the lowest `count` of a branch's `arity` values where the target
-/// expects them.
+/// Bring the lowest `count` of the `arity` values a branch carries to the
+/// slots its target reads them from.
+///
+/// The top ones are live, the others in their own slots. A target slot is
+/// never above the slot a value comes from, so going up overwrites nothing
+/// that is still to be copied.
 fn publish_payload_prefix(
     stack_drop: u32,
     arity: u16,
     count: u16,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
+    values: &mut ValueAlloc,
 ) -> Result<(), WasmError> {
     let Some(span) = branch_payload(frame, state.height(), stack_drop, arity) else {
         return Ok(());
     };
-    let payload = state.top_values(arity as usize)?;
-    for (offset, value) in payload.into_iter().take(count as usize).enumerate() {
+    let live = (state.live().len() as u16).min(arity);
+    let first_live = arity - live;
+    let payload = state.top_values(live as usize)?;
+    for index in 0..count {
+        let value = if index >= first_live {
+            payload[(index - first_live) as usize]
+        } else if stack_drop == 0 {
+            continue;
+        } else {
+            let from = state.height() - arity + index;
+            let value = values.fresh_typed(state.stack_type(from)?);
+            state
+                .ops
+                .push(SsaInst::fill(frame.operand_slot(from), value));
+            value
+        };
         state
             .ops
-            .push(SsaInst::spill(span.start.advance(offset as u16), value));
+            .push(SsaInst::spill(span.start.advance(index), value));
     }
     Ok(())
 }
@@ -2548,7 +2567,10 @@ impl TakenEdges<'_> {
     ) -> Result<SsaEdge, WasmError> {
         let in_frame = payload_values_in_frame(target, arity, self.rewrite_cfg, self.planner)?;
         let span = branch_payload(self.frame, state.height(), stack_drop, arity);
-        let (Some(span), 1..) = (span, in_frame) else {
+        let live = (state.live().len() as u16).min(arity);
+        // Values that are in the right slots already need no block of their own.
+        let in_place = in_frame == 0 || stack_drop == 0 && in_frame <= arity - live;
+        let (Some(span), false) = (span, in_place) else {
             return edge_to_target(
                 target,
                 state,
@@ -2564,7 +2586,7 @@ impl TakenEdges<'_> {
             );
         };
 
-        let payload = state.top_values(arity as usize)?;
+        let payload = state.top_values(live as usize)?;
         // Several entries of a table may branch alike.
         let known = self
             .bridges
@@ -2586,8 +2608,8 @@ impl TakenEdges<'_> {
         })
     }
 
-    /// A block that takes the whole payload, stores its lowest `in_frame`
-    /// values and hands the others to `target`.
+    /// A block that takes the live part of the payload, brings its lowest
+    /// `in_frame` values to the slots `target` reads and hands over the others.
     fn bridge(
         &self,
         target: SemanticTarget,
@@ -2615,12 +2637,27 @@ impl TakenEdges<'_> {
         let params = values.many_typed(&types);
         let slot = |index: usize| span.start.advance(index as u16);
         let mut ops = collections::Vec::with_capacity(in_frame as usize);
-        let (stored, passed) = params.split_at(in_frame as usize);
-        for (index, &param) in stored.iter().enumerate() {
-            ops.push(SsaInst::spill(slot(index), param));
+        let first_live = span.count as usize - params.len();
+        let mut arguments = collections::Vec::new();
+        for index in 0..span.count as usize {
+            let stored = index < in_frame as usize;
+            let value = if index >= first_live {
+                params[index - first_live]
+            } else if stored && stack_drop == 0 {
+                continue;
+            } else {
+                let from = state.height() - span.count + index as u16;
+                let value = values.fresh_typed(state.stack_type(from)?);
+                ops.push(SsaInst::fill(self.frame.operand_slot(from), value));
+                value
+            };
+            if stored {
+                ops.push(SsaInst::spill(slot(index), value));
+            } else {
+                arguments.push(value);
+            }
         }
         let target_params = &self.block_params[target_block.as_usize()];
-        let mut arguments = passed.to_vec();
         for (offset, (argument, &wanted)) in arguments.iter_mut().zip(target_params).enumerate() {
             let ty = values.value_type(wanted);
             if values.value_type(*argument) != ty {

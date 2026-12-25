@@ -18,7 +18,7 @@ use crate::{
             budget::gp_value_budget_units,
             cell::CellId,
             cfg::SemanticCfg,
-            discipline::{self, StructuralAction},
+            discipline::{self, BankBudget, StructuralAction},
             frame::FrameLayoutPlan,
         },
         jit::wasm::{
@@ -49,7 +49,12 @@ pub(crate) fn build_plan(
     // The lightweight pass is the only pass that needs to simulate every
     // semantic op boundary. It keeps full EntryState only at CFG block entries,
     // not at every semantic op.
-    let mut lightweight = compute_lightweight_plan(semantic, cfg, config.gp_unit_bytes);
+    let budget = BankBudget {
+        gp_unit_bytes: config.gp_unit_bytes,
+        gp_live_budget: gp_dynamic_budget,
+        fp_live_budget: fp_dynamic_budget,
+    };
+    let mut lightweight = compute_lightweight_plan(semantic, cfg, budget);
     // Lift entry-block peak pressure to cover incoming-param register
     // occupancy. The stack-pressure simulation above tracks the operand
     // stack only; function params arrive in caller-set GP/FP arg lanes and
@@ -649,8 +654,9 @@ fn entry_block_param_register_footprint(
 pub(crate) fn compute_lightweight_plan(
     semantic: &SemanticProgram,
     cfg: &SemanticCfg,
-    gp_unit_bytes: u8,
+    budget: BankBudget,
 ) -> LightweightPlanOutput {
+    let gp_unit_bytes = budget.gp_unit_bytes;
     let mut state = PrepareState::new(
         semantic.results,
         semantic.local_types.clone(),
@@ -674,7 +680,11 @@ pub(crate) fn compute_lightweight_plan(
             .unwrap_or(false);
         if is_block_start {
             // Capture block entry state with full stack_types for spilled value fills.
-            let spill = state.spill_depth.min(state.height);
+            // A block takes no more values in lanes than its edges carry.
+            let live = state.height - state.spill_depth.min(state.height);
+            let spill =
+                state.height - discipline::carried_in_lanes(&state.type_stack, live, budget);
+            state.spill_depth = spill;
             // Invariant that keeps `EntryState::live_types()` (the slice view
             // `stack_types[spill_depth..]`) exact: the type stack is exactly as
             // tall as the height.
@@ -693,7 +703,7 @@ pub(crate) fn compute_lightweight_plan(
         // Apply structural prefix: fill operands, spill at control flow boundaries.
         // Skip ensure_capacity — it depends on cache state and only further reduces
         // the live window, so omitting it gives a conservative upper bound on pressure.
-        apply_structural_prefix(semantic_op, &mut state);
+        let copies = apply_structural_prefix(semantic_op, &mut state, budget);
 
         // Measure live-window pressure after prefix (= "before" the op executes).
         let (bg, bf) = state.budget_units_at(
@@ -701,8 +711,8 @@ pub(crate) fn compute_lightweight_plan(
             state.height.saturating_sub(state.spill_depth),
             gp_unit_bytes,
         );
-        peak_gp[block_index] = peak_gp[block_index].max(bg);
-        peak_fp[block_index] = peak_fp[block_index].max(bf);
+        peak_gp[block_index] = peak_gp[block_index].max(bg + copies.0);
+        peak_fp[block_index] = peak_fp[block_index].max(bf + copies.1);
 
         // Apply semantic effect (stack height + type changes).
         apply_semantic_effect(semantic_op, op_index, &semantic.op_result_types, &mut state);
@@ -729,19 +739,30 @@ pub(crate) fn compute_lightweight_plan(
 /// This mirrors the control-flow portions of `plan_prefix` but skips
 /// `ensure_capacity` and cache management. It only applies fills and spills
 /// that are determined by the op kind and Wasm structured control flow.
-fn apply_structural_prefix(op: &SemanticOp, state: &mut PrepareState) {
+///
+/// Returns the lanes that copying carried values from slot to slot takes.
+fn apply_structural_prefix(
+    op: &SemanticOp,
+    state: &mut PrepareState,
+    budget: BankBudget,
+) -> (usize, usize) {
     if matches!(
         &op.kind,
         SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable)
     ) {
-        return;
+        return (0, 0);
     }
     match discipline::structural_action(&op.kind) {
         StructuralAction::None => {}
         StructuralAction::PrimitiveFill { pop, .. } => measure_fill(state, pop),
-        StructuralAction::FillKeepSpillRest(keep) => {
-            measure_fill(state, keep);
-            measure_spill_except_top(state, keep);
+        StructuralAction::FillCarriedSpillRest { carried, consumed } => {
+            let top = state.type_stack.len().saturating_sub(consumed as usize);
+            let in_lanes = discipline::carried_in_lanes(&state.type_stack[..top], carried, budget);
+            measure_fill(state, in_lanes + consumed);
+            measure_spill_except_top(state, in_lanes + consumed);
+            if in_lanes < carried && !state.unreachable {
+                return discipline::carry_reserve(budget.gp_unit_bytes);
+            }
         }
         // The planner conservatively spills the whole live window for calls and
         // returns alike. The returns' spill is dead (mark_unreachable overwrites
@@ -752,6 +773,7 @@ fn apply_structural_prefix(op: &SemanticOp, state: &mut PrepareState) {
         | StructuralAction::ReturnScalar => measure_spill_all(state),
         StructuralAction::ElsePlannerFill => measure_else_fill(state),
     }
+    (0, 0)
 }
 
 /// Fill operands by lowering spill_depth (state-only). Skips while unreachable.

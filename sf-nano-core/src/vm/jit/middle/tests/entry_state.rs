@@ -66,8 +66,9 @@ fn block_open_keeps_structural_entry_stack_even_when_that_leaves_no_room_for_loc
     // The later plan simplification treats stack/SSA join shape as structural:
     // block_open may choose cached locals, but it must not rewrite the entry
     // spill depth just to make room for them. Here both entry stack values are
-    // structurally live at the branch target, so under a 2-unit GP budget the
-    // hot local simply cannot be admitted at entry.
+    // structurally live at the branch target. Three GP units hold them and the
+    // branch condition, and in the block the value read from the hot local, so
+    // the local simply cannot be admitted at entry.
     let semantic = i32_program(
         1,
         4,
@@ -93,7 +94,7 @@ fn block_open_keeps_structural_entry_stack_even_when_that_leaves_no_room_for_loc
         ],
     );
 
-    let pipeline = plan_i32_program(&semantic, 2, 0);
+    let pipeline = plan_i32_program(&semantic, 3, 0);
     let block = block_for_semantic_index(&pipeline.cfg, 4);
     let slot0 = CellId(0);
     let block_open = pipeline.planner.block_open(block);
