@@ -159,7 +159,7 @@ impl MemInstJit for MemInst {
         }
         let initial_bytes = self.limits.min() * crate::constants::WASM_PAGE_SIZE;
         if backing.data.len() < initial_bytes {
-            backing.data = collections::vec![0u8; initial_bytes];
+            backing.data = crate::vm::entities::zeroed_memory(initial_bytes)?;
         }
         Ok(())
     }

@@ -384,17 +384,19 @@ impl TableInst {
         })
     }
 
-    pub(crate) fn new(limits: Limits, value_type: ValueType) -> Self {
-        let initial_size = limits.min();
-        TableInst {
-            elements: Rc::new(RefCell::new(collections::vec![
-                RefValue::null();
-                initial_size
-            ])),
+    pub(crate) fn new(limits: Limits, value_type: ValueType) -> Result<Self, WasmError> {
+        // The module chooses the size, and `vec!` would abort the process.
+        let mut elements = collections::Vec::new();
+        elements
+            .try_reserve_exact(limits.min())
+            .map_err(|_| WasmError::exhaustion("no memory for a table"))?;
+        elements.resize(limits.min(), RefValue::null());
+        Ok(TableInst {
+            elements: Rc::new(RefCell::new(elements)),
             revision: Rc::new(Cell::new(0)),
             limits,
             value_type,
-        }
+        })
     }
 
     #[inline]
@@ -441,6 +443,19 @@ fn check_memory_quota(config: &Config, limits: &Limits) -> Result<(), WasmError>
     Ok(())
 }
 
+/// `bytes` zeroes for a linear memory, or an error if there is no room.
+pub(crate) fn zeroed_memory(bytes: usize) -> Result<collections::Vec<u8>, WasmError> {
+    // `vec!` gets zeroed pages from the system without touching them, but it
+    // aborts the process if there are none, and the module chooses the size.
+    // So ask for the same size first, and give it back.
+    let mut probe = collections::Vec::<u8>::new();
+    probe
+        .try_reserve_exact(bytes)
+        .map_err(|_| WasmError::exhaustion("no memory for a linear memory"))?;
+    drop(probe);
+    Ok(collections::vec![0u8; bytes])
+}
+
 impl MemInst {
     pub(crate) fn current_limits(&self) -> Result<Limits, WasmError> {
         let pages = self.current_pages();
@@ -469,7 +484,7 @@ impl MemInst {
         check_memory_quota(config, &limits)?;
         Ok(MemInst {
             backing: Rc::new(RefCell::new(MemBacking {
-                data: collections::vec![0u8; bytes],
+                data: zeroed_memory(bytes)?,
                 host_callback_borrowed: Cell::new(false),
                 #[cfg(sf_has_guard_pages)]
                 guard: None,

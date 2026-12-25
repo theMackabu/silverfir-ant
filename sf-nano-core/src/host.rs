@@ -91,7 +91,7 @@ impl Import {
 
     pub fn host_table(limits: Limits, ty: ValueType) -> Self {
         let state = ImportedTableState {
-            table: TableInst::new(limits, ty),
+            table: TableInst::new(limits, ty).expect("memory for a host table"),
             type_ctx: None,
         };
         Self::table_with_state("", "", limits, Some(state))

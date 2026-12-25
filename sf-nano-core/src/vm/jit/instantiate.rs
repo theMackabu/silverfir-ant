@@ -467,7 +467,7 @@ impl JitInstanceLease {
         for table in &mod_tables {
             match table.def() {
                 TableDef::Local(_spec) => {
-                    tables.push(TableInst::new(table.limits().clone(), table.value_type()));
+                    tables.push(TableInst::new(table.limits().clone(), table.value_type())?);
                 }
                 TableDef::Import {
                     module: mod_name,
@@ -540,7 +540,7 @@ impl JitInstanceLease {
                                     revision,
                                 )
                             } else {
-                                TableInst::new(*import_limits, table.value_type())
+                                TableInst::new(*import_limits, table.value_type())?
                             };
                             tables.push(table_inst);
                         }
@@ -1637,7 +1637,8 @@ mod tests {
 
     #[test]
     fn shared_table_import_uses_live_size_and_shared_cap() {
-        let shared_table = TableInst::new(Limits::new(1, Some(2)).unwrap(), ValueType::funcref());
+        let shared_table =
+            TableInst::new(Limits::new(1, Some(2)).unwrap(), ValueType::funcref()).unwrap();
         grow_shared_table_for_test(&shared_table, 2);
         let wasm =
             wat::parse_str(r#"(module (import "env" "table" (table 2 2 funcref)))"#).unwrap();
