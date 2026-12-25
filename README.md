@@ -203,8 +203,8 @@ cargo run --release -p sf-nano-spectest -- --interp
 JIT SIMD requires ARM64 NEON or x86_64 SSSE3 and SSE4.1. Guest exception-handling
 support does not imply identical host-callback behavior: the interpreter can
 catch host-thrown exceptions, while the current JIT propagates them to the
-embedder. Interpreter host callbacks support at most eight results. See the
-[embedding documentation](sf-nano-core/README.md) for these public contracts.
+embedder. See the [embedding documentation](sf-nano-core/README.md) for the
+public contracts.
 
 The Wasm 3.0 feature groups in detail — both engines except where noted:
 
