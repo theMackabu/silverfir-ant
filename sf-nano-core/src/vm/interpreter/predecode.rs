@@ -1592,6 +1592,14 @@ impl<'m, 'code> Predecoder<'m, 'code> {
         next
     }
 
+    /// Where a block with `params` parameters starts in dead code. They need not
+    /// be on the stack there, and what lies below the block around this one is
+    /// still in use once that one ends.
+    fn dead_block_base(&self, params: u32) -> u32 {
+        let outer = self.frames.last().map_or(0, |frame| frame.base);
+        self.height().saturating_sub(params).max(outer)
+    }
+
     fn push_frame(&mut self, mut frame: CtlFrame) {
         frame.innermost_try = match frame.catches.is_empty() {
             true => self.innermost_try(),
@@ -3671,7 +3679,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                             Immediate::Block(bt) => block_arity(self.types, bt)?,
                             _ => (0, 0),
                         };
-                        let base = self.height().saturating_sub(p);
+                        let base = self.dead_block_base(p);
                         let is_loop = o == Opcode::LOOP;
                         let loop_id = if is_loop {
                             self.allocate_loop_id()
@@ -3709,7 +3717,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                         };
                         let (p, r) = block_arity(self.types, bt)?;
                         let catches = self.resolve_try_catches(catches)?;
-                        let base = self.height().saturating_sub(p);
+                        let base = self.dead_block_base(p);
                         self.assignment.open(true);
                         self.push_frame(CtlFrame {
                             base,
