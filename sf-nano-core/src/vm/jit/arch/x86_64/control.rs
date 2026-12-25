@@ -85,7 +85,7 @@ impl<'a> X86_64Backend<'a> {
                 let base = self.map_gp_reg(*base)?;
                 let index = self.map_gp_reg(*index)?;
                 let index = match extend {
-                    MachineIndexExtend::None => index,
+                    MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index,
                     MachineIndexExtend::ZeroExtend32 => {
                         enc::mov_rr_32(&mut self.core.text, *scratch, index);
                         *scratch

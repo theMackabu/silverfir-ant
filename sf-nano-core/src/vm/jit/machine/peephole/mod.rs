@@ -388,4 +388,8 @@ pub(crate) fn optimize(
     // Last, so no later rewrite can change the guarding branch or the
     // edge that carries the bounded index.
     bound_jump_table_index::bound_jump_table_indexes(&mut program.blocks);
+    debug_assert!(
+        relax_index_extends::proven_indexes_are_clean(program, args, config),
+        "a pass after relax_index_extends changed what an index register holds"
+    );
 }

@@ -160,7 +160,7 @@ impl<'a> X86_64Backend<'a> {
         let scratch0 = self.gp_scratch.scoped_alloc().detach();
         let scratch1 = self.gp_scratch.scoped_alloc().detach();
         let index = match fusion.index_extend {
-            MachineIndexExtend::None => index,
+            MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index,
             MachineIndexExtend::ZeroExtend32 => {
                 // The MachineIR contract leaves the upper half undefined;
                 // extend into a scratch that is neither base nor operand.

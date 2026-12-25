@@ -1902,7 +1902,8 @@ impl<'a> Riscv64Backend<'a> {
         let index = self.map_gp_reg(index)?;
         let addr = self.gp_scratch.scoped_alloc().detach();
         match index_extend {
-            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None => {
+            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None
+            | crate::vm::jit::machine::machine_ir::MachineIndexExtend::ProvenClean => {
                 self.emit_mv(*addr, index)
             }
             crate::vm::jit::machine::machine_ir::MachineIndexExtend::ZeroExtend32 => {
@@ -1955,7 +1956,8 @@ impl<'a> Riscv64Backend<'a> {
         let index = self.map_gp_reg(index)?;
         let addr = self.gp_scratch.scoped_alloc().detach();
         match index_extend {
-            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None => {
+            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None
+            | crate::vm::jit::machine::machine_ir::MachineIndexExtend::ProvenClean => {
                 self.emit_mv(*addr, index)
             }
             crate::vm::jit::machine::machine_ir::MachineIndexExtend::ZeroExtend32 => {

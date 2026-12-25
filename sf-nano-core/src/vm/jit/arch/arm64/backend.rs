@@ -1082,7 +1082,7 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
                 inst.kind,
                 MachineInstKind::IndexedLoad {
                     base: MACHINE_MEM0_BASE_REG,
-                    index_extend: MachineIndexExtend::None,
+                    index_extend: MachineIndexExtend::None | MachineIndexExtend::ProvenClean,
                     offset: 0,
                     width: MachineMemWidth::U64,
                     extension: MachineLoadExtension::None,

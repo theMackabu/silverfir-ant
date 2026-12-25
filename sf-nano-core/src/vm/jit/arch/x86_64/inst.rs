@@ -905,7 +905,7 @@ impl<'a> X86_64Backend<'a> {
                 let scratch0 = self.gp_scratch.scoped_alloc().detach();
                 let scratch1 = self.gp_scratch.scoped_alloc().detach();
                 let idx = match extend {
-                    MachineIndexExtend::None => index_x86,
+                    MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index_x86,
                     MachineIndexExtend::ZeroExtend32 => {
                         let idx = if base_x86 == *scratch0 {
                             *scratch1
@@ -961,7 +961,7 @@ impl<'a> X86_64Backend<'a> {
                 let base = self.map_gp_reg(*base)?;
                 let index = self.map_gp_reg(*index)?;
                 let index = match extend {
-                    MachineIndexExtend::None => index,
+                    MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index,
                     MachineIndexExtend::ZeroExtend32 => {
                         enc::mov_rr_32(&mut self.core.text, *scratch, index);
                         *scratch
@@ -3205,7 +3205,7 @@ impl<'a> X86_64Backend<'a> {
         let base_x86 = self.map_gp_reg(base)?;
         let index_x86 = self.map_gp_reg(index)?;
         match index_extend {
-            MachineIndexExtend::None => {
+            MachineIndexExtend::None | MachineIndexExtend::ProvenClean => {
                 self.lower_load_from_idx(dst, base_x86, index_x86, offset, width, extension)
             }
             MachineIndexExtend::ZeroExtend32 => {
@@ -3239,7 +3239,7 @@ impl<'a> X86_64Backend<'a> {
         // Freed on drop at end of function, like scratch0/scratch1.
         let mut extra_scratch = None;
         let (idx, materialize_scratch) = match index_extend {
-            MachineIndexExtend::None => {
+            MachineIndexExtend::None | MachineIndexExtend::ProvenClean => {
                 // The index register carries the address as-is; either
                 // scratch may materialize the source, away from the base.
                 let materialize = if base_x86 == *scratch0 {

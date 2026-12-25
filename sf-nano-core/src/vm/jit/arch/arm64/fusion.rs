@@ -350,7 +350,7 @@ pub(super) struct ExactCopy18 {
 /// `load64/store64 @ 0`, `load64/store64 @ 8`,
 /// `load16_u/store16 @ 16`.
 ///
-/// `MachineIndexExtend::None` is required: the whole-CFG index proof has
+/// An index without an extension is required: the whole-CFG index proof has
 /// established that the AArch64 X-register values are already valid
 /// zero-extended Wasm32 addresses. That lets the specialized lowering adjust
 /// the source index with ordinary 64-bit adds without changing semantics.
@@ -363,7 +363,7 @@ pub(super) fn exact_copy18_fusion(ops: &[MachineInst]) -> Option<ExactCopy18> {
         dst: value,
         base,
         index: src_index,
-        index_extend: MachineIndexExtend::None,
+        index_extend: MachineIndexExtend::None | MachineIndexExtend::ProvenClean,
         offset: 0,
         width: MachineMemWidth::U64,
         extension: MachineLoadExtension::None,
@@ -374,7 +374,7 @@ pub(super) fn exact_copy18_fusion(ops: &[MachineInst]) -> Option<ExactCopy18> {
     let MachineInstKind::IndexedStore {
         base: store_base,
         index: dst_index,
-        index_extend: MachineIndexExtend::None,
+        index_extend: MachineIndexExtend::None | MachineIndexExtend::ProvenClean,
         offset: 0,
         width: MachineMemWidth::U64,
         src: MachineValue::Reg(store_value),
@@ -404,7 +404,7 @@ pub(super) fn exact_copy18_fusion(ops: &[MachineInst]) -> Option<ExactCopy18> {
                 dst,
                 base: candidate_base,
                 index,
-                index_extend: MachineIndexExtend::None,
+                index_extend: MachineIndexExtend::None | MachineIndexExtend::ProvenClean,
                 offset: candidate_offset,
                 width: candidate_width,
                 extension: candidate_extension,
@@ -422,7 +422,7 @@ pub(super) fn exact_copy18_fusion(ops: &[MachineInst]) -> Option<ExactCopy18> {
             MachineInstKind::IndexedStore {
                 base: candidate_base,
                 index,
-                index_extend: MachineIndexExtend::None,
+                index_extend: MachineIndexExtend::None | MachineIndexExtend::ProvenClean,
                 offset: candidate_offset,
                 width: candidate_width,
                 src: MachineValue::Reg(src),
