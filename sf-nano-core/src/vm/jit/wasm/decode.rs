@@ -417,8 +417,11 @@ impl<'a> DecodeContext<'a> {
 
     #[inline]
     fn set_unreachable(&mut self) {
+        // Nothing in dead code counts its values, so the stack ends where the
+        // block starts, for the height as well as for the types.
         if let Some(frame) = self.control.last() {
             self.type_stack.truncate(frame.start_height);
+            self.height = frame.start_height;
         }
         self.unreachable = true;
     }
@@ -447,11 +450,14 @@ impl<'a> DecodeContext<'a> {
         result_types: collections::Vec<ValueType>,
         start_inst_idx: SemanticTarget,
     ) {
-        let start_height = self.height.saturating_sub(params as usize);
-        let param_types = if self.unreachable {
-            collections::Vec::new()
+        // In dead code the parameters are not on the stack. What is there
+        // belongs to the blocks around this one.
+        let (start_height, param_types) = if self.unreachable {
+            let unknown = collections::vec![ValueType::Unknown; params.into()];
+            (self.height, unknown)
         } else {
-            self.types_at(start_height, params)
+            let start_height = self.height.saturating_sub(params as usize);
+            (start_height, self.types_at(start_height, params))
         };
         self.control.push(DecodeControlFrame {
             kind,
