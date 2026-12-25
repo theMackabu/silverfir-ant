@@ -188,6 +188,12 @@ impl MachineRegFile {
         self.gp_dynamic.get(index).copied()
     }
 
+    /// Lanes past the allocatable ones, kept free for borrowing.
+    #[inline]
+    pub(super) fn gp_scratch_reserve(&self) -> usize {
+        self.gp_dynamic.len() - self.gp_allocatable_count
+    }
+
     #[inline]
     pub(super) fn gp_allocatable_count(&self) -> usize {
         self.gp_allocatable_count
@@ -803,25 +809,34 @@ impl<'a> BlockLowerContext<'a> {
             .ok_or_else(|| WasmError::internal("native lowering requires GP dynamic register for"))
     }
 
+    /// Lanes that hold nothing, for the op being lowered to use. The planner
+    /// guarantees them up to the count in `scratch_lanes`.
     pub(super) fn borrow_free_gp_dynamic_regs(
         &mut self,
         count: usize,
     ) -> Result<collections::Vec<MachineReg>, WasmError> {
-        if let Some(regs) = self.try_borrow_free_gp_dynamic_regs(count) {
-            return Ok(regs);
-        }
-        // Same housekeeping as alloc_*: drop lanes whose owning SSA value
-        // is already dead. Publishing register params only releases values
-        // that already have canonical frame homes; after that, a free-lane
-        // failure is a middle-end budget bug.
-        self.release_dead_values()?;
-        if let Some(regs) = self.try_borrow_free_gp_dynamic_regs(count) {
-            return Ok(regs);
-        }
-        self.publish_register_params_to_frame()?;
-        self.try_borrow_free_gp_dynamic_regs(count).ok_or_else(|| {
+        debug_assert!(
+            count <= self.borrow_limit(),
+            "an op borrows {count} GP lanes but scratch_lanes reserves {}",
+            self.borrow_limit(),
+        );
+        self.borrow_gp_dynamic_regs_if_free(count)?.ok_or_else(|| {
             WasmError::internal("native lowering requires free GP dynamic registers")
         })
+    }
+
+    /// The same without a guarantee, for a caller that can do without.
+    pub(super) fn borrow_gp_dynamic_regs_if_free(
+        &mut self,
+        count: usize,
+    ) -> Result<Option<collections::Vec<MachineReg>>, WasmError> {
+        if let Some(regs) = self.try_borrow_free_gp_dynamic_regs(count) {
+            return Ok(Some(regs));
+        }
+        // Unlike alloc_*, do not release dead values: in the middle of an op
+        // those are its own operands, which it may still have to read.
+        self.publish_register_params_to_frame()?;
+        Ok(self.try_borrow_free_gp_dynamic_regs(count))
     }
 
     fn try_borrow_free_gp_dynamic_regs(
@@ -836,12 +851,6 @@ impl<'a> BlockLowerContext<'a> {
         // lowering-only scratch borrowing, and it must stay reachable
         // when linear values and cached cells saturate the allocatable
         // budget (small banks like x86_64's reach that in real code).
-        //
-        // Known residual exposure: paths that hold two concurrent
-        // borrows can still fail at exact full saturation, since the
-        // reserved tail guarantees only one lane. No known input
-        // reaches that state; see the 2026-08-03 statement fact on
-        // mcts_mem compiler/machine-lowering before changing budgets.
         for ordinal in 0..regfile.gp_dynamic_count() {
             let Some(reg) = regfile.ordered_gp_dynamic(ordinal) else {
                 continue;

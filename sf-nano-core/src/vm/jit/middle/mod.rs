@@ -18,6 +18,7 @@ mod final_signals;
 mod joint_plan;
 mod optimize;
 mod rewrite;
+pub(crate) mod scratch_lanes;
 mod sink_plan;
 
 #[cfg(test)]

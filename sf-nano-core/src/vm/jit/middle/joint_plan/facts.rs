@@ -162,6 +162,8 @@ pub(crate) struct BlockPlan {
 pub(crate) struct FunctionPlan {
     pub gp_unit_bytes: u8,
     pub gp_dynamic_budget: u8,
+    /// GP lanes outside the budget that lowering may always borrow.
+    pub gp_scratch_reserve: u8,
     pub fp_dynamic_budget: u8,
     pub blocks: collections::Vec<BlockPlan>,
     /// Flat arena for every block's planned-resident set; blocks index it via

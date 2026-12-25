@@ -17,6 +17,7 @@ use crate::{
 pub(crate) struct FunctionSetupDecision {
     pub gp_unit_bytes: u8,
     pub gp_dynamic_budget: u8,
+    pub gp_scratch_reserve: u8,
     pub fp_dynamic_budget: u8,
 }
 

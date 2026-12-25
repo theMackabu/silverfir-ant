@@ -52,6 +52,7 @@ pub(crate) fn build_plan(
     let budget = BankBudget {
         gp_unit_bytes: config.gp_unit_bytes,
         gp_live_budget: gp_dynamic_budget,
+        gp_scratch_reserve: config.gp_internal_scratch,
         fp_live_budget: fp_dynamic_budget,
     };
     let mut lightweight = compute_lightweight_plan(semantic, cfg, budget);
@@ -118,6 +119,7 @@ pub(crate) fn build_plan(
     let mut plan = FunctionPlan {
         gp_unit_bytes: config.gp_unit_bytes,
         gp_dynamic_budget,
+        gp_scratch_reserve: config.gp_internal_scratch,
         fp_dynamic_budget,
         blocks,
         resident_arena,

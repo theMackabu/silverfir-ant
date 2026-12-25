@@ -127,6 +127,7 @@ impl DisciplineDriver for EmitDriver<'_> {
 pub(super) struct BlockState {
     pub(super) gp_unit_bytes: u8,
     pub(super) gp_live_budget: u8,
+    gp_scratch_reserve: u8,
     pub(super) fp_live_budget: u8,
     /// Typed operand-window state evolution (height, spill depth, types,
     /// aliases). All core mutation goes through this engine; `BlockState` only
@@ -148,6 +149,7 @@ impl BlockState {
         params: &[SsaValue],
         gp_unit_bytes: u8,
         gp_live_budget: u8,
+        gp_scratch_reserve: u8,
         fp_live_budget: u8,
     ) -> Result<Self, WasmError> {
         debug_assert!(
@@ -166,6 +168,7 @@ impl BlockState {
         let state = Self {
             gp_unit_bytes,
             gp_live_budget,
+            gp_scratch_reserve,
             fp_live_budget,
             window,
             live: params.to_vec().into(),
@@ -327,6 +330,7 @@ impl BlockState {
         let budget = BankBudget {
             gp_unit_bytes: self.gp_unit_bytes,
             gp_live_budget: self.gp_live_budget,
+            gp_scratch_reserve: self.gp_scratch_reserve,
             fp_live_budget: self.fp_live_budget,
         };
         let Self {

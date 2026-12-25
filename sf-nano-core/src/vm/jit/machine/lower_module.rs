@@ -25,6 +25,7 @@ use crate::{
         jit::middle::{
             cell::CellId,
             frame::{FrameLayoutPlan, FrameSlot, FrameSpan},
+            scratch_lanes::borrowed_gp_lanes,
             ssa_ir::{
                 ir::{
                     SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaInstView, SsaOp,
@@ -528,6 +529,9 @@ fn lower_function(
         }
         for inst_idx in 0..block.ops.len() {
             let inst = block.ops[inst_idx];
+            if cfg!(debug_assertions) {
+                lower.set_borrow_limit(op_borrow_limit(&block, inst_idx, &input.ssa));
+            }
             match block.view(inst_idx, &input.ssa) {
                 SsaInstView::Value { op, result, args } => {
                     // Ordinary scalar leaves have at most three operands. Keep
@@ -786,6 +790,7 @@ fn lower_function(
             }
         }
 
+        lower.set_borrow_limit(0);
         if target == input.ssa.entry && entry_terminator_may_leave_block(&block.terminator) {
             lower.publish_register_params_to_frame()?;
         }
@@ -1015,6 +1020,15 @@ fn lower_function(
         // metadata because peepholes may add or remove register definitions.
         preserved_clobbers: collections::Vec::new(),
     })
+}
+
+/// The GP lanes the planner left for one op to borrow.
+fn op_borrow_limit(block: &SsaBlock, inst_idx: usize, program: &SsaProgram) -> usize {
+    let SsaInstView::Value { op, args, .. } = block.view(inst_idx, program) else {
+        return 0;
+    };
+    let operand = args.iter().last().and_then(SsaOperand::as_value);
+    borrowed_gp_lanes(op, || program.value_types.get(operand?.0 as usize).copied())
 }
 
 /// Turns a register-only direct self tail call into a CFG backedge.

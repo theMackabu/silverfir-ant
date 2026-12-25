@@ -86,9 +86,9 @@ impl<'a> BlockLowerContext<'a> {
 
         let mut load_args_from_frame = false;
         if self.use_explicit_stack_prechecks() {
-            let call_regs = match self.borrow_free_gp_dynamic_regs(1) {
-                Ok(regs) => regs,
-                Err(_) => {
+            let call_regs = match self.borrow_gp_dynamic_regs_if_free(1)? {
+                Some(regs) => regs,
+                None => {
                     self.publish_call_args_to_frame(args)?;
                     self.ensure_no_live_values(
                         "prepared SSA-IR call fallback reached native lowering with live linear SSA values; values must be published before the call",

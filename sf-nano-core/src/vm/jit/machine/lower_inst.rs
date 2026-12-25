@@ -196,10 +196,10 @@ impl<'a> BlockLowerContext<'a> {
             }
             SsaScalarResultLoc::Stack { slot, ty } if *slot != FrameSlot(0) => {
                 let storage = crate::vm::jit::machine::lower_regalloc::value_type_storage_type(*ty);
-                let regs = self.borrow_free_gp_dynamic_regs(2)?;
-                let tmp = regs[0];
-                let tmp_hi = regs[1];
                 if storage == MachineStorageType::GpI64 && self.gp_reg_width() == 4 {
+                    let regs = self.borrow_free_gp_dynamic_regs(2)?;
+                    let tmp = regs[0];
+                    let tmp_hi = regs[1];
                     self.emit_machine_inst(MachineInst {
                         kind: MachineInstKind::Load {
                             owner: MachineRegOwner::LinearValue,
@@ -242,6 +242,7 @@ impl<'a> BlockLowerContext<'a> {
                             "stack-resident FP scalar return reached frame fallback".into(),
                         ));
                     }
+                    let tmp = self.borrow_free_gp_dynamic_regs(1)?[0];
                     let width = match storage {
                         _ => MachineMemWidth::U64,
                     };

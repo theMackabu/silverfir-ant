@@ -302,6 +302,7 @@ pub(crate) fn rewrite_function(
             &params,
             setup.gp_unit_bytes,
             setup.gp_dynamic_budget,
+            setup.gp_scratch_reserve,
             setup.fp_dynamic_budget,
         )?;
         let lowered = lower_block_range(
