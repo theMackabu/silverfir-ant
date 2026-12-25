@@ -306,6 +306,11 @@ impl BlockState {
             .and_then(|pos| self.live.get(pos).copied())
     }
 
+    pub(super) fn stack_type(&self, stack_index: u16) -> Result<ValueType, WasmError> {
+        self.type_at_stack_index(stack_index)
+            .ok_or_else(|| WasmError::internal("carried value has no type"))
+    }
+
     pub(super) fn type_at_stack_index(&self, stack_index: u16) -> Option<ValueType> {
         self.window.type_at_stack_index(stack_index)
     }

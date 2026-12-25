@@ -51,10 +51,12 @@ pub(crate) enum StructuralAction {
     /// unreachable); the rewriter reserves capacity for the operands and the
     /// results before filling.
     PrimitiveFill { pop: u16, push: u16 },
-    /// Fill `keep` operands live, then spill every live value except the top
-    /// `keep`. Typed `loop` entries, `if`, the branch family, `throw`,
-    /// `throw_ref`.
-    FillKeepSpillRest(u16),
+    /// Fill the operands a control transfer hands over, then spill every other
+    /// live value. On top of the stack are `consumed` values that the op itself
+    /// uses up, and below them the `carried` ones, of which
+    /// [`carried_in_lanes`] says how many are filled. Typed `loop` entries,
+    /// `if`, the branch family, `throw`, `throw_ref`.
+    FillCarriedSpillRest { carried: u16, consumed: u16 },
     /// Spill every live transient. `alloc_exn_ref`, `return` (void or
     /// multi-value).
     SpillAll,
@@ -82,6 +84,7 @@ pub(crate) enum StructuralAction {
 /// before consulting this table because both passes skip it entirely (the
 /// rewriter must not even run its trailing capacity check for it).
 pub(crate) fn structural_action(op: &SemanticOpKind) -> StructuralAction {
+    let carry = |carried, consumed| StructuralAction::FillCarriedSpillRest { carried, consumed };
     match op {
         SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable) => StructuralAction::None,
         SemanticOpKind::Primitive(kind) => {
@@ -102,22 +105,20 @@ pub(crate) fn structural_action(op: &SemanticOpKind) -> StructuralAction {
         // exchange it through SSA block params instead of a frame round trip.
         // A void loop still has `params == 0` and therefore spills everything,
         // preserving the old boundary behavior for values below the loop.
-        SemanticOpKind::Loop { params, .. } => StructuralAction::FillKeepSpillRest(*params),
+        SemanticOpKind::Loop { params, .. } => carry(*params, 0),
         SemanticOpKind::AllocExnRef { .. } => StructuralAction::SpillAll,
-        SemanticOpKind::If { params, .. } => {
-            StructuralAction::FillKeepSpillRest(params.saturating_add(1))
-        }
+        SemanticOpKind::If { params, .. } => carry(*params, 1),
         SemanticOpKind::Else { .. } => StructuralAction::ElsePlannerFill,
-        SemanticOpKind::Br { arity, .. } => StructuralAction::FillKeepSpillRest(*arity),
+        SemanticOpKind::Br { arity, .. } => carry(*arity, 0),
         SemanticOpKind::BrIf { arity, .. } | SemanticOpKind::BrOnNull { arity, .. } => {
-            StructuralAction::FillKeepSpillRest(arity.saturating_add(1))
+            carry(*arity, 1)
         }
         SemanticOpKind::BrOnNonNull { arity, .. }
         | SemanticOpKind::BrOnCast { arity, .. }
-        | SemanticOpKind::BrOnCastFail { arity, .. } => StructuralAction::FillKeepSpillRest(*arity),
+        | SemanticOpKind::BrOnCastFail { arity, .. } => carry(*arity, 0),
         SemanticOpKind::BrTable { entries } => {
             let arity = entries.first().map(|entry| entry.arity).unwrap_or(0);
-            StructuralAction::FillKeepSpillRest(arity.saturating_add(1))
+            carry(arity, 1)
         }
         SemanticOpKind::CallDirect { params, .. }
         | SemanticOpKind::ReturnCallDirect { params, .. } => {
@@ -133,9 +134,37 @@ pub(crate) fn structural_action(op: &SemanticOpKind) -> StructuralAction {
         SemanticOpKind::ReturnOne => StructuralAction::ReturnScalar,
         SemanticOpKind::Return { arity } if *arity == 1 => StructuralAction::ReturnScalar,
         SemanticOpKind::Return { .. } => StructuralAction::SpillAll,
-        SemanticOpKind::Throw { arity, .. } => StructuralAction::FillKeepSpillRest(*arity),
-        SemanticOpKind::ThrowRef => StructuralAction::FillKeepSpillRest(1),
+        SemanticOpKind::Throw { arity, .. } => carry(*arity, 0),
+        SemanticOpKind::ThrowRef => carry(0, 1),
     }
+}
+
+/// How many of the top `carried` values of a stack of `types` a control
+/// transfer hands over in lanes; the ones below travel in their frame slots.
+///
+/// Both ends of an edge ask this, so they agree. All values take lanes if that
+/// leaves one for a branch condition. Otherwise the count also leaves one for
+/// copying the rest from slot to slot, which [`carry_reserve`] accounts for.
+pub(crate) fn carried_in_lanes(types: &[ValueType], carried: u16, budget: BankBudget) -> u16 {
+    let types = &types[types.len().saturating_sub(carried as usize)..];
+    let fits = |types: &[ValueType], (gp_free, fp_free): (usize, usize)| {
+        let (gp, fp) = count_live_bank_budget_units(types, budget.gp_unit_bytes);
+        gp + gp_free <= budget.gp_live_budget as usize
+            && fp + fp_free <= budget.fp_live_budget as usize
+    };
+    if fits(types, (1, 0)) {
+        return carried;
+    }
+    let (gp_copy, fp_copy) = carry_reserve(budget.gp_unit_bytes);
+    let in_frame = (0..types.len())
+        .find(|&start| fits(&types[start..], (1 + gp_copy, fp_copy)))
+        .unwrap_or(types.len());
+    (types.len() - in_frame) as u16
+}
+
+/// The lanes, by bank, for copying one carried value from slot to slot.
+pub(crate) fn carry_reserve(gp_unit_bytes: u8) -> (usize, usize) {
+    (gp_value_budget_units(ValueType::I64, gp_unit_bytes), 1)
 }
 
 // --- Pure window arithmetic --------------------------------------------------
@@ -807,7 +836,10 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
             // weaker `(0, 0)` reservation.
             return Ok(());
         }
-        StructuralAction::FillKeepSpillRest(keep) => {
+        StructuralAction::FillCarriedSpillRest { carried, consumed } => {
+            let carried_top = window.height().saturating_sub(consumed) as usize;
+            let types = &window.type_stack[..carried_top];
+            let keep = carried_in_lanes(types, carried, budget) + consumed;
             window.fill(driver, frame, keep);
             window.spill_except_top(driver, frame, keep);
         }
