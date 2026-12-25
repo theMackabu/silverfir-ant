@@ -5,6 +5,7 @@
 //! all emission logic lives in `inst.rs` and `control.rs` as inherent methods.
 
 use crate::collections;
+use tracked_alloc::collections::BTreeMap;
 
 #[cfg(sf_has_guard_pages)]
 use crate::vm::jit::machine::machine_ir::MachineAddr;
@@ -90,6 +91,8 @@ pub(crate) struct X86_64Backend<'a> {
     /// Deduplicated scalar FP immediates, flushed after the function body as
     /// its literal pool and loaded RIP-relatively.
     pub(super) fp_literals: collections::Vec<u64>,
+    /// Where `fp_literals` holds each value.
+    fp_literal_index: BTreeMap<u64, usize>,
     pub(super) fp_literal_fixups: collections::Vec<FpLiteralFixup>,
     /// Peephole state: EFLAGS reflects this register's most recent ALU result
     /// at the recorded width, valid only while the text cursor
@@ -220,15 +223,12 @@ impl X86_64Backend<'_> {
     }
 
     pub(super) fn intern_fp_literal(&mut self, bits: u64) -> usize {
-        if let Some(index) = self
-            .fp_literals
-            .iter()
-            .position(|&existing| existing == bits)
-        {
-            return index;
+        let next = self.fp_literals.len();
+        let index = *self.fp_literal_index.entry(bits).or_insert(next);
+        if index == next {
+            self.fp_literals.push(bits);
         }
-        self.fp_literals.push(bits);
-        self.fp_literals.len() - 1
+        index
     }
 }
 
@@ -251,6 +251,7 @@ impl<'a> ArchBackend<'a> for X86_64Backend<'a> {
             gp_scratch: GpScratchPool::new(abi::gp_backend_owned_regs()),
             fp_scratch: abi::new_fp_scratch_pool(),
             fp_literals: collections::Vec::new(),
+            fp_literal_index: BTreeMap::new(),
             fp_literal_fixups: collections::Vec::new(),
             int_flags: None,
             pending_jump_tables: collections::Vec::new(),

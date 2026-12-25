@@ -81,7 +81,9 @@ impl PrimitiveHasher {
 impl Hasher for PrimitiveHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // The index takes its slot from the low bits. A product carries nothing
+        // down to them, and most f64 constants differ only in their high bits.
+        self.0 ^ (self.0 >> 32)
     }
 
     #[inline]
