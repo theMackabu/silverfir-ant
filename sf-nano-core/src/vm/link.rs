@@ -1096,7 +1096,7 @@ fn gc_ref_type_matches(
 }
 
 impl RefRegistryEntry {
-    fn resolve_exn(self) -> Option<Rc<ExnInstance>> {
+    fn exn(&self) -> Option<&Rc<ExnInstance>> {
         match self {
             Self::Exn(exn) => Some(exn),
             #[cfg(sf_jit)]
@@ -1149,8 +1149,13 @@ impl LinkArenas {
 
     pub(crate) fn resolve_exn(&self, handle: RefValue) -> Option<Rc<ExnInstance>> {
         let idx = handle.pooled_index()?;
-        let entry = self.refs.borrow().get(idx).cloned()?;
-        entry.resolve_exn()
+        self.refs.borrow().get(idx)?.exn().cloned()
+    }
+
+    pub(crate) fn visit_host_refs(&self, visit: &mut impl FnMut(usize)) {
+        for exn in self.refs.borrow().iter().filter_map(RefRegistryEntry::exn) {
+            crate::host::visit_values(&exn.fields, visit);
+        }
     }
 
     pub(crate) fn ref_entry_for_handle(&self, handle: RefValue) -> Option<RefRegistryEntry> {

@@ -15,11 +15,14 @@ use crate::error::WasmError;
 use crate::module::{entities::FunctionSpec, type_context::TypeContext, type_defs::FunctionType};
 use crate::utils::limits::Limits;
 use crate::value_type::{AbstractHeapType, HeapType, ValueType};
-use crate::vm::entities::{GlobalCell, GlobalInst, HostCallback, MemBacking, MemInst, TableInst};
+use crate::vm::entities::{
+    DynSlotCallback, GlobalCell, GlobalInst, HostCallback, MemBacking, MemInst, TableInst,
+};
 use crate::vm::jit::runtime::code_buf::CodeBuffer;
+use crate::vm::jit::type_canon::canonical_type_indices;
 use crate::vm::tag::TagIdentity;
 use crate::vm::value::RefValue;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use tracked_alloc::rc::Rc;
 #[cfg(any(sf_ir_dump, sf_jitdump))]
 use tracked_alloc::string::String;
@@ -129,34 +132,12 @@ impl TableInstJit for TableInst {
 /// linked stores, and the lazy-allocation path used when guard pages will
 /// (or may) take over the reservation.
 pub(crate) trait MemInstJit: Sized {
-    #[cfg(not(sf_has_guard_pages))]
-    fn new_unallocated(
-        config: &Config,
-        limits: crate::utils::limits::Limits,
-    ) -> Result<Self, WasmError>;
     fn from_shared(limits: crate::utils::limits::Limits, backing: Rc<RefCell<MemBacking>>) -> Self;
     fn clone_shared_backing(&self) -> Rc<RefCell<MemBacking>>;
     fn ensure_allocated(&self) -> Result<(), WasmError>;
 }
 
 impl MemInstJit for MemInst {
-    #[cfg(not(sf_has_guard_pages))]
-    fn new_unallocated(
-        config: &Config,
-        limits: crate::utils::limits::Limits,
-    ) -> Result<Self, WasmError> {
-        crate::vm::entities::check_memory_quota(config, &limits)?;
-        Ok(MemInst {
-            backing: Rc::new(RefCell::new(MemBacking {
-                data: collections::Vec::new(),
-                host_callback_borrowed: Cell::new(false),
-                #[cfg(sf_has_guard_pages)]
-                guard: None,
-            })),
-            limits,
-        })
-    }
-
     #[inline]
     fn from_shared(limits: crate::utils::limits::Limits, backing: Rc<RefCell<MemBacking>>) -> Self {
         MemInst { backing, limits }
@@ -252,6 +233,7 @@ pub(crate) struct ModuleInst {
     #[cfg(any(sf_ir_dump, sf_jitdump))]
     pub name: String,
     pub types: TypeContext,
+    type_canon: OnceCell<Rc<[u32]>>,
     pub functions: collections::Vec<FunctionInst>,
     pub function_handles: collections::Vec<RefValue>,
     pub tables: collections::Vec<TableInst>,
@@ -274,6 +256,11 @@ pub(crate) struct ModuleInst {
 }
 
 impl ModuleInst {
+    pub(crate) fn type_canon(&self) -> &Rc<[u32]> {
+        self.type_canon
+            .get_or_init(|| canonical_type_indices(&self.types))
+    }
+
     pub(crate) fn new(
         config: Config,
         #[cfg(any(sf_ir_dump, sf_jitdump))] name: String,
@@ -284,6 +271,7 @@ impl ModuleInst {
             #[cfg(any(sf_ir_dump, sf_jitdump))]
             name,
             types,
+            type_canon: OnceCell::new(),
             functions: collections::Vec::new(),
             function_handles: collections::Vec::new(),
             tables: collections::Vec::new(),
@@ -409,6 +397,7 @@ impl Default for ModuleInst {
             #[cfg(any(sf_ir_dump, sf_jitdump))]
             name: String::new(),
             types: TypeContext::new(collections::Vec::new()),
+            type_canon: OnceCell::new(),
             functions: collections::Vec::new(),
             function_handles: collections::Vec::new(),
             tables: collections::Vec::new(),
@@ -471,5 +460,29 @@ impl GlobalInst {
 impl MemInst {
     pub(crate) fn has_guard_pages(&self) -> bool {
         self.backing.borrow().guard.is_some()
+    }
+}
+
+impl MemInst {
+    /// Base pointer and committed size, read under one borrow.
+    #[inline]
+    pub(crate) fn memory_span(&self) -> (*mut u8, usize) {
+        let backing = self.backing.borrow();
+        #[cfg(sf_has_guard_pages)]
+        if let Some(ref g) = backing.guard {
+            return (g.base(), g.len());
+        }
+        (backing.data.as_ptr() as *mut u8, backing.data.len())
+    }
+}
+
+impl HostCallback {
+    /// The slot form, which generated code calls with its frame slots.
+    #[inline]
+    pub(crate) fn slots(&self) -> Option<&Rc<DynSlotCallback>> {
+        match self {
+            Self::Slots(slots) => Some(slots),
+            Self::Values(_) => None,
+        }
     }
 }

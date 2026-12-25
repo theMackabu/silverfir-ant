@@ -221,7 +221,7 @@ fn call_host_slots(
     };
     let mut returned = crate::value::ValueBuffer::new(func_type.results().len(), 0u64);
     let stack_top = unsafe { (*ctx).suspend_for_call(frame_end) };
-    let outcome = callback(args, &mut returned);
+    let outcome = (callback.call)(args, &mut returned);
     let ctx = unsafe { &mut *ctx };
     ctx.resume_from_call(stack_top);
     match outcome {

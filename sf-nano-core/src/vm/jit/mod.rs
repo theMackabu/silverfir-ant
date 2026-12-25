@@ -50,6 +50,7 @@ pub(crate) mod runtime;
 pub(crate) mod sha256;
 
 pub(crate) mod template;
+pub(crate) mod type_canon;
 pub(crate) mod value_encoding;
 pub(crate) mod wasm;
 

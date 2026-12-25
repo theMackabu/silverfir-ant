@@ -288,33 +288,17 @@ impl Instance {
             .collect()
     }
 
+    /// Report every host reference this instance or an exception of its world
+    /// stores. References that only a running call holds, in its locals or on
+    /// its stack, are not reported.
     pub fn visit_host_refs(&self, mut visit: impl FnMut(usize)) {
-        #[cfg(sf_interp)]
-        let Inner::Jit(inst) = &self.inner
-        else {
-            return;
-        };
-        #[cfg(not(sf_interp))]
-        let Inner::Jit(inst) = &self.inner;
-        let store = inst.store();
-        let module = store.module();
-        for table in &module.tables {
-            crate::host::visit_table(table, &mut visit);
+        match &self.inner {
+            #[cfg(sf_jit)]
+            Inner::Jit(inst) => inst.store().visit_host_refs(&mut visit),
+            #[cfg(sf_interp)]
+            Inner::Interp(inst) => inst.with_instance(|inst| inst.visit_host_refs(&mut visit)),
         }
-        for global in &module.globals {
-            crate::host::visit_global(global, &mut visit);
-        }
-        for segment in &module.elements {
-            for r in &segment.refs {
-                crate::host::visit_ref(*r, &mut visit);
-            }
-        }
-        store.gc_heap().borrow().visit_host_refs(&mut visit);
-        for entry in self.registry.ref_registry_shared().borrow().iter() {
-            if let crate::vm::link::RefRegistryEntry::Exn(exn) = entry {
-                crate::host::visit_values(&exn.fields, &mut visit);
-            }
-        }
+        self.registry.arenas().visit_host_refs(&mut visit);
     }
 
     fn from_module_in_registry(
@@ -325,10 +309,11 @@ impl Instance {
     ) -> Result<Self, InstanceInstantiationError> {
         let execution = registry.memory_access().enter()?;
         validate_import_world(&module, imports, registry)?;
+        let code_cache = module.take_code_cache();
         let result = match engine.tier() {
             #[cfg(sf_jit)]
             Tier::Jit => JitInstanceLease::from_module_with_registry(
-                engine, module, imports, registry,
+                engine, module, imports, code_cache, registry,
             )
             .map(|inst| Self {
                 inner: Inner::Jit(inst),
@@ -336,6 +321,8 @@ impl Instance {
             }),
             #[cfg(sf_interp)]
             Tier::Interp => {
+                // Compiled code is of no use here; do not hold on to it.
+                drop(code_cache);
                 let dispatch = interp_imports::bind(&module, imports)?;
                 match InterpInstance::new_partial_with_registry(
                     engine,

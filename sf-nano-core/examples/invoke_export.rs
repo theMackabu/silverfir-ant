@@ -1,5 +1,5 @@
 use sf_nano_core::wasi::{wasi_imports, WasiContextBuilder};
-use sf_nano_core::{Config, Engine, Instance, Tier, Value};
+use sf_nano_core::{Engine, Instance, Value};
 
 use std::env;
 use std::fs;
@@ -105,15 +105,11 @@ fn main() {
         .build();
 
     let imports = wasi_imports(ctx);
-    let mut instance = Instance::new(
-        &Engine::new(Config::new().tier(Tier::Jit)).expect("engine"),
-        &data,
-        &imports,
-    )
-    .unwrap_or_else(|err| {
-        eprintln!("instantiation failed: {err}");
-        process::exit(1);
-    });
+    let mut instance =
+        Instance::new(&Engine::with_defaults(), &data, &imports).unwrap_or_else(|err| {
+            eprintln!("instantiation failed: {err}");
+            process::exit(1);
+        });
 
     let results = instance.invoke(&export, &values).unwrap_or_else(|err| {
         eprintln!("invoke failed: {err}");

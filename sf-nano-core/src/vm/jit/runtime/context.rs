@@ -711,7 +711,7 @@ impl NativeContext {
     }
 
     fn bind_type_canon(&mut self, module: &ModuleInst) {
-        let type_canon = Rc::clone(module.types.canonical_indices());
+        let type_canon = Rc::clone(module.type_canon());
         self.type_canon_base = if type_canon.is_empty() {
             core::ptr::null()
         } else {
