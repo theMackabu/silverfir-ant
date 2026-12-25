@@ -1577,14 +1577,7 @@ pub(super) fn do_table_grow(
     };
     let mut elements = table.elements_mut();
     let old_len = elements.len();
-    // An unspecified host maximum does not permit a table32 to outgrow its
-    // index space. Module-defined tables already carry this default cap.
-    let address_cap = if is_64 {
-        crate::constants::MAX_TABLE_SIZE_64
-    } else {
-        crate::constants::MAX_TABLE_SIZE
-    };
-    let effective_max = table.limits.effective_max().min(address_cap);
+    let effective_max = (table.limits.effective_max()).min(crate::constants::MAX_TABLE_ELEMENTS);
     let result = match old_len.checked_add(delta) {
         None => error_value,
         Some(new_len) if new_len > effective_max => error_value,

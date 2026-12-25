@@ -247,3 +247,34 @@ fn nested_try_tables() {
     );
     assert_accepted("nested try_tables", &wasm);
 }
+
+/// Tables hold at most ten million elements, whatever they declare.
+#[test]
+fn large_tables() {
+    const LIMIT: usize = 10_000_000;
+    // `run` grows the table by `delta` and traps unless that returns `result`.
+    let table = |min: usize, delta: usize, result: [u8; 2]| {
+        let body = [
+            &[0, 0xd0, 0x70, 0x41][..], // ref.null func, i32.const
+            &heap_type(delta),
+            &[0xfc, 0x0f, 0, 0x41, result[0], 0x47, 0x04, 0x40, 0x00, 0x0b], // table.grow, i32.ne, if unreachable
+            &[0x41, result[1], 0x0b],
+        ]
+        .concat();
+        module(&[
+            (1, vec![1, FUNC, 1, I32, 1, I32]),
+            (3, vec![1, 0]),
+            (4, [vec![1, 0x70, 0], leb(min)].concat()),
+            (7, vec![1, 3, b'r', b'u', b'n', 0, 0]),
+            (10, [vec![1], leb(body.len()), body].concat()),
+        ])
+    };
+    let minus_one = 0x7f;
+    assert_refused("too many elements", &table(LIMIT + 1, 0, [0, 0]));
+    assert_refused(
+        "four billion elements",
+        &table(u32::MAX as usize, 0, [0, 0]),
+    );
+    assert_accepted("growing to the limit", &table(1, LIMIT - 1, [1, 0]));
+    assert_accepted("growing beyond it", &table(1, LIMIT, [minus_one, 0]));
+}

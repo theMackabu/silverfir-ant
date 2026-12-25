@@ -2,6 +2,7 @@
 
 use crate::collections;
 use crate::config::Config;
+use crate::constants::MAX_TABLE_ELEMENTS;
 
 use alloc::rc::Rc as AllocRc;
 use core::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
@@ -373,6 +374,23 @@ pub(crate) struct TableInst {
     pub(crate) value_type: ValueType,
 }
 
+/// `size` elements for a table, or an error if there is no room for them.
+pub(crate) fn table_elements<T: Clone>(
+    size: usize,
+    initial: T,
+) -> Result<collections::Vec<T>, WasmError> {
+    if size > MAX_TABLE_ELEMENTS {
+        return Err(WasmError::exhaustion("table is too large"));
+    }
+    // The module chooses the size, and `vec!` would abort the process.
+    let mut elements = collections::Vec::new();
+    elements
+        .try_reserve_exact(size)
+        .map_err(|_| WasmError::exhaustion("no memory for a table"))?;
+    elements.resize(size, initial);
+    Ok(elements)
+}
+
 impl TableInst {
     pub(crate) fn current_limits(&self) -> Result<Limits, WasmError> {
         Ok(if self.limits.is64 {
@@ -383,12 +401,7 @@ impl TableInst {
     }
 
     pub(crate) fn new(limits: Limits, value_type: ValueType) -> Result<Self, WasmError> {
-        // The module chooses the size, and `vec!` would abort the process.
-        let mut elements = collections::Vec::new();
-        elements
-            .try_reserve_exact(limits.min())
-            .map_err(|_| WasmError::exhaustion("no memory for a table"))?;
-        elements.resize(limits.min(), RefValue::null());
+        let elements = table_elements(limits.min(), RefValue::null())?;
         Ok(TableInst {
             elements: Rc::new(RefCell::new(elements)),
             revision: Rc::new(Cell::new(0)),
