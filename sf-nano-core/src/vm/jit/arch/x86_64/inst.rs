@@ -1490,7 +1490,9 @@ impl<'a> X86_64Backend<'a> {
         let w64 = width == MachineIntWidth::I64;
         match constant {
             1 => {
-                if dst != src {
+                // An i32 result must leave the upper half zero, which its
+                // users rely on, even when the value is already in place.
+                if dst != src || width == MachineIntWidth::I32 {
                     self.emit_gp_move_width(width, dst, src);
                 }
             }
