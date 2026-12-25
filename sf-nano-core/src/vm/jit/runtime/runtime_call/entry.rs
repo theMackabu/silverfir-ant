@@ -460,6 +460,23 @@ fn invoke_runtime_target(
             ctx.pending_escape = PendingEscape::Throw { exn: handle, tag };
             return Ok(NativeCallStatus::Thrown);
         }
+        // Another instance, or a nested call the host made, let an exception
+        // out. It keeps its identity on the way through.
+        Err(WasmError {
+            repr: crate::error::ErrorRepr::Exception { exn, tag, .. },
+        }) => {
+            let store = ctx
+                .store()
+                .ok_or_else(|| internal_error("runtime-call context is missing store"))?;
+            if exn.world != store.instance_backref().self_id().world() {
+                return Err(trap_error("exception belongs to a different runtime world"));
+            }
+            if store.exn_tag(exn.raw) != Some(tag) {
+                return Err(trap_error("invalid exception reference"));
+            }
+            ctx.pending_escape = PendingEscape::Throw { exn: exn.raw, tag };
+            return Ok(NativeCallStatus::Thrown);
+        }
         Err(other) => return Err(other),
     };
 
