@@ -15,8 +15,9 @@
 //! value to the reload:
 //!
 //! - A *memloc* is `(root local R, constant offset, 4 bytes)`, addressed as
-//!   `i32.load/store {offset} (local.get R)`. `R` must never be reassigned in
-//!   the function.
+//!   `i32.load/store {offset} (local.get R)`. `R` must not be reassigned
+//!   inside the window; the counter protocol allows it a single assignment, in
+//!   the entry block.
 //! - The candidate window is `store memloc, v` … `load memloc` within one block
 //!   with no call and no unclassifiable memory write in between.
 //! - An intervening store is admissible when its address resolves to a
@@ -24,15 +25,16 @@
 //!   when it is the counter byte-store `i32.store8 (base + local.get C)`
 //!   where `base` resolves to `R + delta` and the *counter protocol* proves
 //!   `C < B` with `delta + B <= memloc offset`.
-//! - Counter protocol (all checked structurally, bail on any mismatch):
-//!   every assignment to `C` in the function is either a constant `< B`, or
-//!   the result of a candidate memloc load that is immediately followed by
-//!   `set C` and a block terminator branching on `C != B`, whose `== B`
-//!   successor reassigns `C` to a constant `< B` before any use of `C` in a
-//!   counter byte-store. Induction: `C` starts `< B` (constant init), each
-//!   iteration stores `C+1 <= B` to the memloc, the in-window byte store stays
-//!   below the memloc, the reload therefore returns the stored value, and the
-//!   `!= B` guard filters `B` before the value can reach the next byte store.
+//! - Counter protocol (all checked structurally, bail on any mismatch): the
+//!   window stores exactly `C + 1`, and every assignment to `C` the byte store
+//!   can observe is either a constant `< B` (or the zero a declared local
+//!   starts with; an argument can be anything), or the window's own reload,
+//!   which is immediately followed by `set C` and a block terminator branching
+//!   on `C != B`, whose `== B` successor reassigns `C` to a constant `< B`
+//!   before any read of it. Induction: `C` starts `< B`, each iteration stores
+//!   `C+1 <= B` to the memloc, the in-window byte store stays below the memloc,
+//!   the reload therefore returns the stored value, and the `!= B` guard
+//!   filters `B` before the value can reach the next byte store.
 //!   Values of `C` are locals, so calls cannot alter them; the `== B` path
 //!   resets `C` regardless of what a callee writes to memory.
 //!
@@ -47,7 +49,7 @@ use crate::vm::jit::middle::{
     cell::CellId,
     ssa_ir::ir::{DecodedOperand, SsaInst, SsaOp, SsaOperand, SsaProgram, SsaTerminator, SsaValue},
 };
-use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
+use crate::vm::jit::wasm::primitive_op::{stack_effect, PrimitiveOpKind};
 
 pub(crate) fn forward_bounded_counters(program: &mut SsaProgram) {
     let mut rewrites: collections::Vec<Rewrite> = collections::Vec::new();
@@ -58,31 +60,11 @@ pub(crate) fn forward_bounded_counters(program: &mut SsaProgram) {
         return;
     }
 
-    // Verify each counter protocol once; a failed protocol drops every
-    // rewrite that depends on it. Protocol-free rewrites pass unconditionally.
-    let mut verified: BTreeMap<(u16, u32, u16, u64, usize), bool> = BTreeMap::new();
+    // Protocol-free rewrites pass unconditionally.
     rewrites.retain(|rewrite| {
-        let Some(protocol) = rewrite.protocol else {
-            return true;
-        };
-        let key = (
-            rewrite.root.0,
-            rewrite.offset,
-            protocol.counter.0,
-            protocol.bound,
-            rewrite.block,
-        );
-        *verified.entry(key).or_insert_with(|| {
-            counter_protocol_holds(
-                program,
-                rewrite.root,
-                rewrite.offset,
-                protocol.counter,
-                protocol.bound,
-                rewrite.block,
-                protocol.store8_index,
-            )
-        })
+        rewrite
+            .protocol
+            .is_none_or(|protocol| counter_protocol_holds(program, rewrite, protocol))
     });
 
     // Apply bottom-up so removing an op never shifts a pending index.
@@ -108,8 +90,6 @@ struct Rewrite {
     inc_get_op: SsaOp,
     inc_add_op: SsaOp,
     inc_const: SsaOperand,
-    root: CellId,
-    offset: u32,
     /// `None`: every intervening store was provably disjoint — forwarding is
     /// unconditional. `Some`: a counter byte-store was admitted under the
     /// bound; the counter protocol must verify.
@@ -329,8 +309,6 @@ fn collect_block_rewrites(
                                             inc_get_op,
                                             inc_add_op,
                                             inc_const,
-                                            root,
-                                            offset,
                                             protocol,
                                         });
                                     }
@@ -339,7 +317,7 @@ fn collect_block_rewrites(
                         }
                     }
                     _ => {
-                        if primitive_writes_memory(&kind) {
+                        if primitive_may_write_memory(&kind) {
                             // Classification happens lazily in
                             // `window_admissible`; here we only have to keep
                             // the conservative default for kinds the window
@@ -398,24 +376,15 @@ fn operand_root(const_pool: &[u64], facts: &ValueFacts, operand: SsaOperand) -> 
     }
 }
 
-fn primitive_writes_memory(kind: &PrimitiveOpKind) -> bool {
+/// Whether `kind` may write linear memory.
+///
+/// An op that only computes or reads leaves a result, so one that leaves none
+/// counts as a write unless it is known to write somewhere else.
+fn primitive_may_write_memory(kind: &PrimitiveOpKind) -> bool {
     match kind {
-        PrimitiveOpKind::I32Store { .. }
-        | PrimitiveOpKind::I64Store { .. }
-        | PrimitiveOpKind::F32Store { .. }
-        | PrimitiveOpKind::F64Store { .. }
-        | PrimitiveOpKind::I32Store8 { .. }
-        | PrimitiveOpKind::I32Store16 { .. }
-        | PrimitiveOpKind::I64Store8 { .. }
-        | PrimitiveOpKind::I64Store16 { .. }
-        | PrimitiveOpKind::I64Store32 { .. }
-        | PrimitiveOpKind::MemoryFill { .. }
-        | PrimitiveOpKind::MemoryCopy { .. }
-        | PrimitiveOpKind::MemoryInit { .. }
-        | PrimitiveOpKind::MemoryGrow { .. } => true,
-        #[cfg(sf_has_simd)]
-        PrimitiveOpKind::V128Store { .. } => true,
-        _ => false,
+        PrimitiveOpKind::GlobalSet { .. } | PrimitiveOpKind::Drop | PrimitiveOpKind::Nop => false,
+        PrimitiveOpKind::MemoryGrow { .. } => true,
+        _ => stack_effect(kind).1 == 0,
     }
 }
 
@@ -448,7 +417,7 @@ fn window_admissible(
             continue;
         };
         let kind = &program.primitive_pool[pool_idx as usize];
-        if !primitive_writes_memory(kind) {
+        if !primitive_may_write_memory(kind) {
             continue;
         }
         // Constant-addressed store from the same root: admissible iff the
@@ -595,22 +564,35 @@ fn local_root_delta(
     block_index: usize,
     before_op: usize,
 ) -> Option<u64> {
-    // The root may be assigned at most once, and only in the entry block
-    // (which dominates every use, so all `get root` values agree).
+    // The root may be assigned at most once, and only in the entry block.
+    // That block runs once, so every read past the assignment agrees; a
+    // `root + const` taken before it is relative to another value.
     let entry = program.entry.as_usize();
-    let mut root_sets = 0usize;
+    let mut root_set: Option<usize> = None;
     for (bi, block) in program.blocks.iter().enumerate() {
-        for inst in &block.ops {
+        for (op_index, inst) in block.ops.iter().enumerate() {
             if matches!(inst.op, SsaOp::CELL_SET_SLOT | SsaOp::CELL_SET_CACHE)
                 && CellId(inst.meta) == root
             {
-                root_sets += 1;
-                if root_sets > 1 || bi != entry {
+                if root_set.is_some() || bi != entry {
                     return None;
                 }
+                root_set = Some(op_index);
             }
         }
     }
+
+    if root_set.is_some() && enters_again(program, entry) {
+        return None;
+    }
+    let delta_of = |(block, op, fact): (usize, usize, DefFact)| match fact {
+        DefFact::RootPlusConst(base, delta)
+            if base == root && !(block == entry && root_set.is_some_and(|set| op < set)) =>
+        {
+            Some(delta)
+        }
+        _ => None,
+    };
 
     let defs = slot_reaching_defs(program, slot)?;
     // In-block defs before the use win over entry-reaching defs.
@@ -619,82 +601,71 @@ fn local_root_delta(
         .iter()
         .filter(|&&(b, op, _)| b == block_index && op < before_op)
         .last();
-    if let Some(&(_, _, fact)) = in_block_def {
-        return match fact {
-            DefFact::RootPlusConst(base, delta) if base == root => Some(delta),
-            _ => None,
-        };
+    if let Some(&site) = in_block_def {
+        return delta_of(site);
     }
     let reaching = defs.reach_in.get(block_index).copied()?;
     let mut delta: Option<u64> = None;
-    for (site_index, &(_, _, fact)) in defs.sites.iter().enumerate() {
+    for (site_index, &site) in defs.sites.iter().enumerate() {
         if reaching & (1u64 << site_index) == 0 {
             continue;
         }
-        match fact {
-            DefFact::RootPlusConst(base, d) if base == root => {
-                if delta.is_some_and(|existing| existing != d) {
-                    return None;
-                }
-                delta = Some(d);
-            }
-            _ => return None,
+        let site_delta = delta_of(site)?;
+        if delta.is_some_and(|existing| existing != site_delta) {
+            return None;
         }
+        delta = Some(site_delta);
     }
     delta
 }
 
-/// The counter protocol: every assignment to `counter` in the function is a
-/// constant `< bound`, or a guarded memloc load (a load of `(root, offset)`
-/// immediately stored to `counter` and compared `!= bound` by the block
-/// terminator, whose `== bound` successor re-assigns `counter` to a constant
-/// `< bound` before any `local.get counter`).
+/// Whether some edge leads back to the entry block.
+fn enters_again(program: &SsaProgram, entry: usize) -> bool {
+    program
+        .blocks
+        .iter()
+        .any(|block| successors(&block.terminator).contains(&entry))
+}
+
+/// The counter protocol: the window stores exactly `counter + 1`, and every
+/// assignment to `counter` its byte store can observe is a constant `< bound`
+/// or the window's own reload. That reload returns the stored value, so at
+/// most `bound`; `load_guard` found it compared `!= bound` by the terminator,
+/// and the `== bound` successor has to reset the counter.
 fn counter_protocol_holds(
     program: &SsaProgram,
-    root: CellId,
-    offset: u32,
-    counter: CellId,
-    bound: u64,
-    window_block: usize,
-    window_store8_op: usize,
+    rewrite: &Rewrite,
+    protocol: CounterProtocol,
 ) -> bool {
+    let CounterProtocol {
+        counter,
+        bound,
+        store8_index,
+    } = protocol;
+    if rewrite.inc_slot != counter || const_operand(program, rewrite.inc_const) != Some(1) {
+        return false;
+    }
     let Some(defs) = slot_reaching_defs(program, counter) else {
         return false;
     };
-    let Some(&reaching) = defs.reach_in.get(window_block) else {
+    let Some(&reaching) = defs.reach_in.get(rewrite.block) else {
         return false;
     };
-    // Defs whose value the counter byte-store can observe: everything
-    // reaching the block entry, plus in-block defs before the byte store.
-    let mut observable: collections::Vec<(usize, usize, DefFact)> = collections::Vec::new();
-    for (site_index, &(b, op, fact)) in defs.sites.iter().enumerate() {
-        let reaches_entry = reaching & (1u64 << site_index) != 0;
-        let in_block_before = b == window_block && op < window_store8_op;
-        if reaches_entry || in_block_before {
-            observable.push((b, op, fact));
-        }
-    }
-    // An in-block def before the byte store shadows entry-reaching defs, but
-    // only on this iteration's path; conservatively require every observable
-    // def to conform.
-    for (b, op, fact) in observable {
-        match fact {
-            DefFact::Const(value) if value < bound => {}
-            _ => {
-                if b == usize::MAX {
-                    // Implicit zero-init: conforms iff 0 < bound.
-                    if bound == 0 {
-                        return false;
-                    }
-                    continue;
-                }
-                if !guarded_memloc_load_assignment(program, b, op, root, offset, counter, bound) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+    // The byte store observes everything reaching the block entry, plus
+    // in-block defs before it. An in-block def shadows the entry-reaching
+    // ones; conservatively require every one of them to conform.
+    let conforms = defs
+        .sites
+        .iter()
+        .enumerate()
+        .all(|(site_index, &(block, op, fact))| {
+            let observable = reaching & (1u64 << site_index) != 0
+                || (block == rewrite.block && op < store8_index);
+            !observable
+                || matches!(fact, DefFact::Const(value) if value < bound)
+                || (block == rewrite.block && op == rewrite.load_index + 1)
+        });
+    conforms && exit_resets_counter(program, rewrite.block, counter, bound)
 }
 
 /// Resolve `src` at `op_index` to a constant defined earlier in the block
@@ -723,59 +694,10 @@ fn same_block_const(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn guarded_memloc_load_assignment(
-    program: &SsaProgram,
-    site_block: usize,
-    site_op: usize,
-    root: CellId,
-    offset: u32,
-    counter: CellId,
-    bound: u64,
-) -> bool {
-    let block = &program.blocks[site_block];
-    if site_op == 0 {
-        return false;
-    }
-    // The set's source must be the immediately preceding memloc load.
-    let load = &block.ops[site_op - 1];
-    let Some(pool_idx) = load.op.as_primitive_idx() else {
-        return false;
-    };
-    let is_memloc_load = matches!(
-        program.primitive_pool[pool_idx as usize],
-        PrimitiveOpKind::I32Load { offset: o, memidx: 0 } if o == offset
-    );
-    let site_src = block.ops[site_op].args[0];
-    if !is_memloc_load || site_src.as_value() != Some(load.result) {
-        return false;
-    }
-    // The load's base must be a get of `root` earlier in the block with no
-    // intervening set of root (root stability is checked globally by
-    // `local_root_delta`, but verify the base here too).
-    let base_ok = load.args[0].as_value().is_some_and(|base| {
-        block.ops[..site_op - 1]
-            .iter()
-            .rev()
-            .find(|inst| inst.result == base)
-            .is_some_and(|inst| {
-                matches!(inst.op, SsaOp::CELL_GET_SLOT | SsaOp::CELL_GET_CACHE)
-                    && CellId(inst.meta) == root
-            })
-    });
-    if !base_ok {
-        return false;
-    }
-    // Guard: terminator branches on `counter != bound`.
-    let Some(guard) = load_guard(program, block, site_op - 1) else {
-        return false;
-    };
-    if guard.counter != counter || guard.bound != bound {
-        return false;
-    }
-    // The `== bound` successor (branch else edge: Ne false) must reassign the
-    // counter to a constant < bound before any read of the counter.
-    let SsaTerminator::Branch { else_edge, .. } = &block.terminator else {
+/// The `== bound` successor (branch else edge: Ne false) must reassign the
+/// counter to a constant `< bound` before any read of the counter.
+fn exit_resets_counter(program: &SsaProgram, block: usize, counter: CellId, bound: u64) -> bool {
+    let SsaTerminator::Branch { else_edge, .. } = &program.blocks[block].terminator else {
         return false;
     };
     let Some(else_block) = program.blocks.get(else_edge.target.as_usize()) else {
@@ -873,22 +795,23 @@ fn increment_recipe(
         return None;
     }
     // One operand is a local.get result, the other a constant.
-    let mut slot_and_op: Option<(CellId, SsaOp)> = None;
+    let mut slot_read: Option<(usize, CellId, SsaOp)> = None;
     let mut const_operand: Option<SsaOperand> = None;
     for arg in add_inst.args.iter() {
         match arg.decode() {
             DecodedOperand::Value(value) => {
-                let get = block.ops[..add_index]
+                let (get_index, get) = block.ops[..add_index]
                     .iter()
+                    .enumerate()
                     .rev()
-                    .find(|inst| inst.result == value)?;
+                    .find(|(_, inst)| inst.result == value)?;
                 if !matches!(get.op, SsaOp::CELL_GET_SLOT | SsaOp::CELL_GET_CACHE) {
                     return None;
                 }
-                if slot_and_op.is_some() {
+                if slot_read.is_some() {
                     return None;
                 }
-                slot_and_op = Some((CellId(get.meta), get.op));
+                slot_read = Some((get_index, CellId(get.meta), get.op));
             }
             DecodedOperand::Const(_) => {
                 if const_operand.is_some() {
@@ -899,12 +822,12 @@ fn increment_recipe(
             DecodedOperand::None => {}
         }
     }
-    let (slot, get_op) = slot_and_op?;
+    let (get_index, slot, get_op) = slot_read?;
     let inc_const = const_operand?;
     let add_op = add_inst.op;
     // `slot` must not be reassigned between the get and the load.
     let _ = facts;
-    for inst in &block.ops[add_index..load_index] {
+    for inst in &block.ops[get_index..load_index] {
         if matches!(inst.op, SsaOp::CELL_SET_SLOT | SsaOp::CELL_SET_CACHE)
             && CellId(inst.meta) == slot
         {
@@ -940,8 +863,8 @@ enum DefFact {
 }
 
 struct SlotDefs {
-    /// Def sites of the slot, in (block, op) order. Site 0 is the implicit
-    /// wasm zero-init at function entry.
+    /// Def sites of the slot, in (block, op) order. Site 0 is its value at
+    /// function entry: the argument, or wasm's zero for a declared local.
     sites: collections::Vec<(usize, usize, DefFact)>,
     /// Per block: bitmask (by site index) of defs reaching BLOCK ENTRY.
     reach_in: collections::Vec<u64>,
@@ -952,8 +875,16 @@ struct SlotDefs {
 /// bail conservatively.
 fn slot_reaching_defs(program: &SsaProgram, slot: CellId) -> Option<SlotDefs> {
     let mut sites: collections::Vec<(usize, usize, DefFact)> = collections::Vec::new();
-    // Implicit zero-init reaches the entry.
-    sites.push((usize::MAX, 0, DefFact::Const(0)));
+    let is_param = program
+        .cell_info
+        .get(slot.0 as usize)
+        .is_none_or(|info| info.is_param);
+    let initial = if is_param {
+        DefFact::Other
+    } else {
+        DefFact::Const(0)
+    };
+    sites.push((usize::MAX, 0, initial));
     for (block_index, block) in program.blocks.iter().enumerate() {
         let mut facts = ValueFacts::default();
         for (op_index, inst) in block.ops.iter().enumerate() {
@@ -1016,7 +947,7 @@ fn slot_reaching_defs(program: &SsaProgram, slot: CellId) -> Option<SlotDefs> {
     let entry = program.entry.as_usize();
     let mut reach_in: collections::Vec<u64> = collections::vec![0; block_count];
     if entry < block_count {
-        reach_in[entry] = 1; // implicit zero-init (site 0)
+        reach_in[entry] = 1; // value at function entry (site 0)
     }
     // Fixpoint.
     let mut changed = true;
