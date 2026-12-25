@@ -624,10 +624,13 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::F64ConvertI64U => (args[0] as f64).to_bits(),
         P::F32DemoteF64 => canon_f32(f64::from_bits(args[0]) as f32) as u64,
         P::F64PromoteF32 => canon_f64(f32::from_bits(args[0] as u32) as f64),
+        // The largest integers are not representable as floats, and converting
+        // one rounds up to the first value that traps, so the limits are spelled
+        // out as powers of two.
         P::I32TruncF32S => {
             let truncated = soft_f32_trunc(args[0] as u32);
             let f = f32::from_bits(truncated);
-            if f.is_nan() || f < i32::MIN as f32 || f > i32::MAX as f32 {
+            if f.is_nan() || f < i32::MIN as f32 || f >= 2147483648.0 {
                 return None;
             }
             (f as i32 as u32) as u64
@@ -635,7 +638,7 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::I32TruncF32U => {
             let truncated = soft_f32_trunc(args[0] as u32);
             let f = f32::from_bits(truncated);
-            if f.is_nan() || f < 0.0 || f > u32::MAX as f32 {
+            if f.is_nan() || f < 0.0 || f >= 4294967296.0 {
                 return None;
             }
             f as u32 as u64
@@ -643,7 +646,7 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::I32TruncF64S => {
             let truncated = soft_f64_trunc(args[0]);
             let f = f64::from_bits(truncated);
-            if f.is_nan() || f < i32::MIN as f64 || f > i32::MAX as f64 {
+            if f.is_nan() || f < i32::MIN as f64 || f >= 2147483648.0 {
                 return None;
             }
             (f as i32 as u32) as u64
@@ -651,7 +654,7 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::I32TruncF64U => {
             let truncated = soft_f64_trunc(args[0]);
             let f = f64::from_bits(truncated);
-            if f.is_nan() || f < 0.0 || f > u32::MAX as f64 {
+            if f.is_nan() || f < 0.0 || f >= 4294967296.0 {
                 return None;
             }
             f as u32 as u64
@@ -659,7 +662,7 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::I64TruncF32S => {
             let truncated = soft_f32_trunc(args[0] as u32);
             let f = f32::from_bits(truncated);
-            if f.is_nan() || f < i64::MIN as f32 || f > i64::MAX as f32 {
+            if f.is_nan() || f < i64::MIN as f32 || f >= 9223372036854775808.0 {
                 return None;
             }
             f as i64 as u64
@@ -667,7 +670,7 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::I64TruncF32U => {
             let truncated = soft_f32_trunc(args[0] as u32);
             let f = f32::from_bits(truncated);
-            if f.is_nan() || f < 0.0 || f > u64::MAX as f32 {
+            if f.is_nan() || f < 0.0 || f >= 18446744073709551616.0 {
                 return None;
             }
             f as u64
@@ -675,7 +678,7 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::I64TruncF64S => {
             let truncated = soft_f64_trunc(args[0]);
             let f = f64::from_bits(truncated);
-            if f.is_nan() || f < i64::MIN as f64 || f > i64::MAX as f64 {
+            if f.is_nan() || f < i64::MIN as f64 || f >= 9223372036854775808.0 {
                 return None;
             }
             f as i64 as u64
@@ -683,7 +686,7 @@ fn try_eval(kind: &PrimitiveOpKind, args: &[u64]) -> Option<(u64, PrimitiveOpKin
         P::I64TruncF64U => {
             let truncated = soft_f64_trunc(args[0]);
             let f = f64::from_bits(truncated);
-            if f.is_nan() || f < 0.0 || f > u64::MAX as f64 {
+            if f.is_nan() || f < 0.0 || f >= 18446744073709551616.0 {
                 return None;
             }
             f as u64
