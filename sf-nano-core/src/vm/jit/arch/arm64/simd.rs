@@ -9,8 +9,8 @@ use crate::{
     opcodes::OpcodeFD,
     vm::{
         jit::machine::machine_ir::{
-            MachineAddr, MachineInst, MachineInstKind, MachineReg, MachineStorageType,
-            MachineValue, MACHINE_CTX_REG,
+            MachineAddr, MachineFloatWidth, MachineInst, MachineInstKind, MachineReg,
+            MachineStorageType, MachineValue, MACHINE_CTX_REG,
         },
         jit::runtime::preserved::{io as preserved_io, op as preserved_op, preserved_entry},
     },
@@ -1884,6 +1884,7 @@ impl<'a> Arm64Backend<'a> {
                     .text
                     .emit_u32(enc::umov_lane_to_gp(raw, src_fp, lane, 4));
                 self.core.text.emit_u32(enc::fmov_s_from_gp(dst_fp, raw));
+                self.core.set_fp_reg_width(dst, MachineFloatWidth::F32)?;
                 Ok(())
             }
             OpcodeFD::F64X2_EXTRACT_LANE => {
@@ -1893,6 +1894,7 @@ impl<'a> Arm64Backend<'a> {
                     .text
                     .emit_u32(enc::umov_lane_to_gp(raw, src_fp, lane, 8));
                 self.core.text.emit_u32(enc::fmov_d_from_gp(dst_fp, raw));
+                self.core.set_fp_reg_width(dst, MachineFloatWidth::F64)?;
                 Ok(())
             }
             _ => Err(unsupported_simd_opcode("extract_lane", opcode)),
