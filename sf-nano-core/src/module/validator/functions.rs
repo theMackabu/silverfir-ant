@@ -741,7 +741,7 @@ impl<'a> FunctionValidator<'a> {
                     .cloned()
                     .ok_or_else(|| WasmError::invalid("invalid function type index"))?;
                 let table_type = table.value_type();
-                if !table_type.is_funcref() {
+                if !table_type.is_subtype_of(&ValueType::funcref(), self.module.types()) {
                     return Err(WasmError::invalid(
                         "call_indirect requires funcref table, got",
                     ));
@@ -797,7 +797,7 @@ impl<'a> FunctionValidator<'a> {
                     .cloned()
                     .ok_or_else(|| WasmError::invalid("invalid function type index"))?;
                 let table_type = table.value_type();
-                if !table_type.is_funcref() {
+                if !table_type.is_subtype_of(&ValueType::funcref(), self.module.types()) {
                     return Err(WasmError::invalid(
                         "call_indirect requires funcref table, got",
                     ));
@@ -1458,6 +1458,9 @@ impl<'a> FunctionValidator<'a> {
                     CompositeType::Struct(_) => {}
                     _ => return Err(WasmError::invalid("Expected struct type")),
                 }
+                if !def_type.composite.is_defaultable() {
+                    return Err(WasmError::invalid("type has no default value"));
+                }
                 let struct_ref =
                     ValueType::Ref(RefType::new(false, HeapType::Concrete(typeidx as u32)));
                 self.context.push_val(struct_ref)?;
@@ -1556,6 +1559,9 @@ impl<'a> FunctionValidator<'a> {
                 match &def_type.composite {
                     CompositeType::Array(_) => {}
                     _ => return Err(WasmError::invalid("Expected array type")),
+                }
+                if !def_type.composite.is_defaultable() {
+                    return Err(WasmError::invalid("type has no default value"));
                 }
                 self.context.pop_val(Some(I32))?;
                 let array_ref =

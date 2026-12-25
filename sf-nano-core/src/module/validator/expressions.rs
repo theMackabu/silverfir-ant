@@ -275,6 +275,9 @@ impl ConstExpr {
                             ) {
                                 return Err(WasmError::invalid("Expected struct type"));
                             }
+                            if !def_type.composite.is_defaultable() {
+                                return Err(WasmError::invalid("type has no default value"));
+                            }
                             let struct_ref =
                                 ValueType::Ref(RefType::new(false, HeapType::Concrete(typeidx)));
                             stack.push(struct_ref);
@@ -291,6 +294,13 @@ impl ConstExpr {
                             };
                             match fb_opcode {
                                 ARRAY_NEW | ARRAY_NEW_DEFAULT => {
+                                    if matches!(fb_opcode, ARRAY_NEW_DEFAULT)
+                                        && !def_type.composite.is_defaultable()
+                                    {
+                                        return Err(WasmError::invalid(
+                                            "type has no default value",
+                                        ));
+                                    }
                                     if stack.is_empty() {
                                         return Err(WasmError::invalid(
                                             "Not enough operands for array.new",
