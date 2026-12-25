@@ -2,13 +2,10 @@ use crate::collections;
 use crate::vm::jit::middle::cell::CellId;
 use crate::vm::jit::middle::ssa_ir::ir::SsaOp;
 
-use crate::vm::jit::wasm::{
-    primitive_op::PrimitiveOpKind,
-    semantic_ir::{SemanticOpKind, SemanticProgram},
-};
+use crate::vm::jit::wasm::{primitive_op::PrimitiveOpKind, semantic_ir::SemanticOpKind};
 
 use super::helpers::{
-    all_insts, block_for_semantic_index, count_ensure_cache, first_local_get_for, i32_program,
+    block_for_semantic_index, count_ensure_cache, first_local_get_for, i32_program,
     incoming_cache_repair_blocks, is_admitted, loop_body_block, loop_header_block,
     natural_loop_blocks, op, plan_i32_program, prepare_i32_program, prim, target,
 };
@@ -640,86 +637,4 @@ fn loop_header_trims_cold_carried_local_so_only_the_cold_edge_needs_repair() {
             "if a repair block still mentions the trimmed local, it should come from the predecessor that actually carried it"
         );
     }
-}
-
-/// A loop that keeps its counter in memory above the bytes it writes:
-/// store the counter plus `step`, write one byte at `buffer + counter`, read
-/// the counter back and go on until it is 12.
-fn counter_in_memory(step: u32) -> SemanticProgram {
-    let (root, counter, buffer) = (0, 1, 2);
-    let get = |idx| op(SemanticOpKind::LocalGet { idx });
-    let set = |idx| op(SemanticOpKind::LocalSet { idx });
-    let int = |value| prim(PrimitiveOpKind::I32Const { value });
-    let cell = 16;
-    let mut program = i32_program(
-        3,
-        3,
-        1,
-        collections::vec![
-            get(root),
-            int(4),
-            prim(PrimitiveOpKind::I32Add),
-            set(buffer),
-            op(SemanticOpKind::Loop {
-                params: 0,
-                results: 0,
-            }),
-            get(root),
-            get(counter),
-            int(step),
-            prim(PrimitiveOpKind::I32Add),
-            prim(PrimitiveOpKind::I32Store {
-                offset: cell,
-                memidx: 0,
-            }),
-            get(buffer),
-            get(counter),
-            prim(PrimitiveOpKind::I32Add),
-            int(255),
-            prim(PrimitiveOpKind::I32Store8 {
-                offset: 0,
-                memidx: 0,
-            }),
-            get(root),
-            prim(PrimitiveOpKind::I32Load {
-                offset: cell,
-                memidx: 0,
-            }),
-            set(counter),
-            get(counter),
-            int(12),
-            prim(PrimitiveOpKind::I32Ne),
-            op(SemanticOpKind::BrIf {
-                stack_drop: 0,
-                arity: 0,
-                target: target(4),
-            }),
-            op(SemanticOpKind::End),
-            int(0),
-            set(counter),
-            get(counter),
-            op(SemanticOpKind::ReturnOne),
-        ],
-    );
-    program.params = 1;
-    program
-}
-
-#[test]
-fn only_a_counter_that_stops_at_its_bound_loses_its_reload() {
-    let reloads = |step| {
-        let ssa = prepare_i32_program(&counter_in_memory(step), 8, 0).ssa;
-        all_insts(&ssa)
-            .into_iter()
-            .filter_map(|inst| inst.op.as_primitive_idx())
-            .filter(|&kind| {
-                matches!(
-                    ssa.primitive_pool[kind as usize],
-                    PrimitiveOpKind::I32Load { .. }
-                )
-            })
-            .count()
-    };
-    assert_eq!(reloads(1), 0);
-    assert_eq!(reloads(5), 1);
 }

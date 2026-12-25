@@ -1,3 +1,11 @@
+- Removed on 2026-12-25; the rest of this file describes the pass as it was.
+  Its proof missed cases and gave wrong results
+  (`sf-nano-core/tests/counter_in_memory.rs`), and it no longer matched any
+  benchmark module on x86-64 or ARM64: today's `sha256.wasm` computes the
+  buffer address as `(root+176)+counter+40` inside the loop. Static comparison
+  of the IR, not a timing. The Apple M4 stall described below was not measured
+  again, so that loop may show it now.
+
 - A post-optimize SSA pass removes the in-loop "memory counter reload" idiom
   (store `counter+1` to a cell, byte-store at `buffer[counter]`, reload the
   same cell to feed the `!= B` exit compare — clang's `ctx->len` pattern):

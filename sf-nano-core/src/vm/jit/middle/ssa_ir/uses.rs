@@ -1,8 +1,8 @@
 //! The one traversal of the values SSA-IR reads.
 //!
-//! Lowering, constant folding, counter forwarding and the validator all ask
-//! which values an op or a terminator uses. They share these visitors, so a
-//! new call or terminator form has to be handled here, once.
+//! Lowering, constant folding and the validator all ask which values an op or a
+//! terminator uses. They share these visitors, so a new call or terminator form
+//! has to be handled here, once.
 
 use crate::vm::jit::wasm::primitive_op;
 

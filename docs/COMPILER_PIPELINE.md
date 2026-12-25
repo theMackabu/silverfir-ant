@@ -111,8 +111,6 @@ Main code (pipeline entry is `prepare_function` in `middle/mod.rs`):
   cache-run canonicalization)
 - `sf-nano-core/src/vm/jit/middle/optimize.rs` — constant folding and
   constant-operand absorption
-- `sf-nano-core/src/vm/jit/middle/counter_forward.rs` — store-to-load
-  forwarding for loop counters kept in linear memory
 - `sf-nano-core/src/vm/jit/middle/sink_plan.rs` — cached-local sink planning
 - `sf-nano-core/src/vm/jit/middle/final_signals.rs` — derives the
   per-entry `Ensure`/`Reserve` requirement rows over the FINAL SSA, after
@@ -130,7 +128,6 @@ JointPlanner::build  (joint_plan/*: region solver + exact walker -> plan-authori
 rewrite::rewrite_function  (seeds each block from the plan's exact entry row)
 cleanup::cleanup_program
 optimize::optimize_program
-counter_forward::forward_bounded_counters
 sink_plan::plan_sinks
 final_signals::derive_entry_cache_requirements  (over the FINAL SSA)
 publish the plan's preferred_preserved
@@ -478,25 +475,6 @@ Why it belongs here:
 - the backend has not yet committed to scratch-register placement
 - the transient budget already guarantees a fallback register exists if a
   backend cannot encode the immediate natively
-
-### Optimization: bounded-counter forwarding
-
-`counter_forward::forward_bounded_counters` removes the reload of a loop counter
-that lives in linear memory:
-
-```text
-store [ctx+off] <- counter + 1
-store8 [buf+counter] <- byte
-load  [ctx+off]              // becomes counter + 1
-```
-
-The byte store in between could alias the counter, so the pass first proves that
-the counter stays below a bound that keeps the byte store clear of it.
-
-Why it belongs here:
-
-- the proof follows local assignments and branches, which SSA-IR still names
-- MachineIR forwarding only sees addresses, and must assume the stores alias
 
 ### Optimization: sink planning
 

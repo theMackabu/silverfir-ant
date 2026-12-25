@@ -590,7 +590,10 @@ Stack protection has two legal implementations:
   `StackOverflow`; otherwise a JIT-attributed guard fault remains a memory OOB
   trap. Local call sites emit no explicit stack-limit precheck in this mode.
   A proven frameless early-return arm can return before this probe; all
-  ordinary body paths retain it.
+  ordinary body paths retain it. Only faults at a registered JIT address become
+  traps. A fault inside a C function that JIT code called, such as `memmove`,
+  ends the process (on Windows it goes on to the next handler), so its memory
+  ranges must be checked before the call.
 - **Explicit stack prechecks** on targets without guarded stack pages. Direct
   local calls compare the proposed callee frame against `NativeContext.stack_end`
   before the native call. Dynamic local calls load the callee frame size from
