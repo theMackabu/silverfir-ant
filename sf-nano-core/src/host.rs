@@ -90,12 +90,12 @@ impl Import {
         Some(&t.func_type)
     }
 
-    pub fn host_table(limits: Limits, ty: ValueType) -> Self {
+    pub fn host_table(limits: Limits, ty: ValueType) -> Result<Self, WasmError> {
         let state = ImportedTableState {
-            table: TableInst::new(limits, ty).expect("memory for a host table"),
+            table: TableInst::new(limits, ty)?,
             type_ctx: None,
         };
-        Self::table_with_state("", "", limits, Some(state))
+        Ok(Self::table_with_state("", "", limits, Some(state)))
     }
 
     fn table_state(&self) -> Option<&TableInst> {
