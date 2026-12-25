@@ -1,5 +1,5 @@
 //! Sparse table dispatch must retain i32 indices and the complete default.
-use sf_nano_core::{Config, Engine, Instance, Value};
+use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 
 #[test]
 fn repeated_table_edges_preserve_indices_with_stale_high_halves() {
@@ -49,6 +49,36 @@ fn repeated_table_edges_preserve_indices_with_stale_high_halves() {
                     "{targets:?} index={index} upper={upper:x}"
                 );
             }
+        }
+    }
+}
+
+/// The index past the last entry selects the default and keeps its value.
+#[test]
+fn an_index_that_is_read_again_keeps_its_value() {
+    let wasm = wat::parse_str(
+        r#"(module (func (export "run") (param $x i32) (result i32)
+            (block $done
+                (block $b (block $a
+                    (br_table $a $b $done (local.get $x)))
+                    (return (i32.add (local.get $x) (i32.const 1000))))
+                (return (i32.add (local.get $x) (i32.const 2000))))
+            (i32.add (local.get $x) (i32.const 3000))))"#,
+    )
+    .unwrap();
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+        for (x, expected) in [
+            (0, 1000),
+            (1, 2001),
+            (2, 3002),
+            (3, 3003),
+            (77, 3077),
+            (-5, 2995),
+        ] {
+            let result = instance.invoke("run", &[Value::I32(x)]).unwrap();
+            assert_eq!(result.as_slice(), &[Value::I32(expected)], "{tier:?} {x}");
         }
     }
 }
