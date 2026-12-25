@@ -1,3 +1,4 @@
+#![cfg(sf_jit)]
 use sf_nano_core::{Config, Engine, Import, Instance, Module, RuntimeWorld, Tier, Value};
 
 fn guest(extra: &str) -> Vec<u8> {

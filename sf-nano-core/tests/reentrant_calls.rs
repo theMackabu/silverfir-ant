@@ -146,7 +146,7 @@ fn invoke(
 }
 
 fn jit_tiers() -> impl Iterator<Item = &'static Tier> {
-    Tier::ALL.iter().filter(|tier| matches!(tier, Tier::Jit))
+    Tier::ALL.iter().filter(|tier| tier.as_str() == "jit")
 }
 
 fn on_deep_stack(run: impl FnOnce() + Send + 'static) {

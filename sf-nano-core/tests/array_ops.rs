@@ -1,4 +1,6 @@
 //! Regression tests for array GC ops.
+// The interpreter has no GC objects.
+#![cfg(sf_jit)]
 
 use sf_nano_core::{Instance, Value, WasmError};
 

@@ -1,4 +1,5 @@
 //! Locals in registers around ops that call a helper of the runtime.
+#![cfg(all(sf_jit, sf_interp))]
 
 use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 

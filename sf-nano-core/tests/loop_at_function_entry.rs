@@ -1,5 +1,6 @@
 //! A function whose body starts with a loop sets itself up once, not once per
 //! iteration.
+#![cfg(all(sf_jit, sf_interp))]
 
 use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 

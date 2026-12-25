@@ -1,7 +1,7 @@
 //! An operation may put its result in the register of one of its operands. It
 //! must have read every operand by then. Each operation runs in all the forms
 //! that let registers coincide, against one where every operand stays alive.
-#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#![cfg(all(sf_jit, any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 

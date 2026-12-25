@@ -1,4 +1,5 @@
 //! Locals the JIT keeps in callee-saved registers across direct calls.
+#![cfg(all(sf_jit, sf_interp))]
 
 use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 

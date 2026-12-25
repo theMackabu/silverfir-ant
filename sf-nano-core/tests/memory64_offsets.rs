@@ -51,6 +51,7 @@ const SCALAR: &[Access] = &[
     },
 ];
 
+#[cfg(all(sf_jit, any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SIMD: &[Access] = &[
     Access {
         name: "v128.load",
@@ -136,11 +137,11 @@ fn check(accesses: &[Access], tiers: &[Tier]) {
 
 #[test]
 fn scalar_accesses_use_the_whole_offset() {
-    check(SCALAR, &[Tier::Jit, Tier::Interp]);
+    check(SCALAR, Tier::ALL);
 }
 
 // The interpreter has no SIMD.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(sf_jit, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn vector_and_lane_accesses_use_the_whole_offset() {
     check(SIMD, &[Tier::Jit]);
@@ -164,7 +165,7 @@ fn wide_accesses_keep_surrounding_values() {
                         (else (i64.trunc_f64_s (local.get $y)))))))"#,
     )
     .unwrap();
-    for tier in [Tier::Jit, Tier::Interp] {
+    for &tier in Tier::ALL {
         let mut instance = Instance::new(&engine(tier), &wasm, &[]).unwrap();
         let mut run = |go| instance.invoke("run", &[Value::I64(0), Value::I32(go)]);
         assert_eq!(run(0).unwrap(), [Value::I64(9)]);

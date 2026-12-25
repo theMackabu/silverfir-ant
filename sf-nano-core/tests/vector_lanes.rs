@@ -1,5 +1,5 @@
 //! Lane-wise vector operations against their scalar definitions.
-#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#![cfg(all(sf_jit, any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 
