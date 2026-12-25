@@ -185,25 +185,12 @@ impl<'a> X86_64Backend<'a> {
         fallthrough: Option<MachineBlockId>,
     ) -> Result<(), WasmError> {
         let blocks = self.core.mir_blocks()?;
-        // Identity first, before any width lookup: identity edges emit no
-        // moves and their FP args may legitimately carry values (v128)
-        // outside the scalar width tracking. This mirrors `emit_edge`.
+        // Identity edges emit no moves. This mirrors `emit_edge`.
         if !is_identity_edge(blocks, edge.target, &edge.args) {
             let block = blocks
                 .get(edge.target.as_usize())
                 .ok_or_else(|| WasmError::internal("jump edge target block is out of range"))?;
-            let arg_float_widths = edge
-                .args
-                .iter()
-                .map(|arg| match arg {
-                    MachineValue::Reg(reg) if self.core.is_fp_reg(*reg) => {
-                        self.core.fp_reg_width(*reg).map(Some)
-                    }
-                    MachineValue::ReservedReg(_)
-                    | MachineValue::Reg(_)
-                    | MachineValue::Imm64(_) => Ok(None),
-                })
-                .collect::<Result<collections::Vec<_>, _>>()?;
+            let arg_float_widths = self.core.edge_float_widths(&block.params, &edge.args)?;
             emit_parallel_moves::<Self>(self, &block.params, &edge.args, &arg_float_widths)?;
         }
         if fallthrough != Some(edge.target) {

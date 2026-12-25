@@ -1340,26 +1340,19 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
         Ok(())
     }
 
-    fn lower_fp_cycle_break(
+    fn lower_fp_save(
         &mut self,
-        dst: MachineBlockParam,
         src: MachineReg,
-        _float_width: Option<MachineFloatWidth>,
+        width: Option<MachineFloatWidth>,
         scratch_id: u8,
     ) -> Result<(), WasmError> {
         let temp = self.fp_scratch.reg(scratch_id);
-        let dst_fp = self.map_fp_reg(dst.reg)?;
-        let width = dst.ty.float_width().expect("FP param width");
+        let src = self.map_fp_reg(src)?;
         self.core.text.emit_u32(match width {
-            MachineFloatWidth::F32 => enc::fmov_s(temp, dst_fp),
-            MachineFloatWidth::F64 => enc::fmov_d(temp, dst_fp),
+            Some(MachineFloatWidth::F32) => enc::fmov_s(temp, src),
+            Some(MachineFloatWidth::F64) => enc::fmov_d(temp, src),
+            None => enc::orr_16b(temp, src, src),
         });
-        let src_fp = self.map_fp_reg(src)?;
-        self.core.text.emit_u32(match width {
-            MachineFloatWidth::F32 => enc::fmov_s(dst_fp, src_fp),
-            MachineFloatWidth::F64 => enc::fmov_d(dst_fp, src_fp),
-        });
-        self.core.set_fp_reg_width(dst.reg, width)?;
         Ok(())
     }
 

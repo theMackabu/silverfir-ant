@@ -159,6 +159,7 @@ pub(crate) struct FunctionArtifact {
 pub(crate) enum ParallelSource {
     Reg {
         reg: MachineReg,
+        /// `None` for a GP register or a v128.
         float_width: Option<MachineFloatWidth>,
     },
     /// Edge-level cached-local reservation with no real incoming value move.
@@ -169,6 +170,9 @@ pub(crate) enum ParallelSource {
     GpTemp(u8),
     /// FP cycle-break temp. The `u8` is the scratch pool index.
     FpTemp(u8, MachineFloatWidth),
+    /// The same scratch pool, holding a whole v128.
+    #[cfg(sf_has_simd)]
+    VectorTemp(u8),
 }
 
 impl From<u64> for ParallelSource {

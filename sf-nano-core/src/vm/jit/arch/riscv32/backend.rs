@@ -389,26 +389,19 @@ impl<'a> ArchBackend<'a> for Riscv32Backend<'a> {
         Ok(())
     }
 
-    fn lower_fp_cycle_break(
+    fn lower_fp_save(
         &mut self,
-        _dst: MachineBlockParam,
-        _src: MachineReg,
-        _float_width: Option<MachineFloatWidth>,
-        _scratch_id: u8,
+        src: MachineReg,
+        width: Option<MachineFloatWidth>,
+        scratch_id: u8,
     ) -> Result<(), WasmError> {
-        let temp = self.fp_scratch.reg(_scratch_id);
-        let dst_fp = self.map_fp_reg(_dst.reg)?;
-        let width = _dst.ty.float_width().expect("FP param width");
+        let temp = self.fp_scratch.reg(scratch_id);
+        let src = self.map_fp_reg(src)?;
         self.core.text.emit_u32(match width {
-            MachineFloatWidth::F32 => enc::fmv_s(temp, dst_fp),
-            MachineFloatWidth::F64 => enc::fmv_d(temp, dst_fp),
+            Some(MachineFloatWidth::F32) => enc::fmv_s(temp, src),
+            Some(MachineFloatWidth::F64) => enc::fmv_d(temp, src),
+            None => return Err(WasmError::internal("FP register to save has no width")),
         });
-        let src_fp = self.map_fp_reg(_src)?;
-        self.core.text.emit_u32(match width {
-            MachineFloatWidth::F32 => enc::fmv_s(dst_fp, src_fp),
-            MachineFloatWidth::F64 => enc::fmv_d(dst_fp, src_fp),
-        });
-        self.core.set_fp_reg_width(_dst.reg, width)?;
         Ok(())
     }
 

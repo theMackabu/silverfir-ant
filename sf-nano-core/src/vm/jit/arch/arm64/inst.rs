@@ -1029,7 +1029,30 @@ impl<'a> super::backend::Arm64Backend<'a> {
         dst: MachineBlockParam,
         src: ParallelSource,
     ) -> Result<(), WasmError> {
+        #[cfg(sf_has_simd)]
+        if dst.ty == MachineStorageType::V128 {
+            let src_fp = match src {
+                ParallelSource::Reg { reg, .. } => self.map_fp_reg(reg)?,
+                ParallelSource::VectorTemp(id) => self.fp_scratch.reg(id),
+                _ => {
+                    return Err(WasmError::internal(
+                        "arm64 edge move into a v128 needs a v128 source",
+                    ))
+                }
+            };
+            let dst_fp = self.map_fp_reg(dst.reg)?;
+            self.core
+                .text
+                .emit_u32(enc::orr_16b(dst_fp, src_fp, src_fp));
+            return Ok(());
+        }
         match src {
+            #[cfg(sf_has_simd)]
+            ParallelSource::VectorTemp(_) => {
+                return Err(WasmError::internal(
+                    "arm64 edge move from a v128 needs a v128 destination",
+                ));
+            }
             ParallelSource::Reg {
                 reg: src_reg,
                 float_width: src_float_width,

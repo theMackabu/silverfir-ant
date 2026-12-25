@@ -487,6 +487,8 @@ pub(crate) fn emit_parallel_moves<'a, A: ArchBackend<'a>>(
             let free_scratch = match src {
                 ParallelSource::GpTemp(id) => Some((id, false)),
                 ParallelSource::FpTemp(id, _) => Some((id, true)),
+                #[cfg(sf_has_simd)]
+                ParallelSource::VectorTemp(id) => Some((id, true)),
                 _ => None,
             };
             backend.lower_source_move(dst, src)?;
@@ -500,11 +502,7 @@ pub(crate) fn emit_parallel_moves<'a, A: ArchBackend<'a>>(
 
         // Cycle detected — allocate a scratch temp and break the cycle.
         let (dst, src) = pending.remove(0);
-        let ParallelSource::Reg {
-            reg: src_reg,
-            float_width,
-        } = src
-        else {
+        let ParallelSource::Reg { reg: src_reg, .. } = src else {
             if let ParallelSource::ReservedReg(_) = src {
                 continue;
             }
@@ -513,14 +511,27 @@ pub(crate) fn emit_parallel_moves<'a, A: ArchBackend<'a>>(
         };
 
         if dst.ty.is_fp() {
+            // The value to save is the one leaving `dst`. Its width is that of
+            // the moves still reading it, not of the value coming in.
+            let saved_width = pending.iter().find_map(|(_, source)| match *source {
+                ParallelSource::Reg { reg, float_width } if reg == dst.reg => Some(float_width),
+                _ => None,
+            });
+            let saved_width = saved_width
+                .ok_or_else(|| WasmError::internal("FP move cycle has no reader to save for"))?;
             let scratch_id = backend.alloc_fp_scratch();
-            backend.lower_fp_cycle_break(dst, src_reg, float_width, scratch_id)?;
+            backend.lower_fp_save(dst.reg, saved_width, scratch_id)?;
+            backend.lower_source_move(dst, src)?;
+            let saved = match saved_width {
+                Some(width) => ParallelSource::FpTemp(scratch_id, width),
+                #[cfg(sf_has_simd)]
+                None => ParallelSource::VectorTemp(scratch_id),
+                #[cfg(not(sf_has_simd))]
+                None => return Err(WasmError::internal("FP move source has no width")),
+            };
             for (_, source) in pending.iter_mut() {
                 if matches!(*source, ParallelSource::Reg { reg, .. } if reg == dst.reg) {
-                    *source = ParallelSource::FpTemp(
-                        scratch_id,
-                        dst.ty.float_width().expect("FP temp width"),
-                    );
+                    *source = saved;
                 }
             }
         } else {
