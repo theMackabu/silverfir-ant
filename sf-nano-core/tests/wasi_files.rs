@@ -206,8 +206,18 @@ fn with_descriptor(test: &str, to: i32, path: &str) -> bool {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, "1")
-        .output()
-        .unwrap();
+        .output();
+    // An emulator for one process does not run what that process starts, unless
+    // the system hands it programs of the other architecture (binfmt_misc).
+    const ENOEXEC: i32 = 8;
+    if output
+        .as_ref()
+        .is_err_and(|error| error.raw_os_error() == Some(ENOEXEC))
+    {
+        println!("{test} not checked: this system cannot start the test program again");
+        return false;
+    }
+    let output = output.unwrap();
     assert_eq!(output.status.code(), Some(CHECKED), "{output:?}");
     false
 }
