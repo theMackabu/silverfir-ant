@@ -23,6 +23,7 @@ use tracked_alloc::string::String;
 
 use crate::collections::{vec, Vec};
 use crate::config::Config;
+use crate::constants::MAX_TABLE_ELEMENTS;
 use crate::error::WasmError;
 use crate::module::entities::{Data, Element, ElementInit, GlobalDef, MemoryDef, TableDef, TagDef};
 use crate::module::type_context::{concrete_type_matches_cross_context, TypeContext};
@@ -30,7 +31,7 @@ use crate::module::Module;
 use crate::utils::limits::{Limitable, Limits};
 use crate::value_type::{AbstractHeapType, HeapType, RefType, ValueType};
 use crate::vm::engine::Engine;
-use crate::vm::entities::{Caller, GlobalInst, MemInst, TableInst};
+use crate::vm::entities::{table_elements, Caller, GlobalInst, MemInst, TableInst};
 use crate::vm::imports::{Import, ImportValue, ImportedFunction, ImportedGlobal};
 use crate::vm::link::{
     ref_type_matches, FuncEntry, InstanceBackref, InstanceId, InstanceLease, InstanceToken,
@@ -1548,7 +1549,7 @@ impl InterpInstance {
                     );
                     TableEntries::Shared(inst)
                 }
-                (None, false) => TableEntries::Private(vec![init_slot; limits.min() as usize]),
+                (None, false) => TableEntries::Private(table_elements(limits.min(), init_slot)?),
             };
             tables.push(TableState {
                 entries,
@@ -4377,14 +4378,14 @@ impl InterpInstance {
                     .get(tidx)
                     .ok_or(WasmError::trap("out of bounds table access"))?;
                 let cur = t.entries.len() as u64;
-                let (delta, fail, cap) = if t.is64 {
-                    (opb!(ins), u64::MAX, usize::MAX as u64)
+                let (delta, fail) = if t.is64 {
+                    (opb!(ins), u64::MAX)
                 } else {
-                    (opb!(ins) as u32 as u64, u32::MAX as u64, u32::MAX as u64)
+                    (opb!(ins) as u32 as u64, u32::MAX as u64)
                 };
                 let new_len = cur
                     .checked_add(delta)
-                    .filter(|&n| n <= t.max && n <= cap && n <= usize::MAX as u64);
+                    .filter(|&n| n <= t.max && n <= MAX_TABLE_ELEMENTS as u64);
                 if delta == 0 {
                     frame[dst] = cur;
                 } else if let Some(new_len) = new_len {

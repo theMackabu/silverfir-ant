@@ -1,3 +1,4 @@
+use crate::constants::MAX_TABLE_ELEMENTS;
 use crate::value_type::ValueType;
 use crate::vm::entities::{GlobalInst, MemInst, TableInst};
 use crate::vm::imports::{ImportValue, ImportedGlobal, ImportedGlobalState, ImportedTableState};
@@ -125,7 +126,7 @@ impl Import {
             *entries.get_mut(i)? = RawRef::new(slot);
         } else {
             let size = entries.len().checked_add(count)?;
-            if size > t.limits.effective_max().min(u32::MAX as usize) {
+            if size > t.limits.effective_max().min(MAX_TABLE_ELEMENTS) {
                 return None;
             }
             entries.try_reserve(count).ok()?;
