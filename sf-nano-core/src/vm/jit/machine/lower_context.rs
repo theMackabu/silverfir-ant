@@ -1018,7 +1018,7 @@ impl<'a> BlockLowerContext<'a> {
                 WasmError::internal("cached local binding missing after assignment")
             });
         }
-        if self.remaining_use_count(value) != 1 {
+        if self.remaining_use_count(value) != 1 || self.shares_its_register(value) {
             return Ok(None);
         }
         let Some((reg, hi_reg)) = self.try_value_regs(value) else {
