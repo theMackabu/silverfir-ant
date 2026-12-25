@@ -32,3 +32,31 @@ fn float_locals_survive_table_accesses() {
         }
     }
 }
+
+/// A value read from a float parameter stays in the register the parameter
+/// arrived in, also when a table access splits the block in between.
+#[test]
+fn a_float_parameter_read_before_a_table_access_keeps_its_type() {
+    let source = r#"(module (table 2 funcref) (elem declare func $leaf) (func $leaf)
+        (func $f (param f32 f64 f64 i64 i64 i32 f32 i64) (result f64)
+            (local.get 1)
+            (table.set (i32.const 0) (ref.func $leaf))
+            (if (param f64) (result f64) (i32.eqz (local.get 5))
+                (then (f64.add (local.get 2)))
+                (else)))
+        (func (export "f") (param f64 i32) (result f64)
+            (call $f (f32.const 1) (local.get 0) (f64.const 0.25) (i64.const 2) (i64.const 3)
+                (local.get 1) (f32.const 4) (i64.const 5))))"#;
+    let wasm = wat::parse_str(source).unwrap();
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+        let mut call = |x, go| {
+            instance
+                .invoke("f", &[Value::F64(x), Value::I32(go)])
+                .unwrap()
+        };
+        assert_eq!(call(1.5, 1), [Value::F64(1.5)], "{tier:?}");
+        assert_eq!(call(1.5, 0), [Value::F64(1.75)], "{tier:?}");
+    }
+}

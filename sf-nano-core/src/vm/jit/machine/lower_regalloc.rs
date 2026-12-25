@@ -709,7 +709,17 @@ impl<'a> BlockLowerContext<'a> {
             .ok()
             .and_then(|index| self.linear_value_storage_type(index))
             .or_else(|| self.cached_cell_storage_type_for_reg(reg))
+            .or_else(|| self.parameter_value_storage_type(reg))
             .unwrap_or(MachineStorageType::GpWord)
+    }
+
+    /// The type of a value that still lives in the register its parameter
+    /// arrived in. Once the parameter is stored to the frame, only the value
+    /// knows what the register holds.
+    fn parameter_value_storage_type(&self, reg: MachineReg) -> Option<MachineStorageType> {
+        self.values_iter()
+            .find(|entry| entry.reg == reg && entry.hi_reg.is_none())
+            .map(|entry| lir_value_storage_type(self.program(), entry.value))
     }
 
     /// Reserve a specific GP dynamic lane for structured lowering-internal
