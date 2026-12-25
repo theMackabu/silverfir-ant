@@ -14,10 +14,11 @@ use crate::vm::jit::arch;
 use crate::vm::jit::arch::common::text_emitter::TextEmitter;
 use crate::vm::jit::arch::common::types::{DirectCallPatch, FunctionArtifact, LocalPtrPatch};
 use crate::vm::jit::entities::ModuleInst;
+use crate::vm::jit::machine::machine_ir::MachineModuleAbi;
 use crate::vm::jit::runtime::host_stack::HostStackRatio;
 use tracked_alloc::phase_span_with_function;
 
-use super::{full_optimization_for_bytecode_size, CompileInputs, CompileState, DecodedBudget};
+use super::{CompileInputs, CompileState, DecodedBudget};
 
 /// Bytecode that takes about as long to compile as several thread starts.
 /// Below this much per thread, another thread costs more than it saves.
@@ -89,17 +90,16 @@ impl CompilePool {
         if cfg!(target_pointer_width = "32") || !module.config().get_parallel_compilation() {
             return None;
         }
-        let budget = module.config().get_compiler_ram_budget_bytes();
+        // A bounded budget keeps the low-memory path strictly streaming; here
+        // all emitted text is retained until it is linked.
+        if module.config().get_compiler_ram_budget_bytes() != u32::MAX {
+            return None;
+        }
         let mut bodies = collections::Vec::new();
         for (func_idx, function) in module.functions.iter().enumerate() {
             let Some(spec) = function.spec() else {
                 continue;
             };
-            // A bounded budget keeps the low-memory path strictly streaming;
-            // here all emitted text is retained until it is linked.
-            if !full_optimization_for_bytecode_size(budget, spec.code().len()) {
-                return None;
-            }
             bodies.push((spec.code().len(), func_idx as u32));
         }
         let total_bytes: usize = bodies.iter().map(|(len, _)| len).sum();
@@ -167,11 +167,12 @@ impl CompilePool {
         Ok((results, states))
     }
 
-    /// Compile every local function. Adds the ABIs, constants and counts to
-    /// `module` and returns the unlinked code by function index.
+    /// Compile every local function. Adds the ABIs to `module_abi`, constants
+    /// and counts to `module`, and returns the unlinked code by function index.
     pub(super) fn compile(
         &self,
         inputs: &CompileInputs<'_>,
+        module_abi: &mut MachineModuleAbi,
         module: &mut CompileState,
     ) -> Result<collections::Vec<Option<FunctionArtifact>>, WasmError> {
         let (summaries, _) = self.run(
@@ -182,38 +183,34 @@ impl CompilePool {
             },
         )?;
         let mut decoded = collections::Vec::new();
-        decoded.resize_with(module.view.abi.functions.len(), Mutex::default);
+        decoded.resize_with(module_abi.functions.len(), Mutex::default);
         for (func_idx, (abi, semantic)) in summaries {
-            module.view.abi.functions[func_idx] = abi;
+            module_abi.functions[func_idx] = abi;
             decoded[func_idx] = Mutex::new(semantic);
         }
 
-        let (functions, threads) = self.run(
-            || CompileState::new(inputs.backend, module.view.abi.clone()),
-            |state, func_idx| {
-                // Only the thread that took this function touches its slot.
-                let decoded = decoded[func_idx]
-                    .lock()
-                    .map_or(None, |mut slot| slot.take());
-                let (machine, abi) = inputs.lower(func_idx, decoded, state)?;
-                let _phase = phase_span_with_function("arch_lower_func", Some(func_idx as u32));
-                let artifact = arch::dispatch_compile_function(&state.view, &machine)?;
-                Ok((OwnedFunctionArtifact::from_artifact(artifact), abi))
-            },
-        )?;
+        let callees = &*module_abi;
+        let (functions, threads) = self.run(CompileState::new, |state, func_idx| {
+            // Only the thread that took this function touches its slot.
+            let decoded = decoded[func_idx]
+                .lock()
+                .map_or(None, |mut slot| slot.take());
+            let (machine, abi) = inputs.lower(func_idx, decoded, &callees.functions, state)?;
+            let _phase = phase_span_with_function("arch_lower_func", Some(func_idx as u32));
+            let view = inputs.emit_view(callees, &abi, state);
+            let artifact = arch::dispatch_compile_function(&view, &machine)?;
+            Ok((OwnedFunctionArtifact::from_artifact(artifact), abi))
+        })?;
         for thread in threads {
             // Emitted code points at these constants. Moving their boxes into
             // the module keeps the addresses.
-            module
-                .view
-                .aligned_consts
-                .extend(thread.view.aligned_consts);
+            module.aligned_consts.extend(thread.aligned_consts);
             module.counts += thread.counts;
         }
         let mut artifacts = collections::Vec::new();
-        artifacts.resize_with(module.view.abi.functions.len(), || None);
+        artifacts.resize_with(module_abi.functions.len(), || None);
         for (func_idx, (artifact, abi)) in functions {
-            module.view.abi.functions[func_idx] = abi;
+            module_abi.functions[func_idx] = abi;
             artifacts[func_idx] = Some(artifact.into_artifact());
         }
         Ok(artifacts)

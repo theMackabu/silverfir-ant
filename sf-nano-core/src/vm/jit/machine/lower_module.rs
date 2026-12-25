@@ -157,6 +157,7 @@ pub(crate) fn lower_module_with_table_dispatch_modes(
             &mut function,
             input.backend,
             &max_regfile,
+            &function_abis[function_id],
             &function_abis,
             &is_local_func,
             table_dispatch_modes,
@@ -196,7 +197,7 @@ pub(crate) fn lower_module_with_table_dispatch_modes(
 pub(crate) fn lower_single_function_with_table_dispatch_modes(
     backend: BackendConfig,
     function: LowerFunctionInput,
-    runtime: &mut [MachineFunctionAbi],
+    runtime: &[MachineFunctionAbi],
     is_local_func: &[bool],
     table_dispatch_modes: &[TableDispatchMode],
     self_absolute_range: SelfAbsoluteFunctionRange,
@@ -209,17 +210,13 @@ pub(crate) fn lower_single_function_with_table_dispatch_modes(
     let abi = {
         let borrowed = function.borrowed();
         validate_program(borrowed.ssa)?;
-        let abi = lower_function_runtime(borrowed, backend)?;
-        let runtime_slot = runtime
-            .get_mut(borrowed.id.0 as usize)
-            .ok_or_else(|| WasmError::internal("runtime metadata slot is out of range"))?;
-        *runtime_slot = abi.clone();
-        abi
+        lower_function_runtime(borrowed, backend)?
     };
     let machine = lower_function(
         &mut function,
         backend,
         &max_regfile,
+        &abi,
         runtime,
         is_local_func,
         table_dispatch_modes,
@@ -402,6 +399,7 @@ fn lower_function(
     input: &mut LowerFunctionInput,
     config: BackendConfig,
     regfile: &MachineRegFile,
+    current_abi: &MachineFunctionAbi,
     runtime: &[MachineFunctionAbi],
     is_local_func: &[bool],
     table_dispatch_modes: &[TableDispatchMode],
@@ -432,9 +430,6 @@ fn lower_function(
         &Gp64Lowering
     };
     let explicit_cache = CachedCells::collect(&input.ssa)?;
-    let current_abi = runtime
-        .get(input.id.0 as usize)
-        .ok_or_else(|| WasmError::internal("runtime metadata missing for current function"))?;
     // The machine owns the physical lane layout again; the plan hands it only the
     // context-free preference (per local slot) + the per-entry requirement rows.
     let entry_cache_params = compute_block_entry_cache_params(
@@ -536,11 +531,7 @@ fn lower_function(
             // Entry block: set the non-param locals that may be read before
             // being written to their defaults. The caller does not touch the
             // callee's frame; each function does this for its own locals.
-            let init_locals = runtime
-                .get(input.id.0 as usize)
-                .map(|abi| abi.init_locals.clone())
-                .unwrap_or_default();
-            lower.emit_init_locals(&init_locals)?;
+            lower.emit_init_locals(&current_abi.init_locals)?;
         }
         let handler = match &block.terminator {
             SsaTerminator::OnThrow { handler, .. } => Some(MachineBlockId(handler.target.0)),

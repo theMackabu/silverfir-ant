@@ -211,35 +211,18 @@ fn frame_return_results(frame: FrameLayoutPlan, slots: u16) -> Option<MachineFra
     (slots > 0).then(|| frame_span_region(frame.return_results(slots)))
 }
 
+/// What emitting one function reads of its module.
 #[derive(Debug)]
-struct StreamingCompiledModule {
+struct EmitView<'a> {
     backend: BackendConfig,
-    abi: MachineModuleAbi,
-    aligned_consts: collections::Vec<AlignedConstData>,
+    abi: &'a MachineModuleAbi,
+    /// The final ABI of the function itself. The module may have only what its
+    /// callers need to know.
+    function: &'a MachineFunctionAbi,
+    aligned_consts: &'a [AlignedConstData],
 }
 
-impl StreamingCompiledModule {
-    fn new(backend: BackendConfig, abi: MachineModuleAbi) -> Self {
-        Self {
-            backend,
-            abi,
-            aligned_consts: collections::Vec::new(),
-        }
-    }
-
-    fn sync_consts(&mut self, const_pool: &ConstPoolBuilder) -> Result<(), WasmError> {
-        for record in &const_pool.records()[self.aligned_consts.len()..] {
-            self.aligned_consts.push(AlignedConstData::new(record)?);
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> CompiledNativeModule {
-        CompiledNativeModule::from_streamed(self.backend, self.abi, self.aligned_consts)
-    }
-}
-
-impl CodegenModuleView for StreamingCompiledModule {
+impl CodegenModuleView for EmitView<'_> {
     fn backend(&self) -> BackendConfig {
         self.backend
     }
@@ -250,6 +233,9 @@ impl CodegenModuleView for StreamingCompiledModule {
     }
 
     fn runtime_for(&self, id: MachineFuncId) -> Option<&MachineFunctionAbi> {
+        if id == self.function.id {
+            return Some(self.function);
+        }
         self.abi.functions.get(id.0 as usize)
     }
 
@@ -397,18 +383,25 @@ impl DecodedBudget {
 
 /// What one thread carries from each function it compiles to the next.
 struct CompileState {
-    view: StreamingCompiledModule,
+    aligned_consts: collections::Vec<AlignedConstData>,
     const_pool: ConstPoolBuilder,
     counts: CompileCounts,
 }
 
 impl CompileState {
-    fn new(backend: BackendConfig, abi: MachineModuleAbi) -> Self {
+    fn new() -> Self {
         Self {
-            view: StreamingCompiledModule::new(backend, abi),
+            aligned_consts: collections::Vec::new(),
             const_pool: ConstPoolBuilder::new(),
             counts: CompileCounts::default(),
         }
+    }
+
+    fn sync_consts(&mut self) -> Result<(), WasmError> {
+        for record in &self.const_pool.records()[self.aligned_consts.len()..] {
+            self.aligned_consts.push(AlignedConstData::new(record)?);
+        }
+        Ok(())
     }
 }
 
@@ -458,11 +451,27 @@ impl CompileInputs<'_> {
         Ok((semantic, abi))
     }
 
-    /// Compile one function down to MachineIR, ready for emission.
+    fn emit_view<'a>(
+        &self,
+        abi: &'a MachineModuleAbi,
+        function: &'a MachineFunctionAbi,
+        state: &'a CompileState,
+    ) -> EmitView<'a> {
+        EmitView {
+            backend: self.backend,
+            abi,
+            function,
+            aligned_consts: &state.aligned_consts,
+        }
+    }
+
+    /// Compile one function down to MachineIR, ready for emission. `callees`
+    /// has the ABI of every function.
     fn lower(
         &self,
         func_idx: usize,
         decoded: Option<SemanticProgram>,
+        callees: &[MachineFunctionAbi],
         state: &mut CompileState,
     ) -> Result<(MachineFunction, MachineFunctionAbi), WasmError> {
         let phase = phase_span_with_function("sem_decode", Some(func_idx as u32));
@@ -494,7 +503,7 @@ impl CompileInputs<'_> {
                 ssa: prepared.ssa,
                 result_count,
             },
-            &mut state.view.abi.functions,
+            callees,
             self.is_local_func,
             self.table_dispatch_modes,
             self.self_absolute_range,
@@ -517,7 +526,7 @@ impl CompileInputs<'_> {
             ssa_ops,
             mir_ops: mir_ops.sum(),
         };
-        state.view.sync_consts(&state.const_pool)?;
+        state.sync_consts()?;
         Ok((machine, abi))
     }
 }
@@ -555,7 +564,8 @@ fn compile_streaming(
         #[cfg(sf_has_guard_pages)]
         use_stack_guard_pages: backend.gp_unit_bytes == 8,
     };
-    let mut state = CompileState::new(backend, blank_module_abi(module));
+    let mut abi = blank_module_abi(module);
+    let mut state = CompileState::new();
 
     let arch_lower_phase = phase_span("arch_lower");
 
@@ -564,10 +574,10 @@ fn compile_streaming(
     let mut precompiled: collections::Vec<Option<FunctionArtifact>> = collections::Vec::new();
     #[cfg(sf_has_std)]
     if let Some(pool) = parallel::CompilePool::for_module(module) {
-        precompiled = pool.compile(&inputs, &mut state)?;
+        precompiled = pool.compile(&inputs, &mut abi, &mut state)?;
     }
     let mut decoded = if precompiled.is_empty() {
-        build_static_summaries(module, &inputs, &mut state.view.abi)?
+        build_static_summaries(module, &inputs, &mut abi)?
     } else {
         DecodedFunctions::new()
     };
@@ -590,7 +600,7 @@ fn compile_streaming(
         } else if template_requested {
             let template_phase = phase_span_with_function("template_jit", Some(func_idx as u32));
             match template::compile_function_into_buffer(
-                &state.view,
+                &inputs.emit_view(&abi, &abi.functions[func_idx], &state),
                 spec,
                 func_id,
                 &mut linker.executable,
@@ -609,20 +619,24 @@ fn compile_streaming(
                 Err(err) => return Err(err),
             }
         } else {
-            let (machine, _abi) = inputs.lower(func_idx, decoded.remove(&func_idx), &mut state)?;
+            let decoded = decoded.remove(&func_idx);
+            let (machine, function_abi) =
+                inputs.lower(func_idx, decoded, &abi.functions, &mut state)?;
             let _phase = phase_span_with_function("arch_lower_func", Some(func_idx as u32));
-            arch::dispatch_compile_function_into_buffer(
-                &state.view,
+            let artifact = arch::dispatch_compile_function_into_buffer(
+                &inputs.emit_view(&abi, &function_abi, &state),
                 &machine,
                 &mut linker.executable,
-            )?
+            )?;
+            abi.functions[func_idx] = function_abi;
+            artifact
         };
 
         linker.link(func_idx, start, artifact)?;
     }
-    let mut linked = linker.finish(backend, &state.view.abi)?;
+    let mut linked = linker.finish(backend, &abi)?;
     if let Some(fingerprint) = cache_fingerprint.filter(|_| module.config().get_code_cache()) {
-        let image = cache::export(&mut linked, &state.view.abi, fingerprint);
+        let image = cache::export(&mut linked, &abi, fingerprint);
         *module.code_cache_image.borrow_mut() = Some(image);
     }
     drop(arch_lower_phase);
@@ -635,7 +649,8 @@ fn compile_streaming(
         state.counts.mir_ops,
         linked.function_bytes(),
     );
-    linked.install(module, state.view.finish())
+    let compiled = CompiledNativeModule::from_streamed(backend, abi, state.aligned_consts);
+    linked.install(module, compiled)
 }
 
 pub(crate) fn ensure_module_compiled(store: &JitInstance) -> Result<(), WasmError> {

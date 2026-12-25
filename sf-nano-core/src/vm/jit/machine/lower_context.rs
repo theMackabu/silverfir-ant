@@ -553,6 +553,9 @@ impl<'a> BlockLowerContext<'a> {
         &self,
         func: MachineFuncId,
     ) -> Result<&MachineFunctionAbi, WasmError> {
+        if func == self.current_abi.id {
+            return Ok(self.current_abi);
+        }
         self.all_runtime
             .get(func.0 as usize)
             .ok_or_else(|| WasmError::internal("machine runtime metadata missing for callee"))
