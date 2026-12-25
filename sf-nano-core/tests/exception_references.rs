@@ -76,3 +76,29 @@ fn throwing_it_again_keeps_the_payload() {
         thrown(),
     );
 }
+
+/// The payload is gone from the operand stack when `throw_ref` runs. The JIT
+/// does not catch the exception in the same function yet, but it must not
+/// catch it with other values in place of the payload.
+#[test]
+fn throwing_it_again_never_catches_a_wrong_payload() {
+    let source = module(
+        "(i32.const 1000)
+         (block $again (result i32 f64)
+            (i32.const 55) (f64.const 1.5)
+            (try_table (catch $e $again) (throw_ref (local.get $exn)))
+            unreachable)
+         drop
+         i32.add",
+    );
+    let caught = Outcome::Returned(vec![Value::I32(1007)]);
+    let thrown = Outcome::Threw(vec![Value::I32(7), Value::F64(8.5)]);
+    for &tier in Tier::ALL {
+        let outcome = run(tier, &source, &[Value::I32(7)]);
+        assert!(
+            outcome == caught || outcome == thrown,
+            "{tier:?}: {outcome:?}"
+        );
+    }
+    assert_eq!(run(Tier::Interp, &source, &[Value::I32(7)]), caught);
+}

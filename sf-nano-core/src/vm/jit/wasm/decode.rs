@@ -1837,7 +1837,15 @@ impl<'a> DecodeContext<'a> {
                 self.handle_throw(*tag_idx);
             }
             OP(THROW_REF) => {
-                let exn_tag = self.exn_tag_stack.last().copied().flatten();
+                // A catch in this function takes the payload from the operand
+                // stack, where nothing says it still is. Without a payload
+                // there is nothing to take.
+                let exn_tag = self
+                    .exn_tag_stack
+                    .last()
+                    .copied()
+                    .flatten()
+                    .filter(|&tag| self.compile.resolve_tag_type(tag).0 == 0);
                 if let Some(tag_idx) = exn_tag {
                     if let Some(mut resolved) = self.match_throw_to_catch(tag_idx) {
                         if resolved.forwards_exn {
