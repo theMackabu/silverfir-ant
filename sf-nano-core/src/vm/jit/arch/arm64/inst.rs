@@ -3349,18 +3349,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
             let phys = *guard;
             (phys, Some(guard))
         };
-        // result = |lhs|
-        self.core.text.emit_u32(match width {
-            MachineFloatWidth::F32 => enc::fabs_s(result_fp, *lhs_fp),
-            MachineFloatWidth::F64 => enc::fabs_d(result_fp, *lhs_fp),
-        });
-        // neg = -|lhs|
-        let neg_fp = *self.fp_scratch.scoped_alloc();
-        self.core.text.emit_u32(match width {
-            MachineFloatWidth::F32 => enc::fneg_s(neg_fp, result_fp),
-            MachineFloatWidth::F64 => enc::fneg_d(neg_fp, result_fp),
-        });
-        // Test rhs sign bit via GP scratch.
+        // Test the sign of rhs first: rhs may be in the result register.
         let rhs_gp = prepare_gp(
             self.core.compiled.backend(),
             &self.core.fp_reg_widths,
@@ -3379,6 +3368,17 @@ impl<'a> super::backend::Arm64Backend<'a> {
             .text
             .emit_u32(enc::lsrv_64(shift_reg, *rhs_gp, shift_reg));
         self.core.text.emit_u32(enc::cmp_imm_64(shift_reg, 0));
+        // result = |lhs|
+        self.core.text.emit_u32(match width {
+            MachineFloatWidth::F32 => enc::fabs_s(result_fp, *lhs_fp),
+            MachineFloatWidth::F64 => enc::fabs_d(result_fp, *lhs_fp),
+        });
+        // neg = -|lhs|
+        let neg_fp = *self.fp_scratch.scoped_alloc();
+        self.core.text.emit_u32(match width {
+            MachineFloatWidth::F32 => enc::fneg_s(neg_fp, result_fp),
+            MachineFloatWidth::F64 => enc::fneg_d(neg_fp, result_fp),
+        });
         self.core.text.emit_u32(match width {
             MachineFloatWidth::F32 => enc::fcsel_s(result_fp, neg_fp, result_fp, enc::Cond::Ne),
             MachineFloatWidth::F64 => enc::fcsel_d(result_fp, neg_fp, result_fp, enc::Cond::Ne),
