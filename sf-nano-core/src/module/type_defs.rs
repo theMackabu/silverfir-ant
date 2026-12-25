@@ -143,6 +143,18 @@ pub(crate) enum CompositeType {
     Array(ArrayType),
 }
 
+impl CompositeType {
+    /// Whether an object of this type can be made without giving its values.
+    pub(crate) fn is_defaultable(&self) -> bool {
+        let has_default = |field: &FieldType| field.storage.to_valtype().is_defaultable();
+        match self {
+            Self::Func(_) => false,
+            Self::Struct(struct_type) => struct_type.fields.iter().all(has_default),
+            Self::Array(array_type) => has_default(&array_type.element),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionType {
     params: collections::Vec<ValueType>,

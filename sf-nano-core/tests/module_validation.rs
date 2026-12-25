@@ -109,6 +109,55 @@ fn array_fill_takes_the_value_before_the_count() {
     }
 }
 
+/// Whether the module with these fields is valid.
+fn is_valid(fields: &str) -> bool {
+    let bytes = wat::parse_str(format!("(module {fields})")).expect("encodable fixture");
+    Module::new("fields", &bytes).is_ok()
+}
+
+#[test]
+fn call_indirect_needs_a_table_of_functions() {
+    for op in ["call_indirect", "return_call_indirect"] {
+        let through = |table: &str| {
+            is_valid(&format!(
+                "(type $f (func)) (type $s (struct)) (type $a (array i32))
+                 (table 1 {table}) (func ({op} (type $f) (i32.const 0)))"
+            ))
+        };
+        assert!(through("funcref"));
+        assert!(through("(ref null $f)"));
+        assert!(through("nullfuncref"));
+        for table in ["(ref null $s)", "(ref null $a)", "externref", "anyref"] {
+            assert!(!through(table), "{op} {table}");
+        }
+    }
+}
+
+#[test]
+fn only_types_with_defaults_can_be_made_from_defaults() {
+    for (types, defaults) in [
+        (
+            "(type $s (struct (field i32 i8 f64 anyref))) (type $a (array funcref))",
+            true,
+        ),
+        ("(type $s (struct)) (type $a (array i16))", true),
+        (
+            "(type $s (struct (field i32 (ref any)))) (type $a (array (ref func)))",
+            false,
+        ),
+    ] {
+        for (ty, make) in [
+            ("$s", "(struct.new_default $s)"),
+            ("$a", "(array.new_default $a (i32.const 1))"),
+        ] {
+            let body = format!("{types} (func (drop {make}))");
+            let global = format!("{types} (global (ref {ty}) {make})");
+            assert_eq!(is_valid(&body), defaults, "{body}");
+            assert_eq!(is_valid(&global), defaults, "{global}");
+        }
+    }
+}
+
 #[test]
 fn reference_equality_accepts_gc_types_and_polymorphic_stack() {
     for wat in [
