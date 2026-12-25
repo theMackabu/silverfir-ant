@@ -1,6 +1,7 @@
 //! Compiled code indexes memory with an i32 as a full register, so every i32
 //! operation has to clear the upper half of its result, whatever its inputs
 //! hold there. A slot callback sees the raw 64 bits.
+#![cfg(sf_jit)]
 use sf_nano_core::value_type::ValueType;
 use sf_nano_core::{Config, Engine, FunctionType, Import, Instance, Tier};
 use std::{cell::RefCell, rc::Rc};

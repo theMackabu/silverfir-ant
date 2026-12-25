@@ -3,6 +3,8 @@
 //! The old preserved-helper ABI packed struct fields into a fixed 3-slot
 //! inline payload. Wider structs now materialize fields into a stack payload
 //! area and pass a pointer + count, mirroring `array.new_fixed`.
+// The interpreter has no GC objects.
+#![cfg(sf_jit)]
 
 use sf_nano_core::{Instance, Value};
 

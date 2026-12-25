@@ -1,9 +1,13 @@
 //! Functions over the compiler RAM budget take the template compiler. Their
 //! callers cannot tell, so they are called like any other function.
-#![cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64"
+#![cfg(all(
+    sf_jit,
+    sf_interp,
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
 ))]
 
 use sf_nano_core::{Config, Engine, Import, Instance, Module, RuntimeWorld, Tier, Value};

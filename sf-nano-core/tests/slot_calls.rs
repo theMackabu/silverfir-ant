@@ -118,7 +118,7 @@ fn guest(tier: Tier) -> Guest {
 }
 
 fn jit_tiers() -> impl Iterator<Item = &'static Tier> {
-    Tier::ALL.iter().filter(|tier| matches!(tier, Tier::Jit))
+    Tier::ALL.iter().filter(|tier| tier.as_str() == "jit")
 }
 
 #[test]

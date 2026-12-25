@@ -1,4 +1,5 @@
 //! Ops that need registers of their own while locals fill all the others.
+#![cfg(all(sf_jit, sf_interp))]
 
 use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 

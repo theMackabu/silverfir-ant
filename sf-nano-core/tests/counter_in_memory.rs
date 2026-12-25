@@ -31,6 +31,7 @@ fn a_local_assigned_between_its_read_and_the_sum_does_not_change_the_stored_valu
 }
 
 #[cfg(target_pointer_width = "64")]
+#[cfg(sf_jit)]
 #[test]
 fn a_vector_lane_store_changes_the_stored_value() {
     let func = r#"(func (export "run") (param $r i32) (param $s i32) (result i32) (local $v i32)
