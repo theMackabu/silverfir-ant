@@ -1775,6 +1775,22 @@ impl<'a> Arm64Backend<'a> {
         Ok(())
     }
 
+    /// `dst = pick_rhs ? rhs : lhs`, bit by bit. `dst` may be either input, so
+    /// `rhs` is read before `dst` is written.
+    fn emit_pick_lanes(
+        &mut self,
+        dst: Arm64FpReg,
+        lhs: Arm64FpReg,
+        rhs: Arm64FpReg,
+        pick_rhs: Arm64FpReg,
+    ) {
+        let from_rhs = self.fp_scratch.scoped_alloc().detach();
+        let text = &mut self.core.text;
+        text.emit_u32(enc::and_16b(*from_rhs, rhs, pick_rhs));
+        text.emit_u32(enc::bic_16b(dst, lhs, pick_rhs));
+        text.emit_u32(enc::orr_16b(dst, dst, *from_rhs));
+    }
+
     fn lower_f32x4_pseudo_minmax(
         &mut self,
         dst_fp: Arm64FpReg,
@@ -1783,22 +1799,13 @@ impl<'a> Arm64Backend<'a> {
         is_max: bool,
     ) {
         let pick_rhs = self.fp_scratch.scoped_alloc().detach();
-        let merge = self.fp_scratch.scoped_alloc().detach();
         let cmp = if is_max {
             enc::fcmgt_4s(*pick_rhs, rhs_fp, lhs_fp)
         } else {
             enc::fcmgt_4s(*pick_rhs, lhs_fp, rhs_fp)
         };
         self.core.text.emit_u32(cmp);
-        self.core
-            .text
-            .emit_u32(enc::bic_16b(dst_fp, lhs_fp, *pick_rhs));
-        self.core
-            .text
-            .emit_u32(enc::and_16b(*merge, rhs_fp, *pick_rhs));
-        self.core
-            .text
-            .emit_u32(enc::orr_16b(dst_fp, dst_fp, *merge));
+        self.emit_pick_lanes(dst_fp, lhs_fp, rhs_fp, *pick_rhs);
     }
 
     fn lower_f64x2_pseudo_minmax(
@@ -1809,22 +1816,13 @@ impl<'a> Arm64Backend<'a> {
         is_max: bool,
     ) {
         let pick_rhs = self.fp_scratch.scoped_alloc().detach();
-        let merge = self.fp_scratch.scoped_alloc().detach();
         let cmp = if is_max {
             enc::fcmgt_2d(*pick_rhs, rhs_fp, lhs_fp)
         } else {
             enc::fcmgt_2d(*pick_rhs, lhs_fp, rhs_fp)
         };
         self.core.text.emit_u32(cmp);
-        self.core
-            .text
-            .emit_u32(enc::bic_16b(dst_fp, lhs_fp, *pick_rhs));
-        self.core
-            .text
-            .emit_u32(enc::and_16b(*merge, rhs_fp, *pick_rhs));
-        self.core
-            .text
-            .emit_u32(enc::orr_16b(dst_fp, dst_fp, *merge));
+        self.emit_pick_lanes(dst_fp, lhs_fp, rhs_fp, *pick_rhs);
     }
 
     fn lower_simd_extract_lane_native(

@@ -2141,7 +2141,6 @@ impl<'a> X86_64Backend<'a> {
                 rhs_fp,
                 FloatCompareLaneWidth::F32,
                 false,
-                true,
             ),
             OpcodeFD::F32X4_MAX => self.lower_simd_float_minmax_scalar(
                 dst_fp,
@@ -2149,23 +2148,20 @@ impl<'a> X86_64Backend<'a> {
                 rhs_fp,
                 FloatCompareLaneWidth::F32,
                 true,
-                true,
             ),
-            OpcodeFD::F32X4_PMIN => self.lower_simd_float_minmax_scalar(
+            OpcodeFD::F32X4_PMIN => self.lower_simd_pseudo_minmax(
                 dst_fp,
                 lhs_fp,
                 rhs_fp,
                 FloatCompareLaneWidth::F32,
                 false,
-                false,
             ),
-            OpcodeFD::F32X4_PMAX => self.lower_simd_float_minmax_scalar(
+            OpcodeFD::F32X4_PMAX => self.lower_simd_pseudo_minmax(
                 dst_fp,
                 lhs_fp,
                 rhs_fp,
                 FloatCompareLaneWidth::F32,
                 true,
-                false,
             ),
             OpcodeFD::F32X4_EQ => self.lower_simd_float_compare_scalar(
                 dst_fp,
@@ -2242,7 +2238,6 @@ impl<'a> X86_64Backend<'a> {
                 rhs_fp,
                 FloatCompareLaneWidth::F64,
                 false,
-                true,
             ),
             OpcodeFD::F64X2_MAX => self.lower_simd_float_minmax_scalar(
                 dst_fp,
@@ -2250,23 +2245,20 @@ impl<'a> X86_64Backend<'a> {
                 rhs_fp,
                 FloatCompareLaneWidth::F64,
                 true,
-                true,
             ),
-            OpcodeFD::F64X2_PMIN => self.lower_simd_float_minmax_scalar(
+            OpcodeFD::F64X2_PMIN => self.lower_simd_pseudo_minmax(
                 dst_fp,
                 lhs_fp,
                 rhs_fp,
                 FloatCompareLaneWidth::F64,
                 false,
-                false,
             ),
-            OpcodeFD::F64X2_PMAX => self.lower_simd_float_minmax_scalar(
+            OpcodeFD::F64X2_PMAX => self.lower_simd_pseudo_minmax(
                 dst_fp,
                 lhs_fp,
                 rhs_fp,
                 FloatCompareLaneWidth::F64,
                 true,
-                false,
             ),
             OpcodeFD::F64X2_EQ => self.lower_simd_float_compare_scalar(
                 dst_fp,
@@ -3879,6 +3871,36 @@ impl<'a> X86_64Backend<'a> {
         Ok(())
     }
 
+    /// `pmin(a, b)` is `b < a ? b : a`, and `pmax` is `a < b ? b : a`. MINPS and
+    /// MAXPS give their second operand for equal or unordered lanes, so with
+    /// `b` first they give `a`, down to the sign of a zero and the NaN bits.
+    fn lower_simd_pseudo_minmax(
+        &mut self,
+        dst_fp: u8,
+        a: u8,
+        b: u8,
+        width: FloatCompareLaneWidth,
+        is_max: bool,
+    ) -> Result<(), WasmError> {
+        let kept = self.fp_scratch.scoped_alloc().detach();
+        let a = if dst_fp == a && dst_fp != b {
+            movdqa_rr(&mut self.core.text, *kept as u8, a);
+            *kept as u8
+        } else {
+            a
+        };
+        if dst_fp != b {
+            movdqa_rr(&mut self.core.text, dst_fp, b);
+        }
+        let prefix = match width {
+            FloatCompareLaneWidth::F32 => 0,
+            FloatCompareLaneWidth::F64 => 0x66,
+        };
+        let opcode = if is_max { 0x5F } else { 0x5D };
+        emit_simd_rr(&mut self.core.text, prefix, OpMap::Map0F, opcode, dst_fp, a);
+        Ok(())
+    }
+
     fn lower_simd_float_minmax_scalar(
         &mut self,
         dst_fp: u8,
@@ -3886,7 +3908,6 @@ impl<'a> X86_64Backend<'a> {
         rhs_fp: u8,
         width: FloatCompareLaneWidth,
         is_max: bool,
-        propagate_nan: bool,
     ) -> Result<(), WasmError> {
         enc::sub_rsp_imm8(&mut self.core.text, 48);
         movdqu_store(&mut self.core.text, X86Reg::RSP, 0, lhs_fp);
@@ -3927,19 +3948,15 @@ impl<'a> X86_64Backend<'a> {
             self.emit_jmp(done);
 
             self.core.bind_label(unordered);
-            if propagate_nan {
-                match width {
-                    FloatCompareLaneWidth::F32 => {
-                        enc::addss(&mut self.core.text, 0, 1);
-                        enc::movss_store(&mut self.core.text, X86Reg::RSP, out_off, 0);
-                    }
-                    FloatCompareLaneWidth::F64 => {
-                        enc::addsd(&mut self.core.text, 0, 1);
-                        enc::movsd_store(&mut self.core.text, X86Reg::RSP, out_off, 0);
-                    }
+            match width {
+                FloatCompareLaneWidth::F32 => {
+                    enc::addss(&mut self.core.text, 0, 1);
+                    enc::movss_store(&mut self.core.text, X86Reg::RSP, out_off, 0);
                 }
-            } else {
-                self.load_and_store_float_raw_lane(width, lhs_off, out_off);
+                FloatCompareLaneWidth::F64 => {
+                    enc::addsd(&mut self.core.text, 0, 1);
+                    enc::movsd_store(&mut self.core.text, X86Reg::RSP, out_off, 0);
+                }
             }
 
             self.core.bind_label(done);
