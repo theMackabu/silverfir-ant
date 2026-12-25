@@ -94,6 +94,14 @@ fn references_carried_by_an_exception_are_reported() {
 }
 
 #[test]
+fn a_memory_that_is_too_large_is_an_error() {
+    for pages in [65_537, usize::MAX / 65_536 + 1, usize::MAX] {
+        let limits = Limits::new_64(pages, None).unwrap();
+        assert!(Import::host_memory(limits).is_err(), "{pages}");
+    }
+}
+
+#[test]
 fn a_table_that_is_too_large_is_an_error() {
     for size in [10_000_001, u32::MAX as usize] {
         let limits = Limits::new(size, None).unwrap();

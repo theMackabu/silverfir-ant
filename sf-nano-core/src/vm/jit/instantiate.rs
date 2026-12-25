@@ -615,7 +615,7 @@ impl JitInstanceLease {
                     }
                     #[cfg(not(sf_has_guard_pages))]
                     {
-                        memories.push(MemInst::with_heap_bytes(&config, mem.limits().clone(), 0)?);
+                        memories.push(MemInst::with_heap_pages(&config, mem.limits().clone(), 0)?);
                     }
                 }
                 MemoryDef::Import {
@@ -675,7 +675,7 @@ impl JitInstanceLease {
                                 }
                                 #[cfg(not(sf_has_guard_pages))]
                                 {
-                                    MemInst::with_heap_bytes(&config, *import_limits, 0)?
+                                    MemInst::with_heap_pages(&config, *import_limits, 0)?
                                 }
                             };
                             memories.push(mem_inst);

@@ -4,6 +4,7 @@ use crate::collections;
 use crate::config::Config;
 use crate::constants::MAX_TABLE_ELEMENTS;
 
+use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::rc::Rc as AllocRc;
 use core::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
 use tracked_alloc::rc::Rc;
@@ -454,17 +455,25 @@ fn check_memory_quota(config: &Config, limits: &Limits) -> Result<(), WasmError>
     Ok(())
 }
 
-/// `bytes` zeroes for a linear memory, or an error if there is no room.
-pub(crate) fn zeroed_memory(bytes: usize) -> Result<collections::Vec<u8>, WasmError> {
-    // `vec!` gets zeroed pages from the system without touching them, but it
-    // aborts the process if there are none, and the module chooses the size.
-    // So ask for the same size first, and give it back.
-    let mut probe = collections::Vec::<u8>::new();
-    probe
-        .try_reserve_exact(bytes)
-        .map_err(|_| WasmError::exhaustion("no memory for a linear memory"))?;
-    drop(probe);
-    Ok(collections::vec![0u8; bytes])
+/// `pages` of zeroes for a linear memory, or an error if there is no room. The
+/// module chooses the size, so failing must not abort the process.
+pub(crate) fn zeroed_pages(pages: usize) -> Result<collections::Vec<u8>, WasmError> {
+    let no_room = || WasmError::exhaustion("no memory for a linear memory");
+    let bytes = pages
+        .checked_mul(crate::constants::WASM_PAGE_SIZE)
+        .ok_or_else(no_room)?;
+    if bytes == 0 {
+        return Ok(collections::Vec::new());
+    }
+    let layout = Layout::array::<u8>(bytes).map_err(|_| no_room())?;
+    // SAFETY: the layout is not empty.
+    let start = unsafe { alloc_zeroed(layout) };
+    if start.is_null() {
+        return Err(no_room());
+    }
+    // SAFETY: `start` is a fresh allocation of `bytes` initialized bytes, with
+    // the layout that a vector of this capacity gives back.
+    Ok(unsafe { collections::Vec::from_raw_parts(start, bytes, bytes) })
 }
 
 impl MemInst {
@@ -480,22 +489,22 @@ impl MemInst {
     /// Allocate with guard-page backing (mmap + PROT_NONE guard region).
     #[cfg(sf_has_guard_pages)]
     pub(crate) fn new_guarded(config: &Config, limits: Limits) -> Result<Self, WasmError> {
-        let memory = Self::with_heap_bytes(config, limits, 0)?;
+        let memory = Self::with_heap_pages(config, limits, 0)?;
         memory.backing.borrow_mut().guard = Some(GuardPageMemory::new(limits.min())?);
         Ok(memory)
     }
 
-    /// A memory with its first `bytes` zeroed on the heap: all of the declared
+    /// A memory with its first `pages` zeroed on the heap: all of the declared
     /// minimum, or none of it for a backing that is filled later.
-    pub(crate) fn with_heap_bytes(
+    pub(crate) fn with_heap_pages(
         config: &Config,
         limits: Limits,
-        bytes: usize,
+        pages: usize,
     ) -> Result<Self, WasmError> {
         check_memory_quota(config, &limits)?;
         Ok(MemInst {
             backing: Rc::new(RefCell::new(MemBacking {
-                data: zeroed_memory(bytes)?,
+                data: zeroed_pages(pages)?,
                 host_callback_borrowed: Cell::new(false),
                 #[cfg(sf_has_guard_pages)]
                 guard: None,

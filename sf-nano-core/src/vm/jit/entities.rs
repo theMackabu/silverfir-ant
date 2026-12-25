@@ -157,9 +157,9 @@ impl MemInstJit for MemInst {
         if backing.guard.is_some() {
             return Ok(());
         }
-        let initial_bytes = self.limits.min() * crate::constants::WASM_PAGE_SIZE;
-        if backing.data.len() < initial_bytes {
-            backing.data = crate::vm::entities::zeroed_memory(initial_bytes)?;
+        let initial_pages = self.limits.min();
+        if backing.data.len() / crate::constants::WASM_PAGE_SIZE < initial_pages {
+            backing.data = crate::vm::entities::zeroed_pages(initial_pages)?;
         }
         Ok(())
     }

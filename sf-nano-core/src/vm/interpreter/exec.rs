@@ -1316,10 +1316,7 @@ impl InterpInstance {
             // reading the JIT gives it.
             let inst = match imported_memories.get(i).cloned().flatten() {
                 Some(shared) => shared,
-                None => {
-                    let initial_bytes = limits.min() * crate::constants::WASM_PAGE_SIZE;
-                    MemInst::with_heap_bytes(&config, *limits, initial_bytes)?
-                }
+                None => MemInst::with_heap_pages(&config, *limits, limits.min())?,
             };
             memories.push(MemoryState {
                 inst,

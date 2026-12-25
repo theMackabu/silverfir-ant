@@ -27,8 +27,7 @@ impl Import {
         #[cfg(sf_has_guard_pages)]
         let mem = MemInst::new_guarded(&Config::new(), limits)?;
         #[cfg(not(sf_has_guard_pages))]
-        let mem =
-            MemInst::with_heap_bytes(&Config::new(), limits, limits.min() * crate::WASM_PAGE_SIZE)?;
+        let mem = MemInst::with_heap_pages(&Config::new(), limits, limits.min())?;
         Ok(Self::memory_with_state("", "", limits, Some(mem)))
     }
 
