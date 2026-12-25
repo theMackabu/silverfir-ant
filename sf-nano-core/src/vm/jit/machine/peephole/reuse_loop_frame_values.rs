@@ -66,12 +66,13 @@ fn try_reuse_one_frame_value(
     }
 
     let mut exit_targets = collections::Vec::new();
+    let mut is_exit = collections::vec![false; blocks.len()];
     for &source in loop_nodes {
         visit_edges(&blocks[source].terminator, |edge| {
             let Some(target) = block_index_for_id(blocks, edge.target) else {
                 return;
             };
-            if !in_loop[target] && !exit_targets.contains(&target) {
+            if !in_loop[target] && !core::mem::replace(&mut is_exit[target], true) {
                 exit_targets.push(target);
             }
         });
@@ -168,22 +169,29 @@ fn try_reuse_one_frame_value(
         blocks[target].params.push(carry_param);
     }
 
-    let loop_ids: collections::Vec<_> = loop_nodes.iter().map(|&index| blocks[index].id).collect();
-    let exit_ids: collections::Vec<_> =
-        exit_targets.iter().map(|&index| blocks[index].id).collect();
+    // Sorted, because every edge of the function is looked up in both.
+    let sorted_ids = |indices: &[usize]| {
+        let mut ids: collections::Vec<_> =
+            indices.iter().map(|&index| blocks[index].id.0).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let loop_ids = sorted_ids(loop_nodes);
+    let exit_ids = sorted_ids(&exit_targets);
     for source in 0..blocks.len() {
         let source_inside = in_loop[source];
         let entry_seed = entry_sources
-            .iter()
-            .find_map(|(entry, seed)| (*entry == source).then_some(*seed));
+            .binary_search_by_key(&source, |&(entry, _)| entry)
+            .ok()
+            .map(|index| entry_sources[index].1);
         visit_edges_mut(&mut blocks[source].terminator, |edge| {
-            if loop_ids.contains(&edge.target) {
+            if loop_ids.binary_search(&edge.target.0).is_ok() {
                 edge.args.push(if source_inside {
                     MachineValue::Reg(load.dst)
                 } else {
                     entry_seed.expect("validated natural-loop entry seed")
                 });
-            } else if source_inside && exit_ids.contains(&edge.target) {
+            } else if source_inside && exit_ids.binary_search(&edge.target.0).is_ok() {
                 edge.args.push(MachineValue::Reg(load.dst));
             }
         });
