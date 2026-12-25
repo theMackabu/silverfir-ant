@@ -56,8 +56,9 @@ pub(crate) fn build_plan(
         compute_lightweight_plan(semantic, cfg, budget)
     };
     let mut lightweight = lightweight_plan(config);
-    // Moving a vector to or from the frame borrows a lane, and that can happen
-    // at any point of a function that has one.
+    // Nothing needs this lane any more, as the frame holds vectors directly. It
+    // stays as a margin for ops that borrow: vector kernels compiled without it
+    // were no faster.
     let config = if semantic.has_vectors && config.gp_internal_scratch == 0 {
         let config = config.with_reserved_gp_lane();
         // One lane less can change how many values a branch carries in lanes.
