@@ -22,7 +22,6 @@ use crate::{
     value_type::{HeapType, ValueType},
 };
 use tracked_alloc::collections::BTreeSet;
-use tracked_alloc::string::String;
 
 use super::entities::{Data, Element};
 
@@ -88,23 +87,15 @@ impl<'a> Validator<'a> {
         }
 
         // Phase 3: Export name uniqueness
-        let mut name_pool = BTreeSet::new();
-        Self::check_unique_export_names(
-            &mut name_pool,
-            self.module.functions().iter().map(|f| f.export_names()),
-        )?;
-        Self::check_unique_export_names(
-            &mut name_pool,
-            self.module.tables().iter().map(|t| t.export_names()),
-        )?;
-        Self::check_unique_export_names(
-            &mut name_pool,
-            self.module.memories().iter().map(|m| m.export_names()),
-        )?;
-        Self::check_unique_export_names(
-            &mut name_pool,
-            self.module.globals().iter().map(|g| g.export_names()),
-        )?;
+        let mut names = BTreeSet::new();
+        if !self
+            .module
+            .host_exports
+            .iter()
+            .all(|(name, _, _)| names.insert(name.as_str()))
+        {
+            return Err(WasmError::invalid("duplicate export name"));
+        }
 
         // Phase 4: Validate global initializers
         self.module
@@ -275,23 +266,6 @@ impl<'a> Validator<'a> {
             let mut decoder = op_decoder::Decoder::new(spec.code());
             decoder.add_handler(validator);
             decoder.decode_function()?;
-        }
-        Ok(())
-    }
-
-    fn check_unique_export_names<'b, I>(
-        name_pool: &mut BTreeSet<String>,
-        items: I,
-    ) -> Result<(), WasmError>
-    where
-        I: Iterator<Item = &'b [String]>,
-    {
-        for export_names in items {
-            for name in export_names {
-                if !name_pool.insert(name.clone()) {
-                    return Err(WasmError::invalid("export path not unique"));
-                }
-            }
         }
         Ok(())
     }

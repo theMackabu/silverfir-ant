@@ -186,3 +186,28 @@ fn large_modules_report_the_first_error_in_function_order() {
     check(&[], "(global i32 (f32.const 0))");
     assert!(messages.len() > FAULTS.len(), "{messages:?}");
 }
+
+/// Every kind of export shares one set of names.
+#[test]
+fn an_export_name_is_used_once() {
+    let kinds = [
+        "(func 0)",
+        "(table 0)",
+        "(memory 0)",
+        "(global 0)",
+        "(tag 0)",
+    ];
+    let module = |exports: String| {
+        let wat = format!(
+            "(module (func) (table 1 funcref) (memory 1) (global i32 (i32.const 0)) (tag) {exports})"
+        );
+        Module::new("exports", &wat::parse_str(wat).unwrap())
+    };
+    for first in kinds {
+        for second in kinds {
+            let exports = |name| format!(r#"(export "a" {first}) (export "{name}" {second})"#);
+            assert!(module(exports("b")).is_ok(), "{first} {second}");
+            assert!(module(exports("a")).is_err(), "{first} {second}");
+        }
+    }
+}
