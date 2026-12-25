@@ -435,7 +435,7 @@ pub(crate) mod tests {
             let mut store = store_with(&registry);
             let i31 = store.register_i31(7);
             let arenas = registry.arenas();
-            let exn = arenas.alloc_exn(TagIdentity::mint_fresh(), collections::vec![]);
+            let exn = alloc_exn_in(&arenas.refs, TagIdentity::mint_fresh(), collections::vec![]);
 
             assert_ne!(i31, exn);
             assert!(arenas.resolve_exn(i31).is_none());

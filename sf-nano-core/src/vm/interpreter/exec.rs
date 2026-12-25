@@ -33,8 +33,8 @@ use crate::vm::engine::Engine;
 use crate::vm::entities::{Caller, GlobalInst, MemInst, TableInst};
 use crate::vm::imports::{Import, ImportValue, ImportedFunction, ImportedGlobal};
 use crate::vm::link::{
-    ref_type_matches, FuncEntry, InstanceBackref, InstanceId, InstanceLease, InstanceToken,
-    LinkArenas, LinkRegistry, RefTypeOwner,
+    alloc_exn_in, drop_caught_exn_in, keep_exn_in, ref_type_matches, FuncEntry, InstanceBackref,
+    InstanceId, InstanceLease, InstanceToken, LinkArenas, LinkRegistry, RefTypeOwner,
 };
 use crate::vm::tag::TagIdentity;
 use crate::vm::value::{machine_raw_to_ref, ref_to_machine_raw, RefValue, Value};
@@ -2288,7 +2288,7 @@ impl InterpInstance {
             fields.push(raw_to_value_for_interp(value, ty)?);
         }
         let fields = self.canonicalize_exception_fields(fields, &params)?;
-        let exn = self.link_registry.alloc_exn(tag, fields);
+        let exn = alloc_exn_in(&self.link_registry.refs, tag, fields);
         Ok(PendingException { exn, tag })
     }
 
@@ -2345,7 +2345,7 @@ impl InterpInstance {
                     return Err(WasmError::trap("host threw mistyped exception"));
                 }
                 let args = self.canonicalize_exception_fields(args, &params)?;
-                let exn = self.link_registry.alloc_exn(tag, args);
+                let exn = alloc_exn_in(&self.link_registry.refs, tag, args);
                 Ok(PendingException { exn, tag })
             }
             other => Err(other),
@@ -2354,7 +2354,7 @@ impl InterpInstance {
 
     #[inline]
     fn uncaught_exception(&self, pending: PendingException) -> WasmError {
-        self.link_registry.keep_exn(pending.exn);
+        keep_exn_in(&self.link_registry.refs, pending.exn);
         let world = self.instance_backref().self_id().world();
         WasmError {
             repr: crate::error::ErrorRepr::Exception {
@@ -2917,10 +2917,10 @@ impl InterpInstance {
             }
         }
         if handler.forwards_exn {
-            self.link_registry.keep_exn(pending.exn);
+            keep_exn_in(&self.link_registry.refs, pending.exn);
             target[payload_arity] = ref_to_machine_raw(pending.exn, SLOT_GP_UNIT_BYTES);
         } else {
-            self.link_registry.drop_caught_exn(pending.exn);
+            drop_caught_exn_in(&self.link_registry.refs, pending.exn);
         }
 
         act.pc = handler.target as usize;

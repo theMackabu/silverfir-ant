@@ -1157,7 +1157,7 @@ pub(crate) fn drop_caught_exn_in(refs: &SharedRefRegistry, handle: RefValue) {
 #[derive(Clone)]
 pub(crate) struct LinkArenas {
     pub(crate) functions: SharedFunctionRegistry,
-    refs: SharedRefRegistry,
+    pub(crate) refs: SharedRefRegistry,
     #[cfg(all(sf_jit, sf_has_simd))]
     simd: SharedSimdRegistry,
 }
@@ -1171,23 +1171,6 @@ impl LinkArenas {
             #[cfg(all(sf_jit, sf_has_simd))]
             simd: SharedSimdRegistry::new(),
         }
-    }
-
-    /// Allocate a backend-neutral exception object in the shared reference
-    /// registry.
-    #[cfg(sf_interp)]
-    pub(crate) fn alloc_exn(&self, tag: TagIdentity, fields: collections::Vec<Value>) -> RefValue {
-        alloc_exn_in(&self.refs, tag, fields)
-    }
-
-    #[cfg(sf_interp)]
-    pub(crate) fn keep_exn(&self, handle: RefValue) {
-        keep_exn_in(&self.refs, handle);
-    }
-
-    #[cfg(sf_interp)]
-    pub(crate) fn drop_caught_exn(&self, handle: RefValue) {
-        drop_caught_exn_in(&self.refs, handle);
     }
 
     pub(crate) fn resolve_exn(&self, handle: RefValue) -> Option<Rc<ExnInstance>> {
@@ -1388,7 +1371,7 @@ mod tests {
         let fields = collections::vec![Value::I32(7), Value::I64(11)];
 
         let arenas = registry.arenas();
-        let handle = arenas.alloc_exn(tag, fields.clone());
+        let handle = alloc_exn_in(&arenas.refs, tag, fields.clone());
         let resolved = arenas.resolve_exn(handle).expect("shared exception");
 
         assert_eq!(resolved.tag, tag);
