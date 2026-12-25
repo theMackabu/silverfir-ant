@@ -142,17 +142,19 @@ impl<'a> StoreAccess<'a> {
 ///
 /// A native context is only live inside an evaluation of its store. An
 /// occupied store is held by that evaluation's checkout token, and a start
-/// function runs against the unpublished boxed store, so in both cases the
-/// store outlives this capability and no second checkout is needed.
+/// function runs against the unpublished boxed store. Either way the store stays
+/// for as long as the context is borrowed, and so may the capability, without a
+/// second checkout.
 pub(crate) fn current_store_access(
     ctx: &context::NativeContext,
-) -> Result<StoreAccess<'static>, WasmError> {
+) -> Result<StoreAccess<'_>, WasmError> {
     let id = ctx
         .store()
         .ok_or_else(|| WasmError::internal("native context is missing its store"))?
         .instance_backref()
         .self_id();
-    Ok(unsafe { StoreAccess::<'static>::held_raw(ctx.store, id) })
+    // Safety: the evaluation that `ctx` is borrowed from keeps the store.
+    Ok(unsafe { StoreAccess::held_raw(ctx.store, id) })
 }
 
 /// Run one function in an occupied instance through the native engine.

@@ -577,12 +577,12 @@ fn struct_field_storage(
         .ok_or_else(|| internal_error("preserved helper referenced invalid field index"))
 }
 
-struct ResolvedGcRef {
-    access: StoreAccess<'static>,
+struct ResolvedGcRef<'a> {
+    access: StoreAccess<'a>,
     gc_ref: GcRef,
 }
 
-impl ResolvedGcRef {
+impl ResolvedGcRef<'_> {
     #[inline]
     fn owner(&self) -> InstanceId {
         self.access.id()
@@ -605,11 +605,11 @@ impl ResolvedGcRef {
     }
 }
 
-fn gc_store_access(
-    ctx: &NativeContext,
+fn gc_store_access<'a>(
+    ctx: &'a NativeContext,
     owner: InstanceId,
     invalid_ref: &'static str,
-) -> Result<StoreAccess<'static>, WasmError> {
+) -> Result<StoreAccess<'a>, WasmError> {
     let current = current_store(ctx)?.instance_backref();
     if owner == current.self_id() {
         return runtime::current_store_access(ctx);
@@ -650,13 +650,13 @@ fn foreign_object_has_type(
 ///
 /// Validation already rules out any other type. This keeps a value of one type
 /// from being taken for another should validation ever miss a case.
-fn resolve_gc_ref(
-    ctx: &NativeContext,
+fn resolve_gc_ref<'a>(
+    ctx: &'a NativeContext,
     handle: RefValue,
     type_idx: Option<u32>,
     null_ref: &'static str,
     invalid_ref: &'static str,
-) -> Result<ResolvedGcRef, WasmError> {
+) -> Result<ResolvedGcRef<'a>, WasmError> {
     if handle.is_null() {
         return Err(trap_error(null_ref));
     }
@@ -688,7 +688,7 @@ fn resolve_struct_ref(
     ctx: &NativeContext,
     handle: RefValue,
     type_idx: u32,
-) -> Result<ResolvedGcRef, WasmError> {
+) -> Result<ResolvedGcRef<'_>, WasmError> {
     resolve_gc_ref(
         ctx,
         handle,
@@ -786,7 +786,7 @@ fn resolve_array_ref(
     ctx: &NativeContext,
     handle: RefValue,
     type_idx: Option<u32>,
-) -> Result<ResolvedGcRef, WasmError> {
+) -> Result<ResolvedGcRef<'_>, WasmError> {
     resolve_gc_ref(
         ctx,
         handle,
