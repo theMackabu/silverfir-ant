@@ -60,6 +60,31 @@ fn local_access_index(kind: &SemanticOpKind) -> Option<u16> {
         SemanticOpKind::LocalGet { idx }
         | SemanticOpKind::LocalSet { idx }
         | SemanticOpKind::LocalTee { idx } => Some(idx),
-        _ => None,
+        SemanticOpKind::Primitive(_)
+        | SemanticOpKind::Block { .. }
+        | SemanticOpKind::Loop { .. }
+        | SemanticOpKind::If { .. }
+        | SemanticOpKind::Else { .. }
+        | SemanticOpKind::End
+        | SemanticOpKind::TryTable { .. }
+        | SemanticOpKind::Br { .. }
+        | SemanticOpKind::BrIf { .. }
+        | SemanticOpKind::BrOnNull { .. }
+        | SemanticOpKind::BrOnNonNull { .. }
+        | SemanticOpKind::BrOnCast { .. }
+        | SemanticOpKind::BrOnCastFail { .. }
+        | SemanticOpKind::BrTable { .. }
+        | SemanticOpKind::CallDirect { .. }
+        | SemanticOpKind::CallIndirect { .. }
+        | SemanticOpKind::CallRef { .. }
+        | SemanticOpKind::ReturnCallDirect { .. }
+        | SemanticOpKind::ReturnCallIndirect { .. }
+        | SemanticOpKind::ReturnCallRef { .. }
+        | SemanticOpKind::ReturnVoid
+        | SemanticOpKind::ReturnOne
+        | SemanticOpKind::Return { .. }
+        | SemanticOpKind::Throw { .. }
+        | SemanticOpKind::ThrowRef
+        | SemanticOpKind::AllocExnRef { .. } => None,
     }
 }

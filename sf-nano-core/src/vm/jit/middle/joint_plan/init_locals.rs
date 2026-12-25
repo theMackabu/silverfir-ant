@@ -198,7 +198,19 @@ pub(crate) fn locals_reads_before_write(semantic: &SemanticProgram) -> collectio
                     }
                 }
             }
-            _ => {}
+            // A path that ends in a tail call or a throw counts as going on.
+            // That can only take locals out of the sets it is joined with.
+            SemanticOpKind::ReturnCallDirect { .. }
+            | SemanticOpKind::ReturnCallIndirect { .. }
+            | SemanticOpKind::ReturnCallRef { .. }
+            | SemanticOpKind::Throw { .. }
+            | SemanticOpKind::ThrowRef => {}
+            // These neither touch a local nor transfer control.
+            SemanticOpKind::Primitive(_)
+            | SemanticOpKind::CallDirect { .. }
+            | SemanticOpKind::CallIndirect { .. }
+            | SemanticOpKind::CallRef { .. }
+            | SemanticOpKind::AllocExnRef { .. } => {}
         }
     }
 

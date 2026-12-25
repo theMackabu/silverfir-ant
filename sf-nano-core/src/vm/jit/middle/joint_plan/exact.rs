@@ -481,7 +481,27 @@ fn walk_block(
             // Control / branch / return / tail-call ops: the structural prefix
             // already ran; they emit no cached-local op and their stack effect
             // is unobservable at the block boundary.
-            _ => {}
+            SemanticOpKind::Block { .. }
+            | SemanticOpKind::Loop { .. }
+            | SemanticOpKind::If { .. }
+            | SemanticOpKind::Else { .. }
+            | SemanticOpKind::End
+            | SemanticOpKind::TryTable { .. }
+            | SemanticOpKind::Br { .. }
+            | SemanticOpKind::BrIf { .. }
+            | SemanticOpKind::BrOnNull { .. }
+            | SemanticOpKind::BrOnNonNull { .. }
+            | SemanticOpKind::BrOnCast { .. }
+            | SemanticOpKind::BrOnCastFail { .. }
+            | SemanticOpKind::BrTable { .. }
+            | SemanticOpKind::ReturnCallDirect { .. }
+            | SemanticOpKind::ReturnCallIndirect { .. }
+            | SemanticOpKind::ReturnCallRef { .. }
+            | SemanticOpKind::ReturnVoid
+            | SemanticOpKind::ReturnOne
+            | SemanticOpKind::Return { .. }
+            | SemanticOpKind::Throw { .. }
+            | SemanticOpKind::ThrowRef => {}
         }
     }
 
@@ -644,7 +664,8 @@ fn events_first_touch(events: &[CacheEvent], slot: CellId) -> Option<EntryCacheR
             CacheEvent::Set(s) if s == slot => return Some(EntryCacheRequirement::Reserve),
             CacheEvent::Drop(s) if s == slot => return None,
             CacheEvent::Call { .. } => return None,
-            _ => {}
+            // Another slot's event.
+            CacheEvent::Get(_) | CacheEvent::Set(_) | CacheEvent::Drop(_) => {}
         }
     }
     None

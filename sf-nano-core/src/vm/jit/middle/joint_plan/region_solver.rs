@@ -972,7 +972,31 @@ fn build_region_tree(
             | SemanticOpKind::If { .. }
             | SemanticOpKind::TryTable { .. } => outer.push(current),
             SemanticOpKind::End => current = outer.pop().unwrap_or(current),
-            _ => {}
+            // These open and close no scope.
+            SemanticOpKind::Primitive(_)
+            | SemanticOpKind::LocalGet { .. }
+            | SemanticOpKind::LocalSet { .. }
+            | SemanticOpKind::LocalTee { .. }
+            | SemanticOpKind::Else { .. }
+            | SemanticOpKind::Br { .. }
+            | SemanticOpKind::BrIf { .. }
+            | SemanticOpKind::BrOnNull { .. }
+            | SemanticOpKind::BrOnNonNull { .. }
+            | SemanticOpKind::BrOnCast { .. }
+            | SemanticOpKind::BrOnCastFail { .. }
+            | SemanticOpKind::BrTable { .. }
+            | SemanticOpKind::CallDirect { .. }
+            | SemanticOpKind::CallIndirect { .. }
+            | SemanticOpKind::CallRef { .. }
+            | SemanticOpKind::ReturnCallDirect { .. }
+            | SemanticOpKind::ReturnCallIndirect { .. }
+            | SemanticOpKind::ReturnCallRef { .. }
+            | SemanticOpKind::ReturnVoid
+            | SemanticOpKind::ReturnOne
+            | SemanticOpKind::Return { .. }
+            | SemanticOpKind::Throw { .. }
+            | SemanticOpKind::ThrowRef
+            | SemanticOpKind::AllocExnRef { .. } => {}
         }
         if anchor == Some(index) {
             nodes[current].owned_blocks.push(owner_by_block.len());
@@ -1103,7 +1127,34 @@ fn compute_block_call_counts(
                 | SemanticOpKind::CallRef { .. } => {
                     barrier[block_index] += 1;
                 }
-                _ => {}
+                // No resident is needed after a tail call, and the others
+                // call nothing.
+                SemanticOpKind::ReturnCallDirect { .. }
+                | SemanticOpKind::ReturnCallIndirect { .. }
+                | SemanticOpKind::ReturnCallRef { .. }
+                | SemanticOpKind::Primitive(_)
+                | SemanticOpKind::LocalGet { .. }
+                | SemanticOpKind::LocalSet { .. }
+                | SemanticOpKind::LocalTee { .. }
+                | SemanticOpKind::Block { .. }
+                | SemanticOpKind::Loop { .. }
+                | SemanticOpKind::If { .. }
+                | SemanticOpKind::Else { .. }
+                | SemanticOpKind::End
+                | SemanticOpKind::TryTable { .. }
+                | SemanticOpKind::Br { .. }
+                | SemanticOpKind::BrIf { .. }
+                | SemanticOpKind::BrOnNull { .. }
+                | SemanticOpKind::BrOnNonNull { .. }
+                | SemanticOpKind::BrOnCast { .. }
+                | SemanticOpKind::BrOnCastFail { .. }
+                | SemanticOpKind::BrTable { .. }
+                | SemanticOpKind::ReturnVoid
+                | SemanticOpKind::ReturnOne
+                | SemanticOpKind::Return { .. }
+                | SemanticOpKind::Throw { .. }
+                | SemanticOpKind::ThrowRef
+                | SemanticOpKind::AllocExnRef { .. } => {}
             }
         }
     }
