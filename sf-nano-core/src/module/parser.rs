@@ -319,7 +319,7 @@ fn parse_vec<'a, T: 'a>(
     parser: fn(&mut Payload<'a>) -> Result<T, WasmError>,
 ) -> Result<collections::Vec<T>, WasmError> {
     let count = payload.read_leb128_u32()?;
-    let mut vec = collections::Vec::with_capacity(count as usize);
+    let mut vec = payload.vec_for_items(count);
     for _ in 0..count {
         vec.push(parser(payload)?);
     }
@@ -584,7 +584,7 @@ fn parse_comptype(
         }
         0x5F => {
             let field_count = payload.read_leb128_u32()?;
-            let mut fields = collections::Vec::with_capacity(field_count as usize);
+            let mut fields = payload.vec_for_items(field_count);
             for _ in 0..field_count {
                 fields.push(parse_fieldtype(payload)?);
             }
@@ -628,7 +628,7 @@ fn parse_storagetype(payload: &mut Payload) -> Result<StorageType, WasmError> {
 
 fn parse_type_section(payload: &mut Payload) -> Result<collections::Vec<Rc<DefType>>, WasmError> {
     let count = payload.read_leb128_u32()?;
-    let mut types = collections::Vec::with_capacity(count as usize);
+    let mut types = payload.vec_for_items(count);
     let mut i = 0;
     let mut next_rec_group_id = 0u32;
 
@@ -989,7 +989,7 @@ fn parse_code(
 
     let num_local_groups = payload.read_leb128_u32()?;
     let mut total_locals = 0u32;
-    let mut local_groups = collections::Vec::with_capacity(num_local_groups as usize);
+    let mut local_groups = payload.vec_for_items(num_local_groups);
 
     for _ in 0..num_local_groups {
         let count = payload.read_leb128_u32()?;

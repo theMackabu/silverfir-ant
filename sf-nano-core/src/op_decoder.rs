@@ -434,8 +434,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             TRY_TABLE => {
                 let block_type = decode_block_type(payload)?;
                 let n = payload.read_leb128_u32()?;
-                let mut catches: collections::Vec<CatchClause> =
-                    collections::Vec::with_capacity(n as usize);
+                let mut catches: collections::Vec<CatchClause> = payload.vec_for_items(n);
                 for _ in 0..n {
                     let tag = payload.read_u8()?;
                     let (kind, tag_idx) = match tag {

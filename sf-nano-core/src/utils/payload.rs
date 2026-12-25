@@ -1,3 +1,4 @@
+use crate::collections;
 use crate::utils::leb128;
 use core::fmt;
 
@@ -135,6 +136,16 @@ impl<'a> Payload<'a> {
         }
         self.position -= len;
         Ok(())
+    }
+
+    /// An empty vector for `count` items that are about to be read from here.
+    ///
+    /// The count comes from the module, and nothing has checked it: 15 bytes
+    /// can claim four billion globals. Every item takes a byte at least, so
+    /// there is no room for more of them than there are bytes left.
+    pub(crate) fn vec_for_items<T>(&self, count: u32) -> collections::Vec<T> {
+        let room = self.data.len() - self.position;
+        collections::Vec::with_capacity(room.min(count as usize))
     }
 
     pub(crate) fn remaining_slice(&self) -> &'a [u8] {
