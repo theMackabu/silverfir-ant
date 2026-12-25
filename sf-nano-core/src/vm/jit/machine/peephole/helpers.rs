@@ -489,14 +489,18 @@ pub(super) fn block_register_mask(block: &MachineBlock) -> u64 {
 
 // --- Liveness queries ---
 
-/// Check if `reg` is used by any instruction in `ops` or the terminator before
-/// being redefined.
+/// How many instructions [`reg_live_after`] looks at. Without a limit, a block
+/// of n instructions that each ask takes n * n steps.
+const LIVE_SEARCH_LIMIT: usize = 1024;
+
+/// Whether `reg` may be used by an instruction in `ops` or the terminator
+/// before being redefined. The answer is yes if the search ends undecided.
 pub(crate) fn reg_live_after(
     ops: &[MachineInst],
     term: &MachineTerminator,
     reg: MachineReg,
 ) -> bool {
-    for inst in ops {
+    for inst in ops.iter().take(LIVE_SEARCH_LIMIT) {
         if inst_uses_value(&inst.kind, reg) {
             return true;
         }
@@ -504,7 +508,7 @@ pub(crate) fn reg_live_after(
             return false;
         }
     }
-    terminator_uses_reg(term, reg)
+    ops.len() > LIVE_SEARCH_LIMIT || terminator_uses_reg(term, reg)
 }
 
 /// Check if a terminator reads from `reg`.
