@@ -210,14 +210,17 @@ pub(crate) fn eval_const_expr(
                                             array_type.element.storage.to_valtype(),
                                         )
                                     };
-                                    let mut elements =
-                                        collections::Vec::with_capacity(len as usize);
+                                    let mut elements = collections::Vec::new();
+                                    elements.try_reserve_exact(len as usize).map_err(|_| {
+                                        WasmError::exhaustion("no memory for an array")
+                                    })?;
                                     elements.resize(len as usize, init);
                                     elements
                                 }
                                 OpcodeFB::ARRAY_NEW_FIXED => {
                                     let count = code.read_leb128_u32()? as usize;
-                                    let mut elements = collections::Vec::with_capacity(count);
+                                    let mut elements =
+                                        collections::Vec::with_capacity(count.min(stack.len()));
                                     for _ in 0..count {
                                         elements.push(stack.pop().ok_or_else(|| {
                                             WasmError::invalid(

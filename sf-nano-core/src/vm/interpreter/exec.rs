@@ -1542,7 +1542,7 @@ impl InterpInstance {
             let entries = match (&shared_from_import, shared_out) {
                 (Some(inst), _) => TableEntries::Shared(inst.clone()),
                 (None, true) => {
-                    let inst = TableInst::new(limits.clone(), t.value_type());
+                    let inst = TableInst::new(limits.clone(), t.value_type())?;
                     inst.elements_mut()
                         .fill(machine_raw_to_ref(init_slot, SLOT_GP_UNIT_BYTES));
                     TableEntries::Shared(inst)
