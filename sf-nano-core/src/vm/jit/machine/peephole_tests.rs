@@ -3550,6 +3550,101 @@ fn fuses_i64_mul_with_self_spill_reload_sign_ext() {
     );
 }
 
+/// The frame words that held a spilled sign-extended pair hold something else
+/// after `overwrite`, so the reloaded pair is an arbitrary i64.
+fn mul_after_overwritten_spill(overwrite: MachineInst) -> MachineInstKind {
+    let word = |offset| MachineAddr {
+        base: MachineReg(1),
+        offset,
+    };
+    let spill = |reg, offset| MachineInst {
+        kind: MachineInstKind::Store {
+            ty: MachineStorageType::GpWord,
+            addr: word(offset),
+            width: MachineMemWidth::U32,
+            src: MachineValue::Reg(MachineReg(reg)),
+        },
+    };
+    let reload = |reg, offset| MachineInst {
+        kind: MachineInstKind::Load {
+            owner: MachineRegOwner::LinearValue,
+            ty: MachineStorageType::GpWord,
+            dst: MachineReg(reg),
+            addr: word(offset),
+            width: MachineMemWidth::U32,
+            extension: MachineLoadExtension::None,
+        },
+    };
+    let pair = |reg| MachineValue::Reg(MachineReg(reg));
+    let mut program = MachineProgram {
+        entry: MachineBlockId(0),
+        fp_reg_init_widths: collections::vec![],
+        blocks: collections::vec![MachineBlock {
+            id: MachineBlockId(0),
+            params: collections::Vec::new(),
+            ops: collections::vec![
+                // r6 = sign(r4)
+                MachineInst {
+                    kind: MachineInstKind::IntBinary {
+                        width: MachineIntWidth::I32,
+                        op: MachineIntBinaryOp::ShrS,
+                        dst: MachineReg(6),
+                        lhs: pair(4),
+                        rhs: MachineValue::Imm64(31),
+                    },
+                },
+                spill(4, 72),
+                spill(6, 76),
+                overwrite,
+                reload(4, 72),
+                reload(6, 76),
+                MachineInst {
+                    kind: MachineInstKind::Int64PairBinary {
+                        op: MachineIntBinaryOp::Mul,
+                        dst_lo: MachineReg(7),
+                        dst_hi: MachineReg(5),
+                        lhs_lo: pair(4),
+                        lhs_hi: pair(6),
+                        rhs_lo: pair(4),
+                        rhs_hi: pair(6),
+                    },
+                },
+            ],
+            terminator: MachineTerminator::Return,
+        }],
+    };
+    optimize(&mut program, test_config(7, 4, 8, 16, 0));
+    program.blocks[0].ops.last().unwrap().kind.clone()
+}
+
+#[test]
+fn keeps_i64_mul_of_a_pair_whose_spill_was_overwritten() {
+    let runtime_call = MachineInst {
+        kind: MachineInstKind::CallRuntime(MachineCallRuntime {
+            metadata: MachineConstId(0),
+        }),
+    };
+    // An f64 covers both words, but starts at the first.
+    let wide_store = MachineInst {
+        kind: MachineInstKind::Store {
+            ty: MachineStorageType::Fp64,
+            addr: MachineAddr {
+                base: MachineReg(1),
+                offset: 72,
+            },
+            width: MachineMemWidth::U64,
+            src: MachineValue::Reg(MachineReg(9)),
+        },
+    };
+    for overwrite in [runtime_call, wide_store] {
+        let mul = mul_after_overwritten_spill(overwrite.clone());
+        assert!(
+            matches!(mul, MachineInstKind::Int64PairBinary { .. }),
+            "after {overwrite:?}: {mul:?}"
+        );
+    }
+}
+
 #[test]
 fn fuses_i64_mul_after_pair_extend32s_with_copied_halves() {
     let mut program = MachineProgram {

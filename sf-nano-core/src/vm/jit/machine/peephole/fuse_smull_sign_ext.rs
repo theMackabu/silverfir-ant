@@ -16,6 +16,8 @@ use crate::vm::jit::machine::machine_ir::{
     MachineValue,
 };
 
+use super::helpers::written_memory;
+
 #[derive(Clone, Copy)]
 struct TrackedSpill {
     addr: MachineAddr,
@@ -198,6 +200,12 @@ impl SignExtState {
     }
 
     fn apply_inst(&mut self, kind: &MachineInstKind) {
+        if !self.spills.is_empty() {
+            let written = written_memory(kind);
+            self.spills
+                .retain(|spill| !written.may_change(spill.addr, MachineMemWidth::U32));
+            kind.for_each_defined_reg(|reg| self.spills.retain(|spill| spill.addr.base != reg));
+        }
         match kind {
             MachineInstKind::IntBinary {
                 op: MachineIntBinaryOp::ShrS,
@@ -246,7 +254,6 @@ impl SignExtState {
                 width: MachineMemWidth::U32,
                 ..
             } => {
-                self.kill_spills_at(*addr);
                 if let Some(value_id) = self.value_id(*src_reg) {
                     self.spills.push(TrackedSpill {
                         addr: *addr,
@@ -255,9 +262,6 @@ impl SignExtState {
                         value_id,
                     });
                 }
-            }
-            MachineInstKind::Store { addr, .. } => {
-                self.kill_spills_at(*addr);
             }
             MachineInstKind::Load {
                 dst,
@@ -282,11 +286,6 @@ impl SignExtState {
                 });
             }
         }
-    }
-
-    fn kill_spills_at(&mut self, addr: MachineAddr) {
-        self.spills
-            .retain(|entry| !(entry.addr.base == addr.base && entry.addr.offset == addr.offset));
     }
 
     fn output_pairs(&self) -> collections::Vec<SignExtPair> {
