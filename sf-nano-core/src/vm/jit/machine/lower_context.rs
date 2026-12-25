@@ -165,8 +165,9 @@ pub(super) struct BlockLowerContext<'a> {
     /// parameter directly into a cache binding on the same register.
     nonlinear_dynamic_reg_owners: collections::Vec<u8>,
     param_slot_state: collections::Vec<ParamSlotState>,
-    /// GP lanes the op being lowered may borrow.
+    /// GP lanes the op being lowered may borrow, and holds.
     borrow_limit: usize,
+    borrowed: usize,
     #[cfg(sf_has_guard_pages)]
     guard_pages: bool,
     #[cfg(sf_has_guard_pages)]
@@ -341,6 +342,7 @@ impl<'a> BlockLowerContext<'a> {
             nonlinear_dynamic_reg_owners,
             param_slot_state,
             borrow_limit: regfile.gp_scratch_reserve(),
+            borrowed: 0,
             #[cfg(sf_has_guard_pages)]
             guard_pages,
             #[cfg(sf_has_guard_pages)]
@@ -705,13 +707,26 @@ impl<'a> BlockLowerContext<'a> {
     // Internal accessors used by sibling impl blocks in other files
     // -----------------------------------------------------------------------
 
-    pub(super) fn borrow_limit(&self) -> usize {
-        self.borrow_limit
+    /// Counts `lanes` more GP lanes as held by the op being lowered.
+    pub(super) fn count_borrowed(&mut self, lanes: usize) {
+        self.borrowed += lanes;
+        debug_assert!(
+            self.borrowed <= self.borrow_limit,
+            "an op borrows {} GP lanes but scratch_lanes leaves it {}",
+            self.borrowed,
+            self.borrow_limit,
+        );
+    }
+
+    /// Gives back lanes the op no longer holds.
+    pub(super) fn end_borrow(&mut self, lanes: usize) {
+        self.borrowed -= lanes;
     }
 
     /// Starts an op for which the planner left `lanes` GP lanes to borrow.
     pub(super) fn set_borrow_limit(&mut self, lanes: usize) {
         self.borrow_limit = lanes.max(self.regfile.gp_scratch_reserve());
+        self.borrowed = 0;
     }
 
     pub(super) fn regfile(&self) -> &MachineRegFile {

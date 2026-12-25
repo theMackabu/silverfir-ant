@@ -68,6 +68,7 @@ impl<'a> BlockLowerContext<'a> {
             },
         });
         self.emit_v128_from_raw_reg(dst, raw, owner);
+        self.end_borrow(1);
         Ok(())
     }
 
@@ -88,6 +89,7 @@ impl<'a> BlockLowerContext<'a> {
                 src: MachineValue::Reg(raw),
             },
         });
+        self.end_borrow(1);
         Ok(())
     }
 }

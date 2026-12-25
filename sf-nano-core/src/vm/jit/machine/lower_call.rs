@@ -252,6 +252,7 @@ impl<'a> BlockLowerContext<'a> {
                     },
                 });
             }
+            self.end_borrow(2);
         } else {
             let temps = self.borrow_free_gp_dynamic_regs(1)?;
             let tmp = temps[0];
@@ -277,6 +278,7 @@ impl<'a> BlockLowerContext<'a> {
                     },
                 });
             }
+            self.end_borrow(1);
         }
         Ok(())
     }
