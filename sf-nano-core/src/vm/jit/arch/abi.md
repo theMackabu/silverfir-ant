@@ -760,19 +760,26 @@ publishes:
   written. The callee zero-initialises these at function entry; locals
   not listed here are written before any read.
 
-### Host-stack-depth caveat
+### Host stack depth
 
-The local-call ABI consumes host stack proportional to native call
-depth: each active native body pays its backend-specific body prelude cost
-(currently 16 bytes on arm64/armv7a, 8 bytes on x86_64).
-The caller-restored local-call ABI does not add a separate per-call link record.
+The local-call ABI consumes host stack proportional to native call depth:
+every active native body holds its return address or link save, the preserved
+registers it uses, and on some targets a call record. Emitted code checks only
+the wasm stack.
 
-`vm/runtime/context.rs` does **not** maintain a `native_call_depth`
-guard today. The current assumption is that wasm stack overflow protection
-guards nesting to whatever fits in the wasm frame stack: guarded-stack builds
-use body-entry probes and signal classification, while non-guard builds keep
-explicit call-site prechecks. This does not directly protect the host thread
-stack. If a future embedding ships with a small thread stack or runs untrusted
-deeply recursive modules, the right fix is a separate host-stack-depth counter
-on `NativeContext`, decremented at the body-entry prelude and checked against a
-configurable cap.
+The two stacks grow together, so the wasm stack check can cover both. Emission
+records for each function the most host stack a call uses per byte of wasm
+stack (`HostStackRatio`), and a module keeps the largest. When the host enters
+a guest, `enter_activation` looks up how much of the thread's stack is left,
+sets the reserve of `Config::native_stack_reserve_bytes` aside, and starts the
+guest so close to the end of the wasm stack that it overflows first. Every
+entry does this anew, which covers guests that call the host that calls guests,
+and calls to other instances.
+
+A backend states its side in `host_bytes_per_call` and calls `note_call`
+wherever the wasm frame pointer moves for a call. Both must follow every change
+to the body prelude or the call sequence. Tail calls keep the depth and are not
+recorded.
+
+Nothing is limited where the end of the stack is unknown: without std or an
+operating system, and on a stack that is not the thread's own, such as a fiber's.

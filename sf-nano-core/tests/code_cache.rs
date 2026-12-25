@@ -195,3 +195,53 @@ fn an_image_for_anything_else_is_ignored() {
     assert!(consumer.instance.code_cache_loaded());
     assert_eq!(exercise(&mut consumer), expected);
 }
+
+/// Records may keep their size while their meaning changes, so nothing but the
+/// format number tells an image of an earlier version apart.
+#[test]
+fn an_image_of_another_format_is_ignored() {
+    if !supported() {
+        return;
+    }
+    let wasm = guest("");
+    let mut fresh = instantiate(&engine(7), &wasm, None);
+    let image = fresh.instance.code_cache().unwrap();
+    let expected = exercise(&mut fresh);
+    let format = u32::from_le_bytes(image[4..8].try_into().unwrap());
+    for other in [format - 1, format + 1] {
+        let mut image = image.clone();
+        image[4..8].copy_from_slice(&other.to_le_bytes());
+        let mut loaded = instantiate(&engine(7), &wasm, Some(&image));
+        assert!(!loaded.instance.code_cache_loaded(), "format {other}");
+        assert_eq!(exercise(&mut loaded), expected);
+    }
+}
+
+/// Reloaded code is held to the same share of the thread's stack. Without it
+/// this does not fail but crash.
+#[test]
+fn endless_recursion_in_a_reloaded_image_traps_on_a_small_thread() {
+    let run = || {
+        let locals: String = (0..8).map(|i| format!("(local $f{i} f64)")).collect();
+        let work: String = (0..8)
+            .map(|i| format!("(local.set $f{i} (f64.add (local.get $f{i}) (local.get $f{i})))"))
+            .collect();
+        let wasm = guest(&format!(
+            r#"(func $deep (export "deep") {locals} (local $n i32)
+                (loop {work} (call $deep) {work}
+                    (br_if 0 (i32.lt_u
+                        (local.tee $n (i32.add (local.get $n) (i32.const 1)))
+                        (i32.const 9)))))"#
+        ));
+        let mut fresh = instantiate(&engine(7), &wasm, None);
+        let image = fresh.instance.code_cache();
+        assert!(fresh.instance.invoke("deep", &[]).is_err());
+        if let Some(image) = image {
+            let mut reloaded = instantiate(&engine(7), &wasm, Some(&image));
+            assert!(reloaded.instance.code_cache_loaded());
+            assert!(reloaded.instance.invoke("deep", &[]).is_err());
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(512 << 10);
+    thread.spawn(run).unwrap().join().unwrap();
+}

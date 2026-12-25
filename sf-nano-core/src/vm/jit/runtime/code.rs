@@ -1,3 +1,5 @@
+use core::cell::Cell;
+
 use tracked_alloc::{boxed::Box, rc::Rc};
 
 use crate::collections;
@@ -10,7 +12,10 @@ use crate::{
             MachineConstData, MachineConstId, MachineFuncId, MachineFunctionAbi, MachineModule,
             MachineModuleAbi,
         },
-        jit::runtime::{context::NativeContext, dispatch_view::NativeDispatchMetadata},
+        jit::runtime::{
+            context::NativeContext, dispatch_view::NativeDispatchMetadata,
+            host_stack::HostStackRatio,
+        },
     },
 };
 
@@ -97,6 +102,8 @@ pub(crate) struct CompiledNativeModule {
     abi: Option<MachineModuleAbi>,
     aligned_consts: collections::Vec<AlignedConstData>,
     dispatch_metadata: NativeDispatchMetadata,
+    /// The largest among its functions, once they are compiled.
+    host_stack: Cell<HostStackRatio>,
     #[cfg(sf_has_guard_pages)]
     max_frame_bytes: usize,
 }
@@ -124,6 +131,7 @@ impl CompiledNativeModule {
             abi: Some(abi),
             aligned_consts,
             dispatch_metadata,
+            host_stack: Cell::new(HostStackRatio::UNKNOWN),
             #[cfg(sf_has_guard_pages)]
             max_frame_bytes,
         })
@@ -144,6 +152,7 @@ impl CompiledNativeModule {
             abi: Some(abi),
             aligned_consts,
             dispatch_metadata,
+            host_stack: Cell::new(HostStackRatio::UNKNOWN),
             #[cfg(sf_has_guard_pages)]
             max_frame_bytes,
         }
@@ -205,9 +214,24 @@ impl CompiledNativeModule {
         &self.aligned_consts
     }
 
+    /// Record where the finished code's call-info table is and how much host
+    /// stack its functions use.
+    pub(crate) fn publish(
+        &self,
+        info_table: *const u8,
+        host_stack: impl IntoIterator<Item = HostStackRatio>,
+    ) {
+        self.dispatch_metadata
+            .local_call_infos()
+            .publish(info_table);
+        let largest = host_stack.into_iter().max();
+        self.host_stack
+            .set(largest.unwrap_or(HostStackRatio::NO_CALLS));
+    }
+
     #[inline]
-    pub(crate) fn publish_local_call_infos(&self, base: *const u8) {
-        self.dispatch_metadata.local_call_infos().publish(base);
+    pub(crate) fn host_stack(&self) -> HostStackRatio {
+        self.host_stack.get()
     }
 }
 

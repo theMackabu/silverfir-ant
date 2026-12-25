@@ -84,6 +84,7 @@ use crate::{
             dispatch_view::{
                 NativeLocalCallInfo32, NativeLocalCallInfo64, SelfAbsoluteFunctionRange,
             },
+            host_stack::HostStackRatio,
         },
         jit::template,
         jit::wasm::{context::CompileContext, decode, semantic_ir::SemanticProgram},
@@ -209,6 +210,7 @@ struct FunctionEmitSummary {
     entry: NativeRootEntry,
     internal_entry_addr: usize,
     text_len: usize,
+    host_stack: HostStackRatio,
     #[cfg(sf_has_guard_pages)]
     body_local_error_addr: usize,
     #[cfg(sf_jitdump)]
@@ -295,6 +297,7 @@ struct OwnedFunctionArtifact {
     #[cfg(sf_has_guard_pages)]
     body_local_error_offset: usize,
     internal_entry_offset: usize,
+    host_stack: HostStackRatio,
     #[cfg(sf_has_debug_regions)]
     debug_regions: collections::Vec<crate::vm::jit::arch::common::types::DebugRegion>,
 }
@@ -310,6 +313,7 @@ impl OwnedFunctionArtifact {
             #[cfg(sf_has_guard_pages)]
             body_local_error_offset: artifact.body_local_error_offset,
             internal_entry_offset: artifact.internal_entry_offset,
+            host_stack: artifact.host_stack,
             #[cfg(sf_has_debug_regions)]
             debug_regions: artifact.debug_regions,
         }
@@ -326,6 +330,7 @@ impl OwnedFunctionArtifact {
             #[cfg(sf_has_guard_pages)]
             body_local_error_offset: self.body_local_error_offset,
             internal_entry_offset: self.internal_entry_offset,
+            host_stack: self.host_stack,
             #[cfg(sf_has_debug_regions)]
             debug_regions: self.debug_regions,
         }
@@ -1015,6 +1020,7 @@ fn link_streaming_artifact(
         #[cfg(sf_has_guard_pages)]
         body_local_error_offset,
         internal_entry_offset,
+        host_stack,
         #[cfg(sf_has_debug_regions)]
         debug_regions,
     } = artifact;
@@ -1124,6 +1130,7 @@ fn link_streaming_artifact(
         entry,
         internal_entry_addr,
         text_len,
+        host_stack,
         #[cfg(sf_has_guard_pages)]
         body_local_error_addr: unsafe { executable.ptr(function_base + body_local_error_offset) }
             as usize,
@@ -1356,6 +1363,7 @@ fn finish_native_compile_streaming(
                         error_offset: function_base,
                         total_frame_slots: abi.total_frame_slots,
                         frame_prefix_slots: abi.frame_prefix_slots,
+                        host_stack: summary.host_stack,
                     }
                 })
             })
@@ -1431,7 +1439,8 @@ fn finish_native_compile_streaming(
         .map_err(WasmError::internal)?;
 
     let compiled = Rc::new(compiled_view.finish());
-    compiled.publish_local_call_infos(function_info_base);
+    let ratios = emitted.iter().flatten().map(|summary| summary.host_stack);
+    compiled.publish(function_info_base, ratios);
 
     for (func_idx, func) in module.functions.iter().enumerate() {
         let Some(spec) = func.spec() else {
@@ -1537,6 +1546,7 @@ fn load_code_cache(
             entry: unsafe { executable.fn_ptr::<NativeRootEntry>(cached.base) },
             internal_entry_addr: base + cached.internal_entry,
             text_len: cached.text_len,
+            host_stack: cached.host_stack,
             #[cfg(sf_has_guard_pages)]
             body_local_error_addr: base + cached.error_offset,
             #[cfg(sf_jitdump)]
@@ -1575,7 +1585,8 @@ fn load_code_cache(
         abi,
         aligned_consts,
     ));
-    compiled.publish_local_call_infos(function_info_base);
+    let ratios = emitted.iter().flatten().map(|summary| summary.host_stack);
+    compiled.publish(function_info_base, ratios);
     for (func_idx, func) in module.functions.iter().enumerate() {
         let Some(spec) = func.spec() else {
             continue;

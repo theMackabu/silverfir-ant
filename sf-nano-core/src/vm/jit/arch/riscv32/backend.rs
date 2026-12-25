@@ -250,6 +250,10 @@ impl<'a> ArchBackend<'a> for Riscv32Backend<'a> {
         self.core.text.emit_u32(enc::ret());
     }
 
+    fn host_bytes_per_call(&self) -> u32 {
+        (BODY_LINK_FRAME_SIZE + CALL_RECORD_SIZE) as u32
+    }
+
     fn lower_body_prelude(&mut self) {
         self.emit_addi(abi::stack_reg(), abi::stack_reg(), -BODY_LINK_FRAME_SIZE);
         self.emit_sw(abi::link_reg(), abi::stack_reg(), BODY_LINK_RA_OFFSET);
@@ -5012,6 +5016,7 @@ impl<'a> Riscv32Backend<'a> {
         let continuation_label = self.core.block_label(success.target)?;
         let continuation_is_fallthrough = fallthrough == Some(success.target);
 
+        self.core.note_call(frame_delta);
         emit_call_arg_lanes::<Self>(self, args)?;
 
         let callee_fp = self.alloc_jit_transfer_scratch();

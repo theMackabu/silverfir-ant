@@ -25,6 +25,7 @@ use crate::value_type::ValueType;
 use crate::vm::entities::{is_slot_type, Caller, HostCallback};
 use crate::vm::interpreter::{InterpInstance, InterpInstanceAccess};
 use crate::vm::link::{value_matches_type, InstanceToken, RefTypeOwner};
+use crate::vm::native_stack;
 use crate::vm::value::Value;
 use tracked_alloc::string::String;
 
@@ -173,20 +174,22 @@ pub(super) fn bind(
     )
 }
 
-/// Native stack to allow for one level of the host calling back into a guest.
-/// An optimized build uses about 4 KiB, without the callback's own frames.
+/// Native stack to allow for one level of the host calling back into a guest
+/// where the end of that stack is unknown. An optimized build uses about 4 KiB,
+/// without the callback's own frames.
 const NATIVE_BYTES_PER_REENTRY: usize = 6 * 1024;
 
-/// Begin a call from the embedder, unless too many are nested already. Every
-/// level also takes native stack, whose size the engine cannot see: a guest
-/// that needs no operand stack could otherwise recurse through the host until
-/// the process dies. The limit counts all instances of the world, and grows
-/// with the configured stack; the default suits a 2 MiB thread.
+/// Begin a call from the embedder. A guest that calls the host that calls a
+/// guest takes native stack at every level, and may need no operand stack at
+/// all. The interpreter stops before that stack ends, but where the end is
+/// unknown such calls are counted here instead, over all instances of the
+/// world. The limit grows with the configured stack; the default suits a 2 MiB
+/// thread.
 fn enter(token: InstanceToken) -> Result<InterpInstanceAccess<'static>, WasmError> {
     let nested = token.table.access.executions.get();
     let access = InterpInstanceAccess::checked_out(token);
     let stack = access.with_instance(|inst| inst.config().get_wasm_stack_bytes())?;
-    if nested > (stack / NATIVE_BYTES_PER_REENTRY).max(16) {
+    if native_stack::remaining().is_none() && nested > (stack / NATIVE_BYTES_PER_REENTRY).max(16) {
         return Err(WasmError::trap("call stack exhausted"));
     }
     Ok(access)

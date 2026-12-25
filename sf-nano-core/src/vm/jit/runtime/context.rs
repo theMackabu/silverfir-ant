@@ -42,8 +42,10 @@ use crate::{
                 NativeDispatchMetadata, NativeFixedCallTableEntry, NativeFixedCallTableView,
                 SelfAbsoluteFunctionRange,
             },
+            host_stack::HostStackRatio,
             layout::local_call_info_abi_layout,
         },
+        native_stack,
         tag::TagIdentity,
         value::{RefValue, FUNCADDR_TOP},
     },
@@ -156,6 +158,8 @@ pub(crate) struct NativeContext {
     dispatch_gp_unit_bytes: u8,
     stack: Option<NativeStack>,
     stack_top: *mut u64,
+    /// Host stack with which guests may use all of the wasm stack, once known.
+    ample_host_stack: usize,
     activations: u32,
     suspended_calls: u32,
     #[cfg(sf_call_trace)]
@@ -237,6 +241,7 @@ impl NativeContext {
         &mut self,
         compiled: &CompiledNativeModule,
         stack_bytes: usize,
+        host_reserve: usize,
     ) -> Result<(*mut u64, ActivationState), WasmError> {
         if self.activations != self.suspended_calls {
             return Err(WasmError::internal(
@@ -252,8 +257,37 @@ impl NativeContext {
             #[cfg(sf_has_guard_pages)]
             trap_kind: core::mem::replace(&mut self.trap_kind, 0),
         };
+        let base = match native_stack::remaining() {
+            Some(left) if left < self.ample_host_stack => {
+                self.start_on_short_stack(left, compiled.host_stack(), host_reserve)
+            }
+            _ => self.stack_top,
+        };
         self.activations += 1;
-        Ok((self.stack_top, state))
+        Ok((base, state))
+    }
+
+    /// Where to start with `left` bytes of host stack: so close to the end of
+    /// the wasm stack that this one overflows first. Every entry needs the
+    /// reserve, even of code that makes no calls.
+    #[cold]
+    fn start_on_short_stack(
+        &mut self,
+        left: usize,
+        ratio: HostStackRatio,
+        reserve: usize,
+    ) -> *mut u64 {
+        let free = self.stack_end as usize - self.stack_top as usize;
+        if self.activations == 0 {
+            // With the whole wasm stack free, enough now is enough always.
+            self.ample_host_stack = reserve.saturating_add(ratio.host_bytes_for(free));
+        }
+        let usable = match left.checked_sub(reserve) {
+            // Slots of the wasm stack hold up to 16 bytes.
+            Some(host_bytes) => free.min(ratio.wasm_bytes_for(host_bytes) & !15),
+            None => 0,
+        };
+        self.stack_top.wrapping_byte_add(free - usable)
     }
 
     #[inline(always)]
@@ -822,6 +856,7 @@ impl NativeContextBox {
                 dispatch_gp_unit_bytes: core::mem::size_of::<usize>() as u8,
                 stack: None,
                 stack_top: core::ptr::null_mut(),
+                ample_host_stack: usize::MAX,
                 activations: 0,
                 suspended_calls: 0,
                 #[cfg(sf_call_trace)]

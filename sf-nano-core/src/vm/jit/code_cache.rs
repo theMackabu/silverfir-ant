@@ -19,9 +19,10 @@ use crate::collections;
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::entities::ModuleInst;
 use crate::vm::jit::instance::JitInstance;
+use crate::vm::jit::runtime::host_stack::HostStackRatio;
 
 const MAGIC: u32 = 0x4343_4653;
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 4;
 const HEADER_BYTES: usize = 88;
 const FUNCTION_BYTES: usize = 40;
 const RELOC_BYTES: usize = 24;
@@ -46,6 +47,7 @@ pub(crate) struct CachedFunction {
     pub error_offset: usize,
     pub total_frame_slots: u16,
     pub frame_prefix_slots: u16,
+    pub host_stack: HostStackRatio,
 }
 
 /// What one compilation records so its code can be exported later.
@@ -339,7 +341,7 @@ pub(crate) fn export(
                 body.extend_from_slice(&(function.error_offset as u64).to_le_bytes());
                 body.extend_from_slice(&function.total_frame_slots.to_le_bytes());
                 body.extend_from_slice(&function.frame_prefix_slots.to_le_bytes());
-                body.extend_from_slice(&[0u8; 4]);
+                body.extend_from_slice(&function.host_stack.to_bits().to_le_bytes());
             }
             None => {
                 body.extend_from_slice(&ABSENT.to_le_bytes());
@@ -428,6 +430,7 @@ impl<'a> ParsedImage<'a> {
                 error_offset: usize::try_from(read_u64(record, 24)?).ok()?,
                 total_frame_slots: u16::from_le_bytes(record[32..34].try_into().ok()?),
                 frame_prefix_slots: u16::from_le_bytes(record[34..36].try_into().ok()?),
+                host_stack: HostStackRatio::from_bits(read_u32(record, 36)?),
             };
             let end = function.base.checked_add(function.text_len)?;
             if end > text_len

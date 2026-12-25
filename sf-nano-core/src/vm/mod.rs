@@ -30,6 +30,7 @@ pub(crate) mod imports;
 pub(crate) mod instance;
 pub(crate) mod link;
 pub(crate) mod memory;
+pub(crate) mod native_stack;
 pub(crate) mod tag;
 pub(crate) mod value;
 

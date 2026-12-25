@@ -241,7 +241,7 @@ fn recursion_without_any_operands_ends_too() {
             for _ in 0..2 {
                 depth.set(0);
                 assert!(world.handle().call(first, F, &[], &mut []).is_err());
-                assert!((300..400).contains(&depth.get()), "{}", depth.get());
+                assert!(depth.get() > 300, "{}", depth.get());
             }
         }
     });

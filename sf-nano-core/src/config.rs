@@ -21,6 +21,7 @@ pub struct Config {
     code_arena_bytes: usize,
     wasm_memory_max_pages: u32,
     wasm_stack_bytes: usize,
+    native_stack_reserve_bytes: usize,
     compiler_ram_budget_bytes: u32,
     parallel_compilation: bool,
     code_cache: bool,
@@ -42,6 +43,7 @@ impl Config {
             code_arena_bytes: DEFAULT_CODE_ARENA_BYTES,
             wasm_memory_max_pages: DEFAULT_WASM_MEMORY_MAX_PAGES,
             wasm_stack_bytes: DEFAULT_WASM_STACK_BYTES,
+            native_stack_reserve_bytes: DEFAULT_NATIVE_STACK_RESERVE_BYTES,
             compiler_ram_budget_bytes: DEFAULT_COMPILER_RAM_BUDGET_BYTES,
             parallel_compilation: DEFAULT_PARALLEL_COMPILATION,
             code_cache: false,
@@ -102,6 +104,22 @@ impl Config {
         self
     }
 
+    /// Native stack that guests leave free for the engine and for host
+    /// functions. A guest that would go deeper traps with a stack overflow.
+    /// Raise it when host functions need more than the default 64 KiB.
+    ///
+    /// This protects threads on the stack the system gave them. The end of any
+    /// other stack, such as a fiber's or a coroutine's, is unknown, and so is
+    /// every stack's in builds without std. There a guest can overflow it and
+    /// end the process. An embedder can make that less likely with a stack
+    /// well above `wasm_stack_bytes`, and by bounding how deep host functions
+    /// call back in.
+    #[must_use]
+    pub const fn native_stack_reserve_bytes(mut self, bytes: usize) -> Self {
+        self.native_stack_reserve_bytes = bytes;
+        self
+    }
+
     /// Per-function compile-time RAM budget. A function estimated above it
     /// takes the template path instead of the full pipeline.
     #[must_use]
@@ -137,6 +155,10 @@ impl Config {
     #[inline]
     pub const fn get_wasm_stack_bytes(&self) -> usize {
         self.wasm_stack_bytes
+    }
+    #[inline]
+    pub const fn get_native_stack_reserve_bytes(&self) -> usize {
+        self.native_stack_reserve_bytes
     }
     #[inline]
     pub const fn get_compiler_ram_budget_bytes(&self) -> u32 {
@@ -208,6 +230,7 @@ const DEFAULT_CODE_ARENA_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CODE_ARENA_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(sf_os_none))]
 const DEFAULT_WASM_MEMORY_MAX_PAGES: u32 = 65536;
+const DEFAULT_NATIVE_STACK_RESERVE_BYTES: usize = 64 * 1024;
 /// 2 MiB, matching the former `constants::MAX_STACK_SIZE`.
 #[cfg(not(sf_os_none))]
 const DEFAULT_WASM_STACK_BYTES: usize = 2 * 1024 * 1024;

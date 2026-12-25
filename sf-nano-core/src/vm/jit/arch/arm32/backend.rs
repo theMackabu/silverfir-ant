@@ -172,6 +172,11 @@ impl<'a> ArchBackend<'a> for Arm32Backend<'a> {
         emit_shared_epilogue(&mut self.core.text);
     }
 
+    fn host_bytes_per_call(&self) -> u32 {
+        // The link save, the saved registers, then the call record.
+        8 + self.preserved_dynamic_save_bytes() + 8
+    }
+
     /// Body entry prelude. Reached via `bl` from either the public stub or
     /// another SF function. Pushes the live LR onto the host stack so the
     /// body can freely make nested `bl`s without losing the BL return
@@ -1046,6 +1051,7 @@ impl<'a> Arm32Backend<'a> {
     ) -> Result<(), WasmError> {
         let fp_reg = map_fixed_reg(MACHINE_FP_REG);
         let body_local_error_label = self.core.body_local_error_label;
+        self.core.note_call(frame_delta);
         emit_call_arg_lanes::<Self>(self, args)?;
 
         let callee_fp_idx = self.gp_scratch.alloc();
