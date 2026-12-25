@@ -728,3 +728,49 @@ fn a_catch_drops_nothing_that_is_still_in_use() {
         }
     }
 }
+
+/// Nothing limits how deep a module nests, so no pass may recurse into it.
+#[test]
+fn a_call_can_be_under_very_many_try_tables() {
+    const DEPTH: u32 = 20_000;
+    let number = |mut value: u32| {
+        let mut bytes = Vec::new();
+        while value > 127 {
+            bytes.push(value as u8 | 128);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
+        bytes
+    };
+    let section =
+        |id: u8, content: &[u8]| [&[id][..], &number(content.len() as u32), content].concat();
+    // (block (try_table (catch 0 $block) .. (call 1) ..)), and a throw.
+    let mut nest = vec![0, 0x02, 0x40];
+    for depth in 0..DEPTH {
+        nest.extend([0x1f, 0x40, 1, 0, 0]);
+        nest.extend(number(depth));
+    }
+    nest.extend([0x10, 1]);
+    nest.extend(vec![0x0b; DEPTH as usize + 2]);
+    let throw = [0, 0x03, 0x40, 0x41, 0, 0x0d, 0, 0x0b, 0x08, 0, 0x0b];
+    let bodies = [
+        &[2],
+        &number(nest.len() as u32)[..],
+        &nest,
+        &[throw.len() as u8],
+        &throw,
+    ];
+    let wasm = [
+        b"\0asm\x01\0\0\0".to_vec(),
+        section(1, &[1, 0x60, 0, 0]),
+        section(3, &[2, 0, 0]),
+        section(13, &[1, 0, 0]),
+        section(7, b"\x01\x03run\0\0"),
+        section(10, &bodies.concat()),
+    ]
+    .concat();
+    for &tier in Tier::ALL {
+        let mut instance = Instance::new(&engine(tier), &wasm, &[]).expect("instance");
+        instance.invoke("run", &[]).expect("caught");
+    }
+}

@@ -693,38 +693,41 @@ impl<'a> DecodeContext<'a> {
     }
 
     /// The handler of the innermost `try_table` around here that has clauses.
+    /// A handler is made when first asked for, after the ones around it.
     fn innermost_handler(&mut self) -> Option<usize> {
-        self.handler_within(self.control.len())
-    }
-
-    /// The same among the outermost `depth` frames. A handler is made when
-    /// first asked for.
-    fn handler_within(&mut self, depth: usize) -> Option<usize> {
         if self.unreachable {
             return None;
         }
-        let frame_idx = self.control[..depth]
-            .iter()
-            .rposition(|frame| !frame.try_catches.is_empty())?;
-        if let Some(handler) = self.control[frame_idx].handler {
-            return Some(handler);
+        // Not recursive: nothing limits how deep a module nests.
+        let mut missing = collections::Vec::new();
+        let mut innermost = None;
+        for (frame_idx, frame) in self.control.iter().enumerate().rev() {
+            if frame.handler.is_some() {
+                innermost = frame.handler;
+                break;
+            }
+            if !frame.try_catches.is_empty() {
+                missing.push(frame_idx);
+            }
         }
-        let enclosing = self.handler_within(frame_idx);
-        let frame = &mut self.control[frame_idx];
-        let handler = self.handlers.len();
-        frame.handler = Some(handler);
-        self.handlers.push(Handler {
-            try_op: frame.try_op?,
-            stack: self.type_stack[..frame.start_height].to_vec().into(),
-            kept: frame
-                .try_catches
-                .iter()
-                .map(|clause| clause.target_start_height as u16)
-                .collect(),
-            entries: collections::Vec::new(),
-            enclosing,
-        });
-        Some(handler)
+        for frame_idx in missing.into_iter().rev() {
+            let frame = &mut self.control[frame_idx];
+            let handler = self.handlers.len();
+            frame.handler = Some(handler);
+            self.handlers.push(Handler {
+                try_op: frame.try_op?,
+                stack: self.type_stack[..frame.start_height].to_vec().into(),
+                kept: frame
+                    .try_catches
+                    .iter()
+                    .map(|clause| clause.target_start_height as u16)
+                    .collect(),
+                entries: collections::Vec::new(),
+                enclosing: innermost,
+            });
+            innermost = Some(handler);
+        }
+        innermost
     }
 
     /// Sends exceptions that the call just emitted lets out to the handler
