@@ -815,11 +815,7 @@ impl<'a> BlockLowerContext<'a> {
         &mut self,
         count: usize,
     ) -> Result<collections::Vec<MachineReg>, WasmError> {
-        debug_assert!(
-            count <= self.borrow_limit(),
-            "an op borrows {count} GP lanes but scratch_lanes reserves {}",
-            self.borrow_limit(),
-        );
+        self.count_borrowed(count);
         self.borrow_gp_dynamic_regs_if_free(count)?.ok_or_else(|| {
             WasmError::internal("native lowering requires free GP dynamic registers")
         })
