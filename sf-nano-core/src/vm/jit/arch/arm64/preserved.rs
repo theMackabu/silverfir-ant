@@ -3,7 +3,10 @@
 //! calls these helpers when it needs to make a preserved call.
 
 use crate::error::WasmError;
-use crate::vm::jit::machine::machine_ir::{MachineValue, MACHINE_CTX_REG};
+use crate::vm::jit::machine::{
+    machine_ir::{MachineReg, MachineValue, MACHINE_CTX_REG, MACHINE_FIXED_REG_COUNT},
+    peephole::helpers::reg_live_after,
+};
 
 use super::backend::Arm64Backend;
 use super::inst::{materialize_u64_into, prepare_gp};
@@ -93,46 +96,44 @@ impl<'a> Arm64Backend<'a> {
 
     /// Raw infallible host calls have no VM-level side effects beyond their
     /// explicit memory range, so normal machine liveness is sufficient here.
+    /// Every lane a C call may change is asked about, whether or not the body
+    /// writes it: a parameter lives in the register it arrived in. Outside a
+    /// known op position, save them all.
     fn refresh_infallible_helper_save_sets(&mut self) {
-        use crate::vm::jit::arch::common::core::FunctionBody;
-        use crate::vm::jit::machine::peephole::helpers::reg_live_after;
-
-        self.helper_saved_gp.clear();
-        self.helper_saved_fp.clear();
-        let FunctionBody::Mir(function) = self.core.body else {
-            self.helper_saved_gp
-                .extend_from_slice(abi::gp_dynamic_caller_saved_regs());
-            self.helper_saved_fp
-                .extend_from_slice(abi::fp_dynamic_caller_saved_regs());
-            return;
+        let position = self
+            .core
+            .current_block
+            .zip(self.core.current_op_index)
+            .and_then(|(id, op_index)| {
+                let mut blocks = self.core.mir_blocks().ok()?.iter();
+                let block = blocks.find(|block| block.id == id)?;
+                Some((block.ops.get(op_index + 1..)?, &block.terminator))
+            });
+        let live = |reg| {
+            position
+                .is_none_or(|(remaining, terminator)| reg_live_after(remaining, terminator, reg))
         };
-        let Some(block_id) = self.core.current_block else {
-            return;
-        };
-        let Some(op_index) = self.core.current_op_index else {
-            return;
-        };
-        let Some(block) = function
-            .program
-            .blocks
-            .iter()
-            .find(|block| block.id == block_id)
-        else {
-            return;
-        };
-        let remaining = block.ops.get(op_index + 1..).unwrap_or(&[]);
-        for index in 0..self.helper_gp_candidates.len() {
-            let (machine, mapped) = self.helper_gp_candidates[index];
-            if reg_live_after(remaining, &block.terminator, machine) {
-                self.helper_saved_gp.push(mapped);
-            }
-        }
-        for index in 0..self.helper_fp_candidates.len() {
-            let (machine, mapped) = self.helper_fp_candidates[index];
-            if reg_live_after(remaining, &block.terminator, machine) {
-                self.helper_saved_fp.push(mapped);
-            }
-        }
+        let backend = self.core.compiled.backend();
+        let gp = (MACHINE_FIXED_REG_COUNT..backend.first_fp_reg())
+            .map(MachineReg)
+            .filter_map(|reg| Some((reg, abi::map_reg(reg).ok()?)))
+            .filter(|(reg, mapped)| {
+                abi::gp_dynamic_caller_saved_regs().contains(mapped) && live(*reg)
+            })
+            .map(|(_, mapped)| mapped)
+            .collect();
+        let fp = (0..abi::FP_MACHINE_REG_COUNT)
+            .filter_map(|index| {
+                let reg = MachineReg(backend.first_fp_reg() + index as u16);
+                Some((reg, abi::fp_machine_reg(index)?))
+            })
+            .filter(|(reg, mapped)| {
+                abi::fp_dynamic_caller_saved_regs().contains(mapped) && live(*reg)
+            })
+            .map(|(_, mapped)| mapped)
+            .collect();
+        self.helper_saved_gp = gp;
+        self.helper_saved_fp = fp;
     }
 
     /// Store a u32 immediate into an I/O slot.

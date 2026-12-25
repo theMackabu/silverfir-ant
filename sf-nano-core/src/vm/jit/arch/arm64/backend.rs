@@ -137,8 +137,6 @@ struct DirectCallFallbackVeneer {
 }
 
 struct Arm64BodyAnalysis {
-    helper_gp_candidates: collections::Vec<(MachineReg, Arm64Reg)>,
-    helper_fp_candidates: collections::Vec<(MachineReg, Arm64FpReg)>,
     bulk_memset_target: Option<Arm64Reg>,
     bulk_memmove_target: Option<Arm64Reg>,
     has_body_host_frame: bool,
@@ -150,11 +148,7 @@ pub(crate) struct Arm64Backend<'a> {
     pub(super) fixups: collections::Vec<BranchFixup>,
     pub(super) gp_scratch: ScratchPool<Arm64Reg, 2>,
     pub(super) fp_scratch: ScratchPool<Arm64FpReg, 2>,
-    /// Caller-clobbered dynamic lanes that this function can actually use.
-    /// Preserved helper calls only spill these lanes, instead of the entire
-    /// architectural volatile bank.
-    pub(super) helper_gp_candidates: collections::Vec<(MachineReg, Arm64Reg)>,
-    pub(super) helper_fp_candidates: collections::Vec<(MachineReg, Arm64FpReg)>,
+    /// Lanes saved around the helper call being emitted.
     pub(super) helper_saved_gp: collections::Vec<Arm64Reg>,
     pub(super) helper_saved_fp: collections::Vec<Arm64FpReg>,
     /// Deferred direct-call veneers. Flushed by
@@ -256,24 +250,17 @@ impl<'a> Arm64Backend<'a> {
     fn analyze_body(core: &CompilerCore<'a>) -> Arm64BodyAnalysis {
         let FunctionBody::Mir(function) = core.body else {
             return Arm64BodyAnalysis {
-                helper_gp_candidates: collections::Vec::new(),
-                helper_fp_candidates: collections::Vec::new(),
                 bulk_memset_target: None,
                 bulk_memmove_target: None,
                 has_body_host_frame: true,
             };
         };
-        let config = core.compiled.backend();
-        let mut defined = collections::vec![false; config.total_reg_count() as usize];
         let mut needs_memset = false;
         let mut needs_memmove = false;
         let mut used_phys = [false; 32];
         let mut has_body_host_frame = !function.preserved_clobbers.is_empty();
         for block in &function.program.blocks {
             for param in &block.params {
-                if let Some(slot) = defined.get_mut(param.reg.0 as usize) {
-                    *slot = true;
-                }
                 if let Ok(reg) = abi::map_reg(param.reg) {
                     used_phys[reg.index() as usize] = true;
                     has_body_host_frame |= !param.ty.is_fp() && reg == abi::host_lr_reg();
@@ -291,9 +278,6 @@ impl<'a> Arm64Backend<'a> {
                 }
                 has_body_host_frame |= arm64_inst_lowers_to_inline_native_call(&inst.kind);
                 inst.kind.for_each_defined_reg(|machine| {
-                    if let Some(slot) = defined.get_mut(machine.0 as usize) {
-                        *slot = true;
-                    }
                     if let Ok(reg) = abi::map_reg(machine) {
                         used_phys[reg.index() as usize] = true;
                         has_body_host_frame |= reg == abi::host_lr_reg();
@@ -333,33 +317,7 @@ impl<'a> Arm64Backend<'a> {
         let memmove_target = needs_memmove.then(|| available.next()).flatten();
         let memset_target = needs_memset.then(|| available.next()).flatten();
 
-        let mut gp = collections::Vec::new();
-        let mut fp = collections::Vec::new();
-        for (index, is_defined) in defined.into_iter().enumerate() {
-            if !is_defined {
-                continue;
-            }
-            let reg = MachineReg(index as u16);
-            if core.is_fp_reg(reg) {
-                let Some(fp_index) = crate::vm::jit::machine::machine_ir::fp_reg_index(reg, config)
-                else {
-                    continue;
-                };
-                let Some(mapped) = abi::fp_machine_reg(fp_index) else {
-                    continue;
-                };
-                if abi::fp_dynamic_caller_saved_regs().contains(&mapped) {
-                    fp.push((reg, mapped));
-                }
-            } else if let Ok(mapped) = abi::map_reg(reg) {
-                if abi::gp_dynamic_caller_saved_regs().contains(&mapped) {
-                    gp.push((reg, mapped));
-                }
-            }
-        }
         Arm64BodyAnalysis {
-            helper_gp_candidates: gp,
-            helper_fp_candidates: fp,
             bulk_memset_target: memset_target,
             bulk_memmove_target: memmove_target,
             has_body_host_frame,
@@ -793,10 +751,8 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
             fixups: collections::Vec::new(),
             gp_scratch: abi::new_gp_scratch_pool(),
             fp_scratch: abi::new_fp_scratch_pool(),
-            helper_saved_gp: collections::Vec::with_capacity(analysis.helper_gp_candidates.len()),
-            helper_saved_fp: collections::Vec::with_capacity(analysis.helper_fp_candidates.len()),
-            helper_gp_candidates: analysis.helper_gp_candidates,
-            helper_fp_candidates: analysis.helper_fp_candidates,
+            helper_saved_gp: collections::Vec::new(),
+            helper_saved_fp: collections::Vec::new(),
             pending_direct_calls: collections::Vec::new(),
             fp_literals: super::fp_literals::FpLiteralPool::default(),
             pending_op: None,
