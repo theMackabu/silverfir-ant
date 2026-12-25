@@ -8,6 +8,7 @@
 
 mod block_lists;
 mod call_abi;
+mod dominators;
 mod gp32;
 #[cfg(any(sf_backend_armv7a, sf_backend_thumbm, sf_backend_riscv32))]
 pub(crate) mod low32_liveness;

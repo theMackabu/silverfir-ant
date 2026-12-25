@@ -9,11 +9,8 @@ use crate::{
         jit::machine::machine_ir::MachineStorageType,
         jit::middle::{
             cell::CellId,
-            ssa_ir::{
-                ir::{
-                    EntryCacheRequirement, SsaBlock, SsaCallOp, SsaOp, SsaProgram, SsaTerminator,
-                },
-                target::SsaTarget,
+            ssa_ir::ir::{
+                EntryCacheRequirement, SsaBlock, SsaCallOp, SsaOp, SsaProgram, SsaTerminator,
             },
         },
     },
@@ -21,6 +18,7 @@ use crate::{
 
 use super::{
     block_lists::BlockLists,
+    dominators::Dominators,
     lower_cached_cells::{CachedCell, CachedCells},
     lower_context::{EntryCacheParam, ValueRegs},
     lower_module::{preferred_fp_dynamic_reg, preferred_gp_dynamic_reg},
@@ -88,11 +86,11 @@ pub(super) fn compute_block_entry_cache_params(
     // through the plan).
     let call_preserve_preferences =
         preferred_preserved_for_cached(cached_cells, preferred_preserved);
-    let predecessors = compute_predecessors(program);
-    let rpo = compute_reverse_postorder(program);
-    let idom =
-        compute_immediate_dominators(program.blocks.len(), program.entry, &predecessors, &rpo);
-    let idom_children = build_idom_children(program.blocks.len(), program.entry.as_usize(), &idom);
+    let (successors, predecessors) = compute_edges(program);
+    let entry_index = program.entry.as_usize();
+    let dominators = Dominators::compute(&successors, &predecessors, entry_index);
+    let idom_children =
+        build_idom_children(program.blocks.len(), entry_index, dominators.immediate());
     let bank_cells = compute_block_bank_slots(program, cached_cells, &cell_meta);
 
     let lanes = cached_cells.len();
@@ -352,105 +350,22 @@ pub(super) fn is_local_jit_call(
     }
 }
 
-fn compute_predecessors(program: &SsaProgram) -> BlockLists {
+/// Each block's successors and predecessors.
+fn compute_edges(program: &SsaProgram) -> (BlockLists, BlockLists) {
     let block_count = program.blocks.len();
     let mut edges = collections::Vec::with_capacity(block_count * 2);
     for (block_index, block) in program.blocks.iter().enumerate() {
         for_each_block_successor(&block.terminator, |target| {
             if target < block_count {
-                edges.push((target, block_index));
+                edges.push((block_index, target));
             }
         });
     }
-    BlockLists::from_pairs(block_count, &edges)
-}
-
-fn compute_reverse_postorder(program: &SsaProgram) -> collections::Vec<usize> {
-    let mut seen = collections::vec![false; program.blocks.len()];
-    let mut order = collections::Vec::with_capacity(program.blocks.len());
-    let mut stack = collections::vec![(program.entry.as_usize(), false)];
-    while let Some((block_index, expanded)) = stack.pop() {
-        if block_index >= program.blocks.len() {
-            continue;
-        }
-        if expanded {
-            order.push(block_index);
-            continue;
-        }
-        if seen[block_index] {
-            continue;
-        }
-        seen[block_index] = true;
-        stack.push((block_index, true));
-        for_each_block_successor_reverse(&program.blocks[block_index].terminator, |succ_index| {
-            if succ_index < program.blocks.len() && !seen[succ_index] {
-                stack.push((succ_index, false));
-            }
-        });
+    let successors = BlockLists::from_pairs(block_count, &edges);
+    for (source, target) in &mut edges {
+        core::mem::swap(source, target);
     }
-    order.reverse();
-    order
-}
-
-fn compute_immediate_dominators(
-    block_count: usize,
-    entry: SsaTarget,
-    predecessors: &BlockLists,
-    rpo: &[usize],
-) -> collections::Vec<Option<usize>> {
-    let mut rpo_index = collections::vec![usize::MAX; block_count];
-    for (index, &block_index) in rpo.iter().enumerate() {
-        if block_index < block_count {
-            rpo_index[block_index] = index;
-        }
-    }
-
-    let entry_index = entry.as_usize();
-    let mut idom = collections::vec![None; block_count];
-    if entry_index >= block_count {
-        return idom;
-    }
-    idom[entry_index] = Some(entry_index);
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &block_index in rpo.iter().skip(1) {
-            let mut preds = predecessors[block_index]
-                .iter()
-                .copied()
-                .filter(|pred| idom[*pred].is_some());
-            let Some(mut new_idom) = preds.next() else {
-                continue;
-            };
-            for pred in preds {
-                new_idom = intersect_idom(&idom, &rpo_index, pred, new_idom);
-            }
-            if idom[block_index] != Some(new_idom) {
-                idom[block_index] = Some(new_idom);
-                changed = true;
-            }
-        }
-    }
-
-    idom
-}
-
-fn intersect_idom(
-    idom: &[Option<usize>],
-    rpo_index: &[usize],
-    mut lhs: usize,
-    mut rhs: usize,
-) -> usize {
-    while lhs != rhs {
-        while rpo_index[lhs] > rpo_index[rhs] {
-            lhs = idom[lhs].expect("reachable block must have idom");
-        }
-        while rpo_index[rhs] > rpo_index[lhs] {
-            rhs = idom[rhs].expect("reachable block must have idom");
-        }
-    }
-    lhs
+    (successors, BlockLists::from_pairs(block_count, &edges))
 }
 
 fn build_idom_children(
@@ -1488,37 +1403,6 @@ fn regs_for_segment(
     }
 }
 
-fn for_each_block_successor_reverse(terminator: &SsaTerminator, mut visit: impl FnMut(usize)) {
-    match terminator {
-        SsaTerminator::Goto(edge) => visit(edge.target.as_usize()),
-        SsaTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => {
-            visit(else_edge.target.as_usize());
-            visit(then_edge.target.as_usize());
-        }
-        SsaTerminator::OnThrow { next, handler } => {
-            visit(handler.target.as_usize());
-            visit(next.target.as_usize());
-        }
-        SsaTerminator::BrTable { entries, .. } => {
-            for entry in entries.iter().rev() {
-                visit(entry.target.as_usize());
-            }
-        }
-        SsaTerminator::Return { .. }
-        | SsaTerminator::ReturnScalar { .. }
-        | SsaTerminator::TailCallDirect { .. }
-        | SsaTerminator::TailCallIndirect { .. }
-        | SsaTerminator::TailCallRef { .. }
-        | SsaTerminator::TrapUnreachable
-        | SsaTerminator::EhThrow { .. }
-        | SsaTerminator::EhThrowRef { .. } => {}
-    }
-}
-
 pub(super) fn for_each_block_successor(terminator: &SsaTerminator, mut visit: impl FnMut(usize)) {
     match terminator {
         SsaTerminator::Goto(edge) => visit(edge.target.as_usize()),
@@ -1553,7 +1437,7 @@ pub(super) fn for_each_block_successor(terminator: &SsaTerminator, mut visit: im
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::jit::middle::ssa_ir::ir::SsaEdge;
+    use crate::vm::jit::middle::ssa_ir::{ir::SsaEdge, target::SsaTarget};
 
     fn long_linear_program(block_count: usize) -> SsaProgram {
         let blocks = (0..block_count)
@@ -1581,18 +1465,6 @@ mod tests {
             blocks,
             ..SsaProgram::default()
         }
-    }
-
-    #[test]
-    fn reverse_postorder_handles_long_linear_cfg_without_recursion() {
-        let block_count = 12_000;
-        let program = long_linear_program(block_count);
-
-        let rpo = compute_reverse_postorder(&program);
-
-        assert_eq!(rpo.len(), block_count);
-        assert_eq!(rpo.first().copied(), Some(0));
-        assert_eq!(rpo.last().copied(), Some(block_count - 1));
     }
 
     #[test]

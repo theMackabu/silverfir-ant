@@ -3,6 +3,7 @@
 
 use crate::collections;
 use crate::vm::jit::machine::block_lists::BlockLists;
+use crate::vm::jit::machine::dominators::Dominators;
 use crate::vm::jit::machine::machine_ir::{
     MachineBlock, MachineBlockId, MachineReg, MachineTerminator, MachineValue,
 };
@@ -61,14 +62,17 @@ pub(super) fn analyze_loop_graph(blocks: &[MachineBlock], entry: MachineBlockId)
     // backward SCC edge as a latch manufactures many overlapping pseudo-loops
     // in large irreducible components.
     let entry_index = block_index_for_id(blocks, entry);
-    let immediate_dominators = entry_index
-        .map(|entry| compute_immediate_dominators(&successors, &predecessors, entry))
-        .unwrap_or_else(|| collections::vec![None; blocks.len()]);
+    let dominators = Dominators::compute(
+        &successors,
+        &predecessors,
+        entry_index.unwrap_or(blocks.len()),
+    )
+    .intervals();
     // `edges` holds each edge once, so no header lists a latch twice.
     let latches = edges
         .iter()
         .filter(|edge| is_backward(edge))
-        .filter(|&&(source, target)| dominates(&immediate_dominators, target, source))
+        .filter(|&&(source, target)| dominators.dominates(target, source))
         .map(|&(source, target)| (target, source))
         .collect::<collections::Vec<_>>();
 
@@ -87,94 +91,6 @@ pub(super) fn analyze_loop_graph(blocks: &[MachineBlock], entry: MachineBlockId)
         predecessors,
         latches_by_header,
         loops,
-    }
-}
-
-fn compute_immediate_dominators(
-    successors: &BlockLists,
-    predecessors: &BlockLists,
-    entry: usize,
-) -> collections::Vec<Option<usize>> {
-    let mut visited = collections::vec![false; successors.len()];
-    let mut reverse_postorder = collections::Vec::with_capacity(successors.len());
-    let mut dfs = collections::vec![(entry, 0usize)];
-    visited[entry] = true;
-    while let Some((block, next_successor)) = dfs.last_mut() {
-        if let Some(&successor) = successors[*block].get(*next_successor) {
-            *next_successor += 1;
-            if !visited[successor] {
-                visited[successor] = true;
-                dfs.push((successor, 0));
-            }
-        } else {
-            let (block, _) = dfs.pop().unwrap();
-            reverse_postorder.push(block);
-        }
-    }
-    reverse_postorder.reverse();
-
-    let mut rpo_index = collections::vec![usize::MAX; successors.len()];
-    for (index, &block) in reverse_postorder.iter().enumerate() {
-        rpo_index[block] = index;
-    }
-    let mut idom = collections::vec![None; successors.len()];
-    idom[entry] = Some(entry);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &block in reverse_postorder.iter().skip(1) {
-            let mut reachable_predecessors = predecessors[block]
-                .iter()
-                .copied()
-                .filter(|predecessor| idom[*predecessor].is_some());
-            let Some(mut new_idom) = reachable_predecessors.next() else {
-                continue;
-            };
-            for predecessor in reachable_predecessors {
-                new_idom = intersect_dominators(&idom, &rpo_index, predecessor, new_idom);
-            }
-            if idom[block] != Some(new_idom) {
-                idom[block] = Some(new_idom);
-                changed = true;
-            }
-        }
-    }
-
-    idom
-}
-
-fn intersect_dominators(
-    idom: &[Option<usize>],
-    rpo_index: &[usize],
-    mut lhs: usize,
-    mut rhs: usize,
-) -> usize {
-    while lhs != rhs {
-        while rpo_index[lhs] > rpo_index[rhs] {
-            lhs = idom[lhs].expect("reachable block must have an immediate dominator");
-        }
-        while rpo_index[rhs] > rpo_index[lhs] {
-            rhs = idom[rhs].expect("reachable block must have an immediate dominator");
-        }
-    }
-    lhs
-}
-
-fn dominates(idom: &[Option<usize>], dominator: usize, mut block: usize) -> bool {
-    if idom.get(block).copied().flatten().is_none() {
-        return false;
-    }
-    loop {
-        if block == dominator {
-            return true;
-        }
-        let Some(parent) = idom[block] else {
-            return false;
-        };
-        if parent == block {
-            return false;
-        }
-        block = parent;
     }
 }
 
