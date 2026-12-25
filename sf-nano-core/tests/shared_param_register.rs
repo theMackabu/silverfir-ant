@@ -63,3 +63,72 @@ fn a_read_survives_the_death_of_another_read_of_the_same_param() {
         assert_eq!(run(ty, &body, old.clone()), old, "{body}");
     }
 }
+
+/// Reads `parameter`, puts `pressure` temporaries on the stack and runs `op`,
+/// which uses up another read of it as its address and leaves an `i32`.
+/// Returns the sum of all that and what it should be.
+fn address_beside_another_read(
+    params: usize,
+    parameter: usize,
+    pressure: usize,
+    op: &str,
+) -> (Value, Value) {
+    let address = |index: usize| 16 + 8 * index as i32;
+    let loads: String = (0..pressure)
+        .map(|index| format!("(i32.load offset={} (i32.const 256))", 4 * index))
+        .collect();
+    let adds = "i32.add ".repeat(pressure + 1);
+    let numbers: String = (1..=16).map(|n| format!("\\{n:02x}\\00\\00\\00")).collect();
+    let wasm = wat::parse_str(format!(
+        r#"(module
+            (memory 1) (table 128 funcref) (data (i32.const 256) "{numbers}")
+            (func (export "run") (param {}) (result i32)
+              (local.get {parameter}) {loads} (local.get {parameter}) {op} {adds}))"#,
+        "i32 ".repeat(params)
+    ))
+    .unwrap();
+    let mut instance = Instance::new(&Engine::new(Config::new()).unwrap(), &wasm, &[])
+        .unwrap_or_else(|error| panic!("{op}, {params} parameters, {pressure} loads: {error:?}"));
+    let arguments: Vec<Value> = (0..params).map(|n| Value::I32(address(n))).collect();
+    let sum = address(parameter) + (1..=pressure as i32).sum::<i32>() + 5;
+    let result = instance.invoke("run", &arguments).unwrap()[0].clone();
+    (result, Value::I32(sum))
+}
+
+/// An op may compute its effective address in the register of an address that
+/// dies there. With more and more registers in use, the parameter is stored to
+/// the frame at some point, and its register is then an ordinary one that both
+/// reads still share.
+#[test]
+fn an_address_is_not_computed_over_another_read_of_the_same_param() {
+    for op in [
+        "(i32.const 7) i32.store (i32.const 5)",
+        "(i64.const 7) i64.store (i32.const 5)",
+        "(f64.const 7) f64.store (i32.const 5)",
+        "f32.load i32.trunc_f32_s (i32.const 5) i32.add",
+        "f64.load i32.trunc_f64_s (i32.const 5) i32.add",
+        "i64.load i32.wrap_i64 (i32.const 5) i32.add",
+        "table.get 0 ref.is_null (i32.const 4) i32.add",
+        #[cfg(all(sf_jit, sf_has_simd))]
+        "v128.load i32x4.extract_lane 0 (i32.const 5) i32.add",
+        #[cfg(all(sf_jit, sf_has_simd))]
+        "(v128.const i64x2 7 7) v128.store (i32.const 5)",
+        #[cfg(all(sf_jit, sf_has_simd))]
+        "(v128.const i64x2 7 7) v128.load32_lane 0 i32x4.extract_lane 0 (i32.const 5) i32.add",
+        #[cfg(all(sf_jit, sf_has_simd))]
+        "(v128.const i64x2 7 7) v128.store32_lane 0 (i32.const 5)",
+    ] {
+        for params in 1..=4 {
+            for parameter in 0..params {
+                for pressure in 0..=14 {
+                    let (result, sum) =
+                        address_beside_another_read(params, parameter, pressure, op);
+                    assert_eq!(
+                        result, sum,
+                        "{op}, parameter {parameter} of {params}, {pressure} loads"
+                    );
+                }
+            }
+        }
+    }
+}
