@@ -259,6 +259,8 @@ fn call_host_slots(
     let outcome = (callback.call)(args, &mut returned);
     let ctx = unsafe { &mut *ctx };
     ctx.resume_from_call(stack_top);
+    // A handler that catches what the callee threw reads the views too.
+    ctx.sync_views();
     match outcome {
         Ok(()) => {}
         Err(WasmError {
@@ -271,7 +273,6 @@ fn call_host_slots(
         }) => return Err(trap_error("slot callbacks cannot throw Wasm exceptions")),
         Err(other) => return Err(other),
     }
-    ctx.sync_views();
 
     for (index, (slot, ty)) in returned.iter().zip(func_type.results()).enumerate() {
         let raw = match ty {
@@ -475,6 +476,8 @@ fn invoke_runtime_target(
     let outcome = runtime::eval_access(target, local_index, &args, &mut ret_vals);
     let ctx = unsafe { &mut *ctx };
     ctx.resume_from_call(stack_top);
+    // A handler that catches what the callee threw reads the views too.
+    ctx.sync_views();
     match outcome {
         Ok(()) => {}
         Err(WasmError {
@@ -496,8 +499,6 @@ fn invoke_runtime_target(
         }) => return pass_on_exception(ctx, exn, tag),
         Err(other) => return Err(other),
     };
-
-    ctx.sync_views();
 
     {
         let frame_owner = ctx

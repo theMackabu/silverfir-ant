@@ -1,8 +1,11 @@
 //! A `try_table` catches what the functions called in it throw.
 
+use std::{cell::Cell, rc::Rc};
+
 use sf_nano_core::value_type::RefType;
 use sf_nano_core::{
-    Caller, Config, Engine, Import, Instance, Module, RefValue, RuntimeWorld, Tier, Value,
+    Caller, Config, Engine, FunctionType, Import, Instance, Limits, Module, RefValue, RuntimeWorld,
+    Tier, Value,
 };
 
 fn engine(tier: Tier) -> Engine {
@@ -340,6 +343,68 @@ fn memory_grown_before_the_throw_is_usable_in_the_handler() {
     check(source, &[], &[Value::I32(77)]);
 }
 
+/// So does the handler that catches what the host throws.
+#[test]
+fn memory_grown_by_the_host_before_it_throws_is_usable_in_the_handler() {
+    let wasm = wat::parse_str(
+        r#"(module
+        (import "host" "memory" (memory 1 20))
+        (import "host" "values" (func $values))
+        (import "host" "slots" (func $slots))
+        (tag $e (export "e"))
+        (func (export "throw") (throw $e))
+        (func (export "values") (result i32 i32) (local $before i32)
+            (local.set $before (i32.load (i32.const 0)))
+            (block $h (try_table (catch $e $h) (call $values)) unreachable)
+            (i32.store (i32.const 1000000) (i32.const 77))
+            (memory.size)
+            (i32.add (local.get $before) (i32.load (i32.const 1000000))))
+        (func (export "slots") (result i32 i32) (local $before i32)
+            (local.set $before (i32.load (i32.const 0)))
+            (block $h (try_table (catch $e $h) (call $slots)) unreachable)
+            (i32.store (i32.const 1000000) (i32.const 77))
+            (memory.size)
+            (i32.add (local.get $before) (i32.load (i32.const 1000000)))))"#,
+    )
+    .unwrap();
+    for &tier in Tier::ALL {
+        for name in ["values", "slots"] {
+            let memory = Import::host_memory(Limits::new(1, Some(20)).unwrap()).unwrap();
+            let grow = |memory: &Import| {
+                let memory = memory.clone();
+                move || assert_eq!(memory.host_memory_grow(16), Some(1))
+            };
+            let mut world = RuntimeWorld::new();
+            let tag = Rc::new(Cell::new(None));
+            let thrower = Rc::new(Cell::new(None));
+            let (known, grow_first) = (Rc::clone(&tag), grow(&memory));
+            let values = Import::func("host", "values", move |_, _, _| {
+                grow_first();
+                Err(Caller::throw(known.get().expect("tag"), vec![]))
+            });
+            let (known, grow_first) = (Rc::clone(&thrower), grow(&memory));
+            let access = world.handle();
+            let slots = move |_: &[u64], _: &mut [u64]| {
+                grow_first();
+                let (id, function) = known.get().expect("thrower");
+                access.call_slots(id, function, &[], &mut [])
+            };
+            let no_values = FunctionType::new(vec![], vec![]);
+            let slots = Import::func_slots("host", "slots", slots, no_values).unwrap();
+            let memory = memory.alias("host", "memory");
+            let module = Module::new("m", &wasm).unwrap();
+            let id = world
+                .instantiate(&engine(tier), module, &[memory, values, slots])
+                .unwrap();
+            let instance = world.instance(id).unwrap();
+            tag.set(instance.tag_identity("e"));
+            thrower.set(Some((id, 2)));
+            let results = world.invoke(id, name, &[]).expect("caught");
+            assert_eq!(results, [Value::I32(17), Value::I32(77)], "{tier:?} {name}");
+        }
+    }
+}
+
 const HOST: &str = r#"(module
     (import "host" "throw" (func $throw (param i32) (result i32)))
     (tag $e (export "e") (param i32 f64))
@@ -364,7 +429,6 @@ const HOST: &str = r#"(module
 /// The host learns the tag from the instance it is called by.
 #[test]
 fn what_the_host_throws_is_caught() {
-    use std::{cell::Cell, rc::Rc};
     for &tier in Tier::ALL {
         let tag = Rc::new(Cell::new(None));
         let known = Rc::clone(&tag);
