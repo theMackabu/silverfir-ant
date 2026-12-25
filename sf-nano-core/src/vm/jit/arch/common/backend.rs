@@ -229,11 +229,12 @@ pub(crate) trait ArchBackend<'a>: Sized {
         scratch_id: u8,
     ) -> Result<(), WasmError>;
 
-    fn lower_fp_cycle_break(
+    /// Save `src` to an FP scratch while a move cycle overwrites it. `width`
+    /// describes the saved value; `None` means a v128.
+    fn lower_fp_save(
         &mut self,
-        dst: MachineBlockParam,
         src: MachineReg,
-        float_width: Option<MachineFloatWidth>,
+        width: Option<MachineFloatWidth>,
         scratch_id: u8,
     ) -> Result<(), WasmError>;
 

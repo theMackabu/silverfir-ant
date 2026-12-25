@@ -783,33 +783,15 @@ impl<'a> ArchBackend<'a> for X86_64Backend<'a> {
         Ok(())
     }
 
-    fn lower_fp_cycle_break(
+    fn lower_fp_save(
         &mut self,
-        dst: MachineBlockParam,
         src: MachineReg,
-        _float_width: Option<MachineFloatWidth>,
+        _width: Option<MachineFloatWidth>,
         scratch_id: u8,
     ) -> Result<(), WasmError> {
-        let temp = self.fp_scratch.reg(scratch_id);
-        let dst_fp = self.map_fp_reg(dst.reg)? as u8;
-        let width = dst.ty.float_width().expect("FP param width");
-        match width {
-            MachineFloatWidth::F32 => enc::movaps_rr(&mut self.core.text, temp as u8, dst_fp),
-            MachineFloatWidth::F64 => enc::movaps_rr(&mut self.core.text, temp as u8, dst_fp),
-        };
-        let src_fp = self.map_fp_reg(src)? as u8;
-        match width {
-            MachineFloatWidth::F32 => {
-                enc::movaps_rr(&mut self.core.text, dst_fp, src_fp);
-                self.core
-                    .set_fp_reg_width(dst.reg, MachineFloatWidth::F32)?;
-            }
-            MachineFloatWidth::F64 => {
-                enc::movaps_rr(&mut self.core.text, dst_fp, src_fp);
-                self.core
-                    .set_fp_reg_width(dst.reg, MachineFloatWidth::F64)?;
-            }
-        }
+        let temp = self.fp_scratch.reg(scratch_id) as u8;
+        let src = self.map_fp_reg(src)? as u8;
+        enc::movaps_rr(&mut self.core.text, temp, src);
         Ok(())
     }
 
@@ -1125,7 +1107,28 @@ impl<'a> X86_64Backend<'a> {
         dst: MachineBlockParam,
         src: ParallelSource,
     ) -> Result<(), WasmError> {
+        #[cfg(sf_has_simd)]
+        if dst.ty == MachineStorageType::V128 {
+            let src_fp = match src {
+                ParallelSource::Reg { reg, .. } => self.map_fp_reg(reg)?,
+                ParallelSource::VectorTemp(id) => self.fp_scratch.reg(id),
+                _ => {
+                    return Err(WasmError::internal(
+                        "x86_64 edge move into a v128 needs a v128 source",
+                    ))
+                }
+            };
+            let dst_fp = self.map_fp_reg(dst.reg)?;
+            enc::movaps_rr(&mut self.core.text, dst_fp as u8, src_fp as u8);
+            return Ok(());
+        }
         match src {
+            #[cfg(sf_has_simd)]
+            ParallelSource::VectorTemp(_) => {
+                return Err(WasmError::internal(
+                    "x86_64 edge move from a v128 needs a v128 destination",
+                ));
+            }
             ParallelSource::Reg {
                 reg: src_reg,
                 float_width: src_float_width,

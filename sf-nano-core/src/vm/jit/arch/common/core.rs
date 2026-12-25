@@ -5,10 +5,10 @@ use crate::{
     vm::{
         jit::backend::BackendConfig,
         jit::machine::machine_ir::{
-            fp_reg_index, is_fp_reg, MachineBlock, MachineBlockId, MachineFloatWidth,
-            MachineFuncId, MachineFunction, MachineFunctionAbi, MachineParamLoc, MachineReg,
-            MachineRegOwner, MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue,
-            MACHINE_FIXED_REG_COUNT,
+            fp_reg_index, is_fp_reg, MachineBlock, MachineBlockId, MachineBlockParam,
+            MachineFloatWidth, MachineFuncId, MachineFunction, MachineFunctionAbi, MachineParamLoc,
+            MachineReg, MachineRegOwner, MachineStorageType, MachineTerminator, MachineTrapKind,
+            MachineValue, MACHINE_FIXED_REG_COUNT,
         },
     },
 };
@@ -479,6 +479,28 @@ impl<'a> CompilerCore<'a> {
         self.add_edge_stub(target, args)
     }
 
+    /// The tracked scalar width of each FP register an edge passes. A v128
+    /// has none: tracking covers scalars only, and may be stale for its
+    /// register.
+    pub(crate) fn edge_float_widths(
+        &self,
+        params: &[MachineBlockParam],
+        args: &[MachineValue],
+    ) -> Result<collections::Vec<Option<MachineFloatWidth>>, WasmError> {
+        params
+            .iter()
+            .zip(args)
+            .map(|(param, arg)| match arg {
+                MachineValue::Reg(reg)
+                    if param.ty != MachineStorageType::V128 && self.is_fp_reg(*reg) =>
+                {
+                    self.fp_reg_width(*reg).map(Some)
+                }
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
     fn add_edge_stub(
         &mut self,
         target: MachineBlockId,
@@ -489,15 +511,7 @@ impl<'a> CompilerCore<'a> {
             .get(target.as_usize())
             .ok_or_else(|| WasmError::internal("edge target block is out of range"))?;
         let label = self.new_label();
-        let arg_float_widths = args
-            .iter()
-            .map(|arg| match arg {
-                MachineValue::Reg(reg) if self.is_fp_reg(*reg) => self.fp_reg_width(*reg).map(Some),
-                MachineValue::ReservedReg(_) | MachineValue::Reg(_) | MachineValue::Imm64(_) => {
-                    Ok(None)
-                }
-            })
-            .collect::<Result<collections::Vec<_>, _>>()?;
+        let arg_float_widths = self.edge_float_widths(&block.params, args)?;
         self.edge_stubs.push(EdgeStub {
             label,
             target,

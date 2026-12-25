@@ -593,18 +593,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
                 .mir_blocks()?
                 .get(edge.target.as_usize())
                 .ok_or_else(|| WasmError::internal("edge target block is out of range"))?;
-            let widths = edge
-                .args
-                .iter()
-                .map(|arg| match arg {
-                    MachineValue::Reg(reg) if self.core.is_fp_reg(*reg) => {
-                        self.core.fp_reg_width(*reg).map(Some)
-                    }
-                    MachineValue::ReservedReg(_)
-                    | MachineValue::Reg(_)
-                    | MachineValue::Imm64(_) => Ok(None),
-                })
-                .collect::<Result<crate::collections::Vec<_>, _>>()?;
+            let widths = self.core.edge_float_widths(&block.params, &edge.args)?;
             (block.params.clone(), widths)
         };
         self.core.current_edge_target = Some(edge.target);

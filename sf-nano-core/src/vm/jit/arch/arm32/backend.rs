@@ -321,18 +321,15 @@ impl<'a> ArchBackend<'a> for Arm32Backend<'a> {
         Ok(())
     }
 
-    fn lower_fp_cycle_break(
+    fn lower_fp_save(
         &mut self,
-        dst: MachineBlockParam,
         src: MachineReg,
-        _float_width: Option<MachineFloatWidth>,
+        _width: Option<MachineFloatWidth>,
         scratch_id: u8,
     ) -> Result<(), WasmError> {
-        let dst_d = self.map_fp_dreg(dst.reg)?;
-        let src_d = self.map_fp_dreg(src)?;
         let temp = self.fp_scratch.reg(scratch_id);
-        self.core.text.emit_u32(enc::vmov_d(temp, dst_d));
-        self.core.text.emit_u32(enc::vmov_d(dst_d, src_d));
+        let src = self.map_fp_dreg(src)?;
+        self.core.text.emit_u32(enc::vmov_d(temp, src));
         Ok(())
     }
 
