@@ -735,7 +735,7 @@ pub(crate) enum ElementInit {
 impl ElementInit {
     pub(crate) fn value_type(&self) -> ValueType {
         match self {
-            ElementInit::FunctionIndexes(_) => ValueType::funcref(),
+            ElementInit::FunctionIndexes(_) => ValueType::funcref().to_non_nullable(),
             ElementInit::InitExprs { value_type, .. } => *value_type,
         }
     }

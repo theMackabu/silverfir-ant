@@ -21,7 +21,7 @@ use crate::{
     },
     op_decoder,
     utils::limits::Limitable,
-    value_type::{HeapType, ValueType},
+    value_type::{HeapType, RefType, ValueType},
 };
 use tracked_alloc::collections::BTreeSet;
 
@@ -146,11 +146,7 @@ impl<'a> Validator<'a> {
         // Phase 6: Validate element segments
         self.module.elements().iter().try_for_each(|e| {
             if let ElementInit::InitExprs { value_type, exprs } = e.get_init() {
-                let ctx = if matches!(e, Element::Passive { .. }) {
-                    ValidationContext::passive()
-                } else {
-                    ValidationContext::active()
-                };
+                let ctx = ValidationContext::default();
                 for expr in exprs {
                     let expr_type = expr.validate_in_context(self.module, &ctx)?;
                     if !expr_type.can_initialize(value_type, self.module.types()) {
@@ -166,39 +162,29 @@ impl<'a> Validator<'a> {
                 init,
             } = e
             {
-                let ctx = ValidationContext::active();
+                let ctx = ValidationContext::default();
                 let offset_type = offset_expr.validate_in_context(self.module, &ctx)?;
 
-                if *table_index < self.module.tables().len() {
-                    let table = &self.module.tables()[*table_index];
-                    let is_table64 = table.spec().limits().is64;
-                    let expected_type = if is_table64 {
-                        ValueType::I64
-                    } else {
-                        ValueType::I32
-                    };
-                    if offset_type != expected_type {
-                        return Err(WasmError::invalid(
-                            "element offset expression must return for",
-                        ));
-                    }
-                } else if offset_type != ValueType::I32 {
+                let table = self
+                    .module
+                    .tables()
+                    .get(*table_index)
+                    .ok_or_else(|| WasmError::invalid("unknown table"))?;
+                let expected_type = if table.spec().limits().is64 {
+                    ValueType::I64
+                } else {
+                    ValueType::I32
+                };
+                if offset_type != expected_type {
                     return Err(WasmError::invalid(
-                        "element offset expression must return i32".into(),
+                        "element offset expression must return for",
                     ));
                 }
-
-                // Check element type compatibility with table type
-                if *table_index < self.module.tables().len() {
-                    let table = &self.module.tables()[*table_index];
-                    let table_elem_type = table.value_type();
-                    let init_type = match init {
-                        ElementInit::FunctionIndexes(_) => ValueType::funcref().to_non_nullable(),
-                        ElementInit::InitExprs { value_type, .. } => *value_type,
-                    };
-                    if !init_type.can_initialize(&table_elem_type, self.module.types()) {
-                        return Err(WasmError::invalid("type mismatch"));
-                    }
+                if !init
+                    .value_type()
+                    .can_initialize(&table.value_type(), self.module.types())
+                {
+                    return Err(WasmError::invalid("type mismatch"));
                 }
             }
             Ok(())
@@ -214,7 +200,7 @@ impl<'a> Validator<'a> {
             else {
                 return Ok(());
             };
-            let ctx = ValidationContext::active();
+            let ctx = ValidationContext::default();
             let offset_type = offset_expr.validate_in_context(self.module, &ctx)?;
 
             if *memory_index >= self.module.memories().len() {
@@ -401,17 +387,10 @@ impl<'a> Validator<'a> {
         }
 
         if super_field.mutable {
-            self.storage_types_equal(&sub_field.storage, &super_field.storage)
+            self.storage_type_is_subtype_of(&sub_field.storage, &super_field.storage)
+                && self.storage_type_is_subtype_of(&super_field.storage, &sub_field.storage)
         } else {
             self.storage_type_is_subtype_of(&sub_field.storage, &super_field.storage)
-        }
-    }
-
-    fn storage_types_equal(&self, lhs: &StorageType, rhs: &StorageType) -> bool {
-        match (lhs, rhs) {
-            (StorageType::Packed(lhs), StorageType::Packed(rhs)) => lhs == rhs,
-            (StorageType::Val(lhs), StorageType::Val(rhs)) => lhs == rhs,
-            _ => false,
         }
     }
 
@@ -436,4 +415,11 @@ fn validate_valtype_ref(vt: &ValueType, type_count: usize) -> Result<(), WasmErr
         }
     }
     Ok(())
+}
+
+/// `reference` moved to another hierarchy. It is null after that only if it
+/// was before.
+fn converted(reference: ValueType, heap_type: HeapType) -> ValueType {
+    let nullable = matches!(reference, ValueType::Ref(ref_type) if ref_type.nullable);
+    ValueType::Ref(RefType::new(nullable, heap_type))
 }
