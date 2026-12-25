@@ -30,11 +30,8 @@ impl<R: Copy + fmt::Debug, const N: usize> fmt::Debug for ScratchPool<R, N> {
 }
 
 impl<R: Copy, const N: usize> ScratchPool<R, N> {
-    const _ASSERT_SIZE: () = assert!(N <= 8, "ScratchPool supports at most 8 registers");
-
     pub(crate) fn new(regs: [R; N]) -> Self {
-        #[allow(clippy::let_unit_value)]
-        let _ = Self::_ASSERT_SIZE;
+        const { assert!(N <= 8, "ScratchPool supports at most 8 registers") };
         Self {
             regs,
             in_use: Cell::new(0),

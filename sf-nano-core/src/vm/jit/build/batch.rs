@@ -187,7 +187,7 @@ fn finish_native_compile(
                 })
             })
             .collect();
-        let _ = ir_dump::write_module_dump(
+        let written = ir_dump::write_module_dump(
             &module.name,
             module.functions.len(),
             dump_lir_inputs,
@@ -196,6 +196,9 @@ fn finish_native_compile(
             &code_slices,
             &dump_regions,
         );
+        if let Err(error) = written {
+            std::eprintln!("[sf-nano] native dump incomplete: {error}");
+        }
     }
 
     // Nothing consumes MachineIR after codegen, so it never survives into

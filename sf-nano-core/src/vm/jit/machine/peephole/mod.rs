@@ -238,7 +238,7 @@ pub(crate) fn optimize_block(ctx: &mut BlockOptCtx, block: &mut MachineBlock) {
     // unconditional sequence after every block.
     #[cfg(any(debug_assertions, test))]
     {
-        let _ = deduplicate_constants::deduplicate_constants(
+        deduplicate_constants::deduplicate_constants(
             &mut unconditional_oracle,
             ctx.first_fp_reg,
             &mut ctx.const_scratch,

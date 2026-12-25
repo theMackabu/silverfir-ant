@@ -916,7 +916,7 @@ fn lower_function(
                 )?;
                 let args = args.frame_span();
                 let return_results = *return_results;
-                let _ = lower_indirect_dispatch_cluster(
+                let continuation = lower_indirect_dispatch_cluster(
                     &mut lower,
                     IndirectCallSource::Table {
                         table_idx,
@@ -941,6 +941,7 @@ fn lower_function(
                     &mut extra_block_ids,
                     const_pool,
                 )?;
+                debug_assert!(continuation.is_none(), "a tail call does not come back");
                 scratch = lower.into_scratch();
                 continue;
             }
@@ -960,7 +961,7 @@ fn lower_function(
                 let type_idx = *type_idx;
                 let args = args.frame_span();
                 let return_results = *return_results;
-                let _ = lower_indirect_dispatch_cluster(
+                let continuation = lower_indirect_dispatch_cluster(
                     &mut lower,
                     IndirectCallSource::Ref { ref_slot },
                     type_idx,
@@ -981,6 +982,7 @@ fn lower_function(
                     &mut extra_block_ids,
                     const_pool,
                 )?;
+                debug_assert!(continuation.is_none(), "a tail call does not come back");
                 scratch = lower.into_scratch();
                 continue;
             }

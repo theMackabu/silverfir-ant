@@ -3887,7 +3887,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                     // A dropped temp's slot was still written by its producer.
                     if let Desc::Temp { height, def, .. } = self.pop()? {
                         if def != NO_DEF {
-                            let _ = self.temp_slot_used(height);
+                            self.temp_slot_used(height);
                         }
                     }
                 }

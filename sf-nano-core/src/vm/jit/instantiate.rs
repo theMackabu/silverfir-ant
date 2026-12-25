@@ -902,7 +902,7 @@ impl JitInstanceLease {
                     if let Some(handle) = store.module().functions[func_idx].linked_handle() {
                         store.module_mut().set_function_handle(func_idx, handle);
                     } else {
-                        let _ = store.register_local_function(func_idx);
+                        store.register_local_function(func_idx);
                     }
                 }
                 store.finalize_self_absolute_range();

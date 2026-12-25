@@ -10,27 +10,23 @@ use crate::collections;
 use core::fmt::Write as _;
 use tracked_alloc::{format, string::String};
 
-use crate::{
-    error::WasmError,
-    vm::{
-        jit::arch::common::types::DebugRegion,
-        jit::machine::machine_ir::{
-            MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBranchCond, MachineCallArgs,
-            MachineCallLaneArg, MachineCallTarget, MachineFloatWidth, MachineFunction,
-            MachineInstKind, MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineModule,
-            MachineModuleAbi, MachineParamLoc, MachineRegOwner, MachineSign, MachineStorageType,
-            MachineTerminator, MachineValue,
-        },
-        jit::middle::cell::CellId,
-        jit::middle::frame::FrameSpan,
-        jit::middle::ssa_ir::ir::{
-            DecodedOperand, EntryCacheRequirement, SsaBinding, SsaBlock, SsaCallOp, SsaInst,
-            SsaInstView, SsaOperand, SsaProgram, SsaTerminator,
-        },
+use crate::vm::{
+    jit::arch::common::types::DebugRegion,
+    jit::machine::machine_ir::{
+        MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBranchCond, MachineCallArgs,
+        MachineCallLaneArg, MachineCallTarget, MachineFloatWidth, MachineFunction, MachineInstKind,
+        MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineModule, MachineModuleAbi,
+        MachineParamLoc, MachineRegOwner, MachineSign, MachineStorageType, MachineTerminator,
+        MachineValue,
+    },
+    jit::middle::cell::CellId,
+    jit::middle::frame::FrameSpan,
+    jit::middle::ssa_ir::ir::{
+        DecodedOperand, EntryCacheRequirement, SsaBinding, SsaBlock, SsaCallOp, SsaInst,
+        SsaInstView, SsaOperand, SsaProgram, SsaTerminator,
     },
 };
 
-#[cfg(any(sf_has_std, test))]
 use std::{
     env,
     fs::{self, File},
@@ -54,15 +50,7 @@ pub(crate) struct DumpFunctionRegions {
 }
 
 pub(crate) fn dump_enabled() -> bool {
-    #[cfg(any(sf_has_std, test))]
-    {
-        env::var_os("SF_NATIVE_DUMP_DIR").is_some()
-    }
-
-    #[cfg(not(any(sf_has_std, test)))]
-    {
-        false
-    }
+    env::var_os("SF_NATIVE_DUMP_DIR").is_some()
 }
 
 /// Write the full native dump (native_index.txt + native_code.bin).
@@ -70,48 +58,6 @@ pub(crate) fn dump_enabled() -> bool {
 /// `code_slices` contains `(func_idx, code_bytes)` for each compiled function.
 /// `debug_regions_by_func` provides per-block code region metadata.
 pub(crate) fn write_module_dump(
-    module_name: &str,
-    function_count: usize,
-    lir_inputs: &[DumpFunctionLir],
-    machine_module: &MachineModule,
-    runtime: &MachineModuleAbi,
-    code_slices: &[(u32, &[u8])],
-    debug_regions_by_func: &[DumpFunctionRegions],
-) -> Result<(), WasmError> {
-    #[cfg(any(sf_has_std, test))]
-    {
-        if !dump_enabled() {
-            return Ok(());
-        }
-        write_dump_impl(
-            module_name,
-            function_count,
-            lir_inputs,
-            machine_module,
-            runtime,
-            code_slices,
-            debug_regions_by_func,
-        )
-        .map_err(|_err| WasmError::internal("failed to write native dump"))
-    }
-
-    #[cfg(not(any(sf_has_std, test)))]
-    {
-        let _ = (
-            module_name,
-            function_count,
-            lir_inputs,
-            machine_module,
-            runtime,
-            code_slices,
-            debug_regions_by_func,
-        );
-        Ok(())
-    }
-}
-
-#[cfg(any(sf_has_std, test))]
-fn write_dump_impl(
     module_name: &str,
     function_count: usize,
     lir_inputs: &[DumpFunctionLir],

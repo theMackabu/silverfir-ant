@@ -1081,7 +1081,7 @@ mod tests {
         });
         let mut store = test_store(module);
         for func_idx in 0..store.module().functions.len() {
-            let _ = store.register_local_function(func_idx);
+            store.register_local_function(func_idx);
         }
         let n_globals = store.module().globals.len();
         let ctx = NativeContext::new(
@@ -1126,7 +1126,7 @@ mod tests {
 
         let mut live_store = store_with_registry(module, &registry);
         for func_idx in 0..live_store.module().functions.len() {
-            let _ = live_store.register_local_function(func_idx);
+            live_store.register_local_function(func_idx);
         }
         let local_zero_encoded = FUNCADDR_TOP
             - live_store
@@ -1151,7 +1151,7 @@ mod tests {
             func_type,
             callback: crate::vm::entities::HostCallback::new(host_noop),
         });
-        let _ = live_store.register_local_function(late_host_index);
+        live_store.register_local_function(late_host_index);
         let late_host_encoded = FUNCADDR_TOP
             - live_store
                 .funcaddr_for_local_index(late_host_index)
@@ -1210,7 +1210,7 @@ mod tests {
         });
         let mut store = test_store(module);
         for func_idx in 0..store.module().functions.len() {
-            let _ = store.register_local_function(func_idx);
+            store.register_local_function(func_idx);
         }
         let n_globals = store.module().globals.len();
         let ctx = NativeContext::new(
