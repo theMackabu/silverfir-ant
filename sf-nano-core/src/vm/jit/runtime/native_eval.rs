@@ -49,6 +49,7 @@ fn ensure_memory_is_free(access: &StoreAccess<'_>) -> Result<(), WasmError> {
 /// Run a numeric-only function over plain slots. A local function with
 /// current native code runs without building values; anything else goes
 /// through [`eval`] and converts at the edge.
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 pub(super) fn eval_slots(
     access: &mut StoreAccess<'_>,
     local_index: u32,
@@ -123,6 +124,7 @@ pub(super) fn eval_slots(
     Ok(())
 }
 
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 pub(super) fn eval(
     access: &mut StoreAccess<'_>,
     local_index: u32,

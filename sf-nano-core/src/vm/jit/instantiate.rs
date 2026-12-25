@@ -1148,6 +1148,7 @@ impl JitInstanceLease {
     }
 
     /// Call a numeric-only function over plain slots, held by this lease alone.
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn call_slots(
         &self,
         idx: usize,

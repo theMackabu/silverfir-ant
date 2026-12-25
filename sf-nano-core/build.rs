@@ -64,6 +64,10 @@
 // There is no user-facing `std` feature. libstd availability is derived from
 // whichever std-requiring feature the user selected, not requested directly.
 //
+// Compiler → cfg mapping:
+//   rustc 1.101    → sf_has_optimize_attribute
+//                    (calls and validation stay fast in a build for size)
+//
 // All cfgs are declared via `rustc-check-cfg` so typos become compile errors.
 
 use std::env;
@@ -121,6 +125,7 @@ const DECLARED_CFGS: &[&str] = &[
     "sf_fp_dp",
     "sf_ir_dump",
     "sf_jitdump",
+    "sf_has_optimize_attribute",
 ];
 
 fn main() {
@@ -135,6 +140,7 @@ fn main() {
     emit_os_cfgs();
     emit_has_std_cfg();
     emit_subsystem_cfgs();
+    emit_optimize_attribute_cfg();
     // ir_dump and jitdump decisions share inputs with the derived
     // sf_has_debug_regions cfg, so compute them together.
     let want_ir_dump = compute_want_ir_dump();
@@ -404,6 +410,27 @@ fn emit_os_cfgs() {
         "windows" => println!("cargo:rustc-cfg=sf_os_windows"),
         "none" => println!("cargo:rustc-cfg=sf_os_none"),
         _ => {}
+    }
+}
+
+/// `#[optimize]` is stable since 1.101, which is newer than what this crate
+/// requires. A nightly of 1.101 itself may be from before that.
+fn emit_optimize_attribute_cfg() {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let Ok(output) = std::process::Command::new(rustc).arg("--version").output() else {
+        return;
+    };
+    let version = String::from_utf8_lossy(&output.stdout);
+    let minor = version
+        .strip_prefix("rustc 1.")
+        .and_then(|rest| rest.split('.').next()?.parse::<u32>().ok());
+    let first = if version.contains("nightly") {
+        102
+    } else {
+        101
+    };
+    if minor.is_some_and(|minor| minor >= first) {
+        println!("cargo:rustc-cfg=sf_has_optimize_attribute");
     }
 }
 

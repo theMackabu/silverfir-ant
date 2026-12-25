@@ -26,6 +26,7 @@ use super::{
 ///
 /// `ctx` must point to a valid `NativeContext` and `io` must point to at
 /// least `io::SLOT_COUNT` writable `u64` slots.
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 pub(crate) unsafe extern "C" fn preserved_entry(
     ctx: *mut NativeContext,
     op_code: u32,

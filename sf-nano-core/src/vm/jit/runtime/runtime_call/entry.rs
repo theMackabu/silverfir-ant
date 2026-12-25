@@ -49,6 +49,7 @@ fn active_gp_unit_bytes() -> u8 {
     backend_config().gp_unit_bytes
 }
 
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 unsafe extern "C" fn runtime_call_entry(
     ctx: *mut NativeContext,
     frame: *mut u64,
@@ -127,6 +128,7 @@ unsafe fn region_write(
 }
 
 /// `metadata` is where `meta` has been read from.
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 fn invoke_runtime_call(
     ctx: *mut NativeContext,
     frame: *mut u64,
@@ -185,6 +187,7 @@ fn invoke_runtime_call(
     Ok(NativeCallStatus::Ok)
 }
 
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 fn call_runtime_by_local_index(
     ctx: *mut NativeContext,
     frame: *mut u64,
@@ -212,6 +215,7 @@ fn call_runtime_by_local_index(
 
 /// Call a host import that takes plain slots, handing it the frame's
 /// argument slots directly. Returns `None` when the target is anything else.
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 fn call_host_slots(
     ctx: *mut NativeContext,
     frame: *mut u64,
@@ -292,6 +296,7 @@ fn call_host_slots(
     Ok(Some(NativeCallStatus::Ok))
 }
 
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 fn call_runtime_by_handle(
     ctx: *mut NativeContext,
     frame: *mut u64,
@@ -431,6 +436,7 @@ fn validate_runtime_target_type(
     Err(trap_error(trap))
 }
 
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 fn invoke_runtime_target(
     ctx: *mut NativeContext,
     frame: *mut u64,

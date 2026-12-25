@@ -227,6 +227,7 @@ pub(super) struct FunctionValidator<'a> {
 }
 
 impl<'a> OpcodeHandler for FunctionValidator<'a> {
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn on_stream<'x, 'y, 'z>(
         &mut self,
         stream: &mut OpStream<'x, 'y, 'z>,
@@ -438,6 +439,7 @@ impl<'a> FunctionValidator<'a> {
         }
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn handle_load<T: Sized>(
         &mut self,
         imm: &Immediate,
@@ -471,6 +473,7 @@ impl<'a> FunctionValidator<'a> {
         self.context.push_val(val_type)
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn handle_store<T: Sized>(
         &mut self,
         imm: &Immediate,
@@ -559,6 +562,7 @@ impl<'a> FunctionValidator<'a> {
         Ok(())
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn on_op(&mut self, op: Opcode, imm: &Immediate) -> Result<(), WasmError> {
         use Opcode::*;
         use ValueType::*;
@@ -2425,6 +2429,7 @@ impl Context {
             .extend(locals.iter().map(ValueType::is_defaultable));
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn push_vals(&mut self, vals: &[ValueType]) -> Result<(), WasmError> {
         vals.iter().try_for_each(|v| self.push_val(*v))
     }
@@ -2434,6 +2439,7 @@ impl Context {
         Ok(())
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn pop_val(&mut self, expected: Option<ValueType>) -> Result<ValueType, WasmError> {
         use ValueType::*;
         if self.control_frames.is_empty() {
@@ -2462,6 +2468,7 @@ impl Context {
         Ok(actual)
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn pop_vals(&mut self, expected_vals: &[ValueType]) -> Result<(), WasmError> {
         for &expected in expected_vals.iter().rev() {
             self.pop_val(Some(expected))?;
@@ -2471,6 +2478,7 @@ impl Context {
 
     // br_table restores the actual operand types between labels, including
     // polymorphic Unknown values; other callers only need type checking.
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn pop_vals_with_types(
         &mut self,
         expected_vals: &[ValueType],
@@ -2492,6 +2500,7 @@ impl Context {
         Ok(val)
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn push_ctrl(
         &mut self,
         frame_type: FrameType,
@@ -2511,6 +2520,7 @@ impl Context {
         Ok(())
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn pop_ctrl(&mut self) -> Result<ControlFrame, WasmError> {
         if self.control_frames.is_empty() {
             return Err(WasmError::invalid(

@@ -495,6 +495,7 @@ impl Instance {
     /// This is the fastest way into a guest: the instance is at hand and does
     /// not have to be looked up. Host callbacks may call it too.
     #[inline]
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub fn call_slots(
         &self,
         function_index: usize,

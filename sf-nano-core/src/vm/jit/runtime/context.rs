@@ -208,6 +208,7 @@ impl NativeContext {
         NativeContextBox::new(store, stack_end, n_globals)
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn sync_views(&mut self) {
         let Some(store) = (unsafe { self.store.as_ref() }) else {
             self.clear_views();
@@ -521,6 +522,7 @@ impl NativeContext {
         self.synced_module_revision = Some(store.module_revision());
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn sync_memory_views_from(&mut self, store: &JitInstance) {
         for (view, memory) in self.memory_views.iter_mut().zip(&store.module().memories) {
             let (base, len) = memory.memory_span();
@@ -542,6 +544,7 @@ impl NativeContext {
         }
     }
 
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn sync_table_views_from(&mut self, store: &JitInstance) {
         let module = store.module();
         let table_count = self.table_views.len().min(module.tables.len());

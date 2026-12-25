@@ -62,6 +62,7 @@ fn narrow_slot(slot: u64, ty: ValueType) -> u64 {
     }
 }
 
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 pub(crate) fn eval(
     access: &mut StoreAccess<'_>,
     local_index: u32,
@@ -235,6 +236,7 @@ impl ReadyCall {
     /// is wrong with it. That includes every call with more results than
     /// `narrow_results` has bits.
     #[inline]
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn prepare(
         store: &JitInstance,
         func_type: &FunctionType,
@@ -276,6 +278,7 @@ impl ReadyCall {
     }
 
     #[inline]
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn run(self, results: &mut [u64]) -> Result<(), WasmError> {
         let Self {
             ctx,

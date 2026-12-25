@@ -50,6 +50,7 @@ impl<'a> Payload<'a> {
 
     /// Out of line, so that the readers stay small where they are expanded.
     #[inline(never)]
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn read_long_leb128<T>(
         &mut self,
         read: fn(&[u8]) -> Result<(T, usize), leb128::ReadError>,
@@ -61,6 +62,7 @@ impl<'a> Payload<'a> {
 
     /// Consume a LEB128 value of a single byte, as nearly all in real code are.
     #[inline]
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     fn read_short_leb128(&mut self) -> Option<u8> {
         let byte = *self.data.get(self.position)?;
         if byte & 0x80 != 0 {
@@ -105,6 +107,7 @@ impl<'a> Payload<'a> {
     }
 
     #[inline]
+    #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn read_u8(&mut self) -> Result<u8, PayloadError> {
         if self.is_empty() {
             return Err(PayloadError::UnexpectedEndOfInput("read_u8"));

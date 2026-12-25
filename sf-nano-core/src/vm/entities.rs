@@ -194,6 +194,7 @@ type PublicHostFn =
 /// Call a host function that takes the values of the public API. This is not
 /// generic, because an embedder may have many host functions, and each would get
 /// a copy of all this.
+#[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
 fn call_with_public_values(
     callback: &PublicHostFn,
     caller: &mut Caller<'_>,
