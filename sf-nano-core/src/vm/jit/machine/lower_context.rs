@@ -879,6 +879,12 @@ impl<'a> BlockLowerContext<'a> {
         })
     }
 
+    /// Whether `value` is located in the register of a cached local.
+    pub(super) fn is_in_cached_cell(&self, value: SsaValue) -> bool {
+        self.try_value_reg(value)
+            .is_some_and(|reg| self.cached_cell_storage_type_for_reg(reg).is_some())
+    }
+
     pub(super) fn remaining_use_count(&self, value: SsaValue) -> u32 {
         self.remaining_uses.count(value)
     }

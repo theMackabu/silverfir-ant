@@ -1085,8 +1085,7 @@ impl Operands for LoweredOperands<'_, '_> {
         self.args
             .get(0)
             .and_then(SsaOperand::as_value)
-            .and_then(|value| self.lower.try_value_reg(value))
-            .is_some_and(|reg| !self.lower.is_linear_value_reg(reg))
+            .is_some_and(|value| self.lower.is_in_cached_cell(value))
     }
 }
 

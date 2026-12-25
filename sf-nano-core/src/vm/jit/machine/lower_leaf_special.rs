@@ -45,6 +45,32 @@ impl<'a> BlockLowerContext<'a> {
         Ok((self.use_value(value)?, None))
     }
 
+    /// The lane for an op to compute an effective address in: `own`, the
+    /// register of an address that dies here, or else a borrowed one.
+    ///
+    /// The planner leaves a lane to borrow if the address is a cached local. It
+    /// counts any other address as a temporary that the op uses up. Such an
+    /// address may still share the register its parameter arrived in. If it
+    /// shares it with a second read, the planner counted a lane for each, so one
+    /// is free. If not, the register is its own once the parameter is stored.
+    fn address_lane(
+        &mut self,
+        address: SsaValue,
+        own: Option<MachineReg>,
+    ) -> Result<MachineReg, WasmError> {
+        if let Some(reg) = own {
+            return Ok(reg);
+        }
+        if self.is_in_cached_cell(address) {
+            return Ok(self.borrow_free_gp_dynamic_regs(1)?[0]);
+        }
+        if let Some(regs) = self.borrow_gp_dynamic_regs_if_free(1)? {
+            return Ok(regs[0]);
+        }
+        self.dead_value_reg(address)
+            .ok_or_else(|| WasmError::internal("no lane for an effective address"))
+    }
+
     /// A table index in one GP word.
     fn use_table_index_word(&mut self, value: SsaValue) -> Result<MachineReg, WasmError> {
         self.use_index_word(value, MachineTrapKind::TableOutOfBounds)
@@ -1025,11 +1051,7 @@ impl<'a> BlockLowerContext<'a> {
         self.emit_memory_index_high_trap_if_nonzero(addr_hi);
         // Allocating the result lets go of the address, so note its register.
         let dead_addr = self.dead_value_reg(addr_value);
-        let fp_load_usable = spec.ty.float_width().is_some()
-            && (spec.memidx != 0
-                || dead_addr.is_some()
-                || self.borrow_gp_dynamic_regs_if_free(1)?.is_some());
-        let dst = if let Some(width) = spec.ty.float_width().filter(|_| fp_load_usable) {
+        let dst = if let Some(width) = spec.ty.float_width() {
             self.alloc_float_value(single_result(results)?, width)?
         } else {
             self.alloc_result_value_reusing_dead_inputs(single_result(results)?, &[addr_value])?
@@ -1037,11 +1059,7 @@ impl<'a> BlockLowerContext<'a> {
         let access_bytes = spec.access_bytes();
         if spec.memidx == 0 {
             let addr32 = if self.is_fp_reg(dst) {
-                if let Some(addr32) = dead_addr {
-                    addr32
-                } else {
-                    self.borrow_free_gp_dynamic_regs(1)?[0]
-                }
+                self.address_lane(addr_value, dead_addr)?
             } else {
                 dst
             };
@@ -1146,11 +1164,7 @@ impl<'a> BlockLowerContext<'a> {
         let dst = self.alloc_result_value_reusing_dead_inputs(single_result(results)?, &dead)?;
         let access_bytes = simd_lane_access_bytes(opcode)?;
         if memidx == 0 {
-            let addr32 = if let Some(reg) = dead_addr {
-                reg
-            } else {
-                self.borrow_free_gp_dynamic_regs(1)?[0]
-            };
+            let addr32 = self.address_lane(addr_value, dead_addr)?;
             let residual = self.emit_mem0_bounds_trap_if(
                 offset,
                 access_bytes,
@@ -1262,11 +1276,8 @@ impl<'a> BlockLowerContext<'a> {
         let vector = self.use_value(vector_value)?;
         let access_bytes = simd_lane_access_bytes(opcode)?;
         if memidx == 0 {
-            let addr32 = if let Some(reg) = self.dead_value_reg(addr_value) {
-                reg
-            } else {
-                self.borrow_free_gp_dynamic_regs(1)?[0]
-            };
+            let own = self.dead_value_reg(addr_value);
+            let addr32 = self.address_lane(addr_value, own)?;
             let residual = self.emit_mem0_bounds_trap_if(
                 offset,
                 access_bytes,
@@ -1383,11 +1394,7 @@ impl<'a> BlockLowerContext<'a> {
         let dst = self.alloc_result_value_reusing_dead_inputs(single_result(results)?, &dead)?;
         let access_bytes = simd_load_access_bytes(opcode)?;
         if memidx == 0 {
-            let addr32 = if let Some(reg) = dead_addr {
-                reg
-            } else {
-                self.borrow_free_gp_dynamic_regs(1)?[0]
-            };
+            let addr32 = self.address_lane(addr_value, dead_addr)?;
             let residual = self.emit_mem0_bounds_trap_if(
                 offset,
                 access_bytes,
@@ -1496,11 +1503,8 @@ impl<'a> BlockLowerContext<'a> {
         let src = self.use_value(src_value)?;
         let access_bytes = simd_load_access_bytes(opcode)?;
         if memidx == 0 {
-            let addr32 = if let Some(reg) = self.dead_value_reg(addr_value) {
-                reg
-            } else {
-                self.borrow_free_gp_dynamic_regs(1)?[0]
-            };
+            let own = self.dead_value_reg(addr_value);
+            let addr32 = self.address_lane(addr_value, own)?;
             let residual = self.emit_mem0_bounds_trap_if(
                 offset,
                 access_bytes,
@@ -1620,11 +1624,8 @@ impl<'a> BlockLowerContext<'a> {
         self.emit_memory_index_high_trap_if_nonzero(addr_hi);
         let access_bytes = spec.access_bytes();
         if spec.memidx == 0 {
-            let addr32 = if let Some(addr32) = self.dead_value_reg(addr_value) {
-                addr32
-            } else {
-                self.borrow_free_gp_dynamic_regs(1)?[0]
-            };
+            let own = self.dead_value_reg(addr_value);
+            let addr32 = self.address_lane(addr_value, own)?;
             let residual = self.emit_mem0_bounds_trap_if(
                 spec.offset,
                 access_bytes,
@@ -1730,11 +1731,8 @@ impl<'a> BlockLowerContext<'a> {
         self.emit_memory_index_high_trap_if_nonzero(addr_hi);
         let access_bytes = spec.access_bytes();
         if spec.memidx == 0 {
-            let addr32 = if let Some(addr32) = self.dead_value_reg(addr_value) {
-                addr32
-            } else {
-                self.borrow_free_gp_dynamic_regs(1)?[0]
-            };
+            let own = self.dead_value_reg(addr_value);
+            let addr32 = self.address_lane(addr_value, own)?;
             let residual = self.emit_mem0_bounds_trap_if(
                 spec.offset,
                 access_bytes,
