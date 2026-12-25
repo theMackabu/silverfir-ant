@@ -153,13 +153,14 @@ fn reg_dead_at_block_entry(
     if block.params.iter().any(|p| p.reg == reg) {
         return true;
     }
-    // Scan ops: defined before used -> dead at entry.
+    // Defined before used means dead at entry. An instruction reads its
+    // sources before it writes, so check its uses first.
     for op in &block.ops {
-        if inst_defines(&op.kind, reg) {
-            return true;
-        }
         if count_value_uses(&op.kind, reg) > 0 {
             return false;
+        }
+        if inst_defines(&op.kind, reg) {
+            return true;
         }
     }
     // Reached terminator without touching reg.
