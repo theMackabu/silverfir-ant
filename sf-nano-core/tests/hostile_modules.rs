@@ -210,3 +210,40 @@ fn vectors_that_claim_to_be_huge() {
         &code(&[&[0, 0x1c][..], &HUGE, &[0x0b]].concat()),
     );
 }
+
+/// A module whose export `run` is `(func (param i32) (result i32) (local i32))`
+/// with `depth` times `open` and `close` around nothing. Function 0 is empty.
+fn nested(depth: usize, open: &[u8], close: &[u8]) -> Vec<u8> {
+    let body = [
+        vec![1, 1, I32],
+        open.repeat(depth),
+        close.repeat(depth),
+        vec![0x20, 0, 0x0b],
+    ]
+    .concat();
+    module(&[
+        (1, vec![2, FUNC, 0, 0, FUNC, 1, I32, 1, I32]),
+        (3, vec![2, 0, 1]),
+        (7, vec![1, 3, b'r', b'u', b'n', 0, 1]),
+        (10, [vec![2, 2, 0, 0x0b], leb(body.len()), body].concat()),
+    ])
+}
+
+/// The compiler takes n * n steps for some of these, so they are no deeper than
+/// it takes to overflow the stack of a compiler that recurses.
+#[test]
+fn nested_loops() {
+    let close = [0x20, 1, 0x0d, 0, 0x0b]; // local.get 1, br_if 0, end
+    assert_accepted("nested loops", &nested(3000, &[0x03, 0x40], &close));
+}
+
+#[test]
+fn nested_try_tables() {
+    // block, try_table (catch_all 0), and before each end a call that can throw
+    let wasm = nested(
+        60_000,
+        &[0x02, 0x40, 0x1f, 0x40, 1, 2, 0],
+        &[0x10, 0, 0x0b, 0x0b],
+    );
+    assert_accepted("nested try_tables", &wasm);
+}

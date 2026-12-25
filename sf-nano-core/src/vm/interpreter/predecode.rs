@@ -65,7 +65,11 @@ const DST_MASK: u64 = 0xffff_ffff;
 const EH_FUNCTION_TARGET_FIXUP: u32 = u32::MAX;
 /// Internal placeholder for a handler whose enclosing block has not ended.
 const EH_TARGET_FIXUP: u32 = u32::MAX - 1;
-/// One resolved `try_table` clause at a potentially-throwing instruction.
+/// The end of a chain of handlers.
+const NO_HANDLER: u32 = u32::MAX;
+/// In place of the index of a control frame.
+const NO_TRY: u32 = u32::MAX;
+/// One resolved `try_table` clause.
 ///
 /// `tag = None` is a `catch_all[_ref]`. Typed catches carry the runtime tag
 /// identity rather than their module-local tag index, so imported aliases
@@ -78,14 +82,16 @@ pub(crate) struct ExceptionHandler {
     pub(crate) forwards_exn: bool,
     pub(crate) target: u32,
     pub(crate) target_base: u32,
+    /// Index of the clause to try after this one: the next in the same
+    /// `try_table`, the first of the one around it, or `NO_HANDLER`.
+    next: u32,
 }
 
-/// A range in `PredecodedFunction::exception_handlers` for one exact cell.
+/// An instruction that can throw to a handler in its own function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExceptionSite {
     pub(crate) pc: u32,
-    handlers_start: u32,
-    handlers_len: u32,
+    first_handler: u32,
 }
 
 /// Test-only immutable view into the pre-link instruction arena.
@@ -262,16 +268,14 @@ impl PredecodedFunction {
 
     /// The active handler chain at `pc`, innermost try first and in source
     /// clause order within each try.
-    pub(crate) fn exception_handlers_at(&self, pc: u32) -> &[ExceptionHandler] {
-        let Ok(i) = self
+    pub(crate) fn exception_handlers_at(&self, pc: u32) -> impl Iterator<Item = &ExceptionHandler> {
+        let site = self
             .exception_sites
-            .binary_search_by_key(&pc, |site| site.pc)
-        else {
-            return &[];
-        };
-        let site = self.exception_sites[i];
-        let start = site.handlers_start as usize;
-        &self.exception_handlers[start..start + site.handlers_len as usize]
+            .binary_search_by_key(&pc, |site| site.pc);
+        let first = site.map_or(NO_HANDLER, |i| self.exception_sites[i].first_handler);
+        core::iter::successors(self.exception_handlers.get(first as usize), |handler| {
+            self.exception_handlers.get(handler.next as usize)
+        })
     }
 
     /// Whether `pc` must remain a slow-path boundary so an escaping exception
@@ -877,8 +881,8 @@ enum PendingExceptionTarget {
 }
 
 /// A `try_table` clause resolved while its labels still refer directly to the
-/// outer control stack. Copies are materialized into exact-PC handler chains
-/// only at instructions that can throw.
+/// outer control stack. It becomes an `ExceptionHandler` once an instruction in
+/// its `try_table` can throw.
 #[derive(Clone, Copy)]
 struct ActiveExceptionHandler {
     tag: Option<TagIdentity>,
@@ -917,6 +921,12 @@ struct CtlFrame {
     /// `try_table` catch clauses, innermost frame first when searching.
     /// Empty for every other block kind.
     catches: Vec<ActiveExceptionHandler>,
+    /// Index of the first of these clauses in the function's handlers, once
+    /// something in here can throw, and `NO_HANDLER` before.
+    first_handler: u32,
+    /// The innermost frame with clauses, this one included, or `NO_TRY`.
+    /// `push_frame` fills it in.
+    innermost_try: u32,
 }
 
 /// Module-scoped capacity cache for state that exists only while translating
@@ -1515,28 +1525,48 @@ impl<'m, 'code> Predecoder<'m, 'code> {
         Ok(resolved)
     }
 
-    /// Snapshot all active catch clauses at one exact instruction cell.
-    /// Frames are walked in reverse so runtime matching naturally implements
-    /// innermost-try precedence, while each frame's source order is retained.
+    /// Notes that the instruction at `pc` can throw to the `try_table`s around.
     fn record_exception_site(&mut self, pc: u32) {
-        if !self.has_active_exception_handlers() {
+        let innermost_try = self.innermost_try();
+        if innermost_try == NO_TRY {
             return;
         }
-
         debug_assert!(self.exception_sites.last().is_none_or(|site| site.pc < pc));
-        let handlers_start = self.exception_handlers.len() as u32;
-        // Copy one clause before mutating the target frame. This preserves
-        // the old innermost-first flattened order without allocating a fresh
-        // `Vec` for every potentially throwing cell.
-        for active_frame in (0..self.frames.len()).rev() {
-            let catch_count = self.frames[active_frame].catches.len();
-            for catch_index in 0..catch_count {
-                let handler = self.frames[active_frame].catches[catch_index];
+        let first_handler = self.handler_chain(innermost_try);
+        self.exception_sites
+            .push(ExceptionSite { pc, first_handler });
+    }
+
+    /// The first clause to try for a throw in the `try_table` of this frame.
+    /// Stores the clauses of a `try_table` when something in it can throw, and
+    /// only once: copying the whole chain for each such instruction takes
+    /// n * n clauses for n nested ones.
+    fn handler_chain(&mut self, frame: u32) -> u32 {
+        let mut missing = Vec::new();
+        let mut frame = frame;
+        let mut next = NO_HANDLER;
+        while frame != NO_TRY {
+            next = self.frames[frame as usize].first_handler;
+            if next != NO_HANDLER {
+                break;
+            }
+            missing.push(frame);
+            frame = match frame {
+                0 => NO_TRY,
+                _ => self.frames[frame as usize - 1].innermost_try,
+            };
+        }
+        // The outermost first, because each chain leads on to the one around it.
+        while let Some(frame) = missing.pop() {
+            let first = self.exception_handlers.len() as u32;
+            let count = self.frames[frame as usize].catches.len();
+            for index in 0..count {
+                let handler = self.frames[frame as usize].catches[index];
+                let handler_idx = first + index as u32;
                 let target = match handler.target {
                     PendingExceptionTarget::Function => EH_FUNCTION_TARGET_FIXUP,
                     PendingExceptionTarget::Instruction(pc) => pc,
                     PendingExceptionTarget::FrameEnd(frame_idx) => {
-                        let handler_idx = self.exception_handlers.len() as u32;
                         self.frames[frame_idx as usize]
                             .fixups
                             .push(Fixup::ExceptionTarget(handler_idx));
@@ -1549,18 +1579,35 @@ impl<'m, 'code> Predecoder<'m, 'code> {
                     forwards_exn: handler.forwards_exn,
                     target,
                     target_base: handler.target_base,
+                    next: match index + 1 == count {
+                        true => next,
+                        false => handler_idx + 1,
+                    },
                 });
             }
+            self.frames[frame as usize].first_handler = first;
+            next = first;
         }
-        self.exception_sites.push(ExceptionSite {
-            pc,
-            handlers_start,
-            handlers_len: self.exception_handlers.len() as u32 - handlers_start,
-        });
+        next
+    }
+
+    fn push_frame(&mut self, mut frame: CtlFrame) {
+        frame.innermost_try = match frame.catches.is_empty() {
+            true => self.innermost_try(),
+            false => self.frames.len() as u32,
+        };
+        self.frames.push(frame);
+    }
+
+    /// The innermost open frame of a `try_table` with clauses, or `NO_TRY`.
+    fn innermost_try(&self) -> u32 {
+        self.frames
+            .last()
+            .map_or(NO_TRY, |frame| frame.innermost_try)
     }
 
     fn has_active_exception_handlers(&self) -> bool {
-        self.frames.iter().any(|frame| !frame.catches.is_empty())
+        self.innermost_try() != NO_TRY
     }
 
     /// Give function-label catches and slow-path tail callees one ordinary
@@ -3618,7 +3665,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                             NO_DEF
                         };
                         self.assignment.open(true);
-                        self.frames.push(CtlFrame {
+                        self.push_frame(CtlFrame {
                             base,
                             params: p,
                             results: r,
@@ -3634,6 +3681,8 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                             else_fixup: None,
                             fixups: Vec::new(),
                             catches: Vec::new(),
+                            first_handler: NO_HANDLER,
+                            innermost_try: NO_TRY,
                         });
                     }
                     Opcode::TRY_TABLE => {
@@ -3648,7 +3697,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                         let catches = self.resolve_try_catches(catches)?;
                         let base = self.height().saturating_sub(p);
                         self.assignment.open(true);
-                        self.frames.push(CtlFrame {
+                        self.push_frame(CtlFrame {
                             base,
                             params: p,
                             results: r,
@@ -3664,6 +3713,8 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                             else_fixup: None,
                             fixups: Vec::new(),
                             catches,
+                            first_handler: NO_HANDLER,
+                            innermost_try: NO_TRY,
                         });
                     }
                     Opcode::ELSE => {
@@ -3773,7 +3824,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                     }
                     let header = self.code.len() as u32;
                     self.assignment.open(false);
-                    self.frames.push(CtlFrame {
+                    self.push_frame(CtlFrame {
                         base,
                         params: p,
                         results: r,
@@ -3789,6 +3840,8 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                         else_fixup: None,
                         fixups: Vec::new(),
                         catches: Vec::new(),
+                        first_handler: NO_HANDLER,
+                        innermost_try: NO_TRY,
                     });
                 }
                 Opcode::IF => {
@@ -3822,7 +3875,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                     self.bump_region();
                     let base = self.height().checked_sub(p).ok_or_else(desync)?;
                     self.assignment.open(false);
-                    self.frames.push(CtlFrame {
+                    self.push_frame(CtlFrame {
                         base,
                         params: p,
                         results: r,
@@ -3838,6 +3891,8 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                         else_fixup: Some(fx),
                         fixups: Vec::new(),
                         catches: Vec::new(),
+                        first_handler: NO_HANDLER,
+                        innermost_try: NO_TRY,
                     });
                 }
                 Opcode::ELSE => {
@@ -4151,7 +4206,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                     let catches = self.resolve_try_catches(catches)?;
                     let base = self.height().saturating_sub(p);
                     self.assignment.open(false);
-                    self.frames.push(CtlFrame {
+                    self.push_frame(CtlFrame {
                         base,
                         params: p,
                         results: r,
@@ -4170,6 +4225,8 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                         else_fixup: None,
                         fixups: Vec::new(),
                         catches,
+                        first_handler: NO_HANDLER,
+                        innermost_try: NO_TRY,
                     });
                 }
                 Opcode::THROW => {
@@ -5987,7 +6044,7 @@ mod tests {
         assert_eq!(throw.a, 0, "throw keeps its module tag index");
         assert_eq!(throw.b, 0, "payload starts in the canonical temp slot");
 
-        let handlers = f.exception_handlers_at(throw_pc);
+        let handlers = f.exception_handlers_at(throw_pc).collect::<Vec<_>>();
         assert_eq!(handlers.len(), 1);
         assert!(handlers[0].tag.is_some());
         assert_eq!(handlers[0].payload_arity, 1);
@@ -6025,13 +6082,13 @@ mod tests {
             .iter()
             .position(|ins| ins.op == Op::ReturnCall)
             .expect("tail-call cell") as u32;
-        let handlers = f.exception_handlers_at(call_pc);
+        let handlers = f.exception_handlers_at(call_pc).collect::<Vec<_>>();
         assert_eq!(handlers.len(), 3);
         assert!(handlers[0].tag.is_some());
         assert!(handlers[1].tag.is_some());
         assert_ne!(handlers[0].tag, handlers[1].tag);
         assert_eq!(handlers[2].tag, None);
-        assert!(f.exception_handlers_at(tail_pc).is_empty());
+        assert!(f.exception_handlers_at(tail_pc).next().is_none());
     }
 
     #[test]
@@ -6126,7 +6183,7 @@ mod tests {
             .iter()
             .position(|ins| ins.op == Op::Throw)
             .expect("throw cell") as u32;
-        let handlers = f.exception_handlers_at(throw_pc);
+        let handlers = f.exception_handlers_at(throw_pc).collect::<Vec<_>>();
         assert_eq!(handlers.len(), 1);
         assert_eq!(handlers[0].payload_arity, 0);
         assert!(handlers[0].forwards_exn);
@@ -6147,7 +6204,7 @@ mod tests {
             .iter()
             .position(|ins| ins.op == Op::Throw)
             .expect("throw cell") as u32;
-        let handler = f.exception_handlers_at(throw_pc)[0];
+        let handler = f.exception_handlers_at(throw_pc).next().unwrap();
         assert!(handler.forwards_exn);
         assert!(f.frame_slots >= 1);
         assert_eq!(f.code[handler.target as usize].op, Op::Return);
@@ -6170,7 +6227,7 @@ mod tests {
         let throw_ref = f.code[throw_ref_pc as usize];
         assert_eq!(throw_ref.flags & FLAG_A_CONST, 0);
 
-        let handlers = f.exception_handlers_at(throw_ref_pc);
+        let handlers = f.exception_handlers_at(throw_ref_pc).collect::<Vec<_>>();
         assert_eq!(handlers.len(), 1);
         assert_eq!(handlers[0].target_base, 0);
         let landing = f.code[handlers[0].target as usize];
