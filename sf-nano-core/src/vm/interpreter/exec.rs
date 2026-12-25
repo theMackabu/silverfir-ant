@@ -2349,7 +2349,6 @@ impl InterpInstance {
 
     #[inline]
     fn uncaught_exception(&self, pending: PendingException) -> WasmError {
-        keep_exn_in(&self.link_registry.refs, pending.exn);
         let world = self.instance_backref().self_id().world();
         WasmError {
             repr: crate::error::ErrorRepr::Exception {

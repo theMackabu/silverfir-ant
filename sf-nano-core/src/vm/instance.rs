@@ -344,7 +344,9 @@ impl Instance {
                 }
             }
         };
-        drop(execution);
+        if let Err(error) = &result {
+            execution.hand_over(error.error());
+        }
         result
     }
 
@@ -477,8 +479,7 @@ impl Instance {
                 &mut raw_results,
             ),
         };
-        drop(execution);
-        result?;
+        execution.finish(result)?;
         for (result, raw) in results.iter_mut().zip(raw_results.iter().copied()) {
             *result = Value::from_vm(raw, self.instance_id().world());
         }
@@ -572,8 +573,7 @@ impl Instance {
                 interp_imports::invoke_by_index(inst.checkout_for_invocation()?, idx, &args)
             }
         };
-        drop(execution);
-        result.map(|values| {
+        execution.finish(result).map(|values| {
             values
                 .into_iter()
                 .map(|value| Value::from_vm(value, self.instance_id().world()))
@@ -866,8 +866,7 @@ impl RuntimeWorld {
     ) -> Result<collections::Vec<Value>, WasmError> {
         let execution = self.registry.memory_access().enter()?;
         let result = self.invoke_inner(id, name, args);
-        drop(execution);
-        result
+        execution.finish(result)
     }
 
     fn invoke_inner(
@@ -920,8 +919,7 @@ impl WorldAccess {
     ) -> Result<collections::Vec<Value>, WasmError> {
         let execution = self.begin_execution()?;
         let result = self.invoke_inner(id, function_index, args);
-        drop(execution);
-        result
+        execution.finish(result)
     }
 
     /// Invoke a numeric-only function by index over plain 64-bit slots: an
@@ -940,8 +938,7 @@ impl WorldAccess {
     ) -> Result<(), WasmError> {
         let execution = self.begin_execution()?;
         let result = self.call_slots_inner(id, function_index, args, results);
-        drop(execution);
-        result
+        execution.finish(result)
     }
 
     fn call_slots_inner(
@@ -983,8 +980,7 @@ impl WorldAccess {
     ) -> Result<(), WasmError> {
         let execution = self.begin_execution()?;
         let result = self.call_inner(id, function_index, args, results);
-        drop(execution);
-        result
+        execution.finish(result)
     }
 
     fn call_inner(

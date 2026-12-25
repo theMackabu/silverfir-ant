@@ -149,7 +149,7 @@ impl InstanceTable {
     }
 
     #[inline]
-    fn new() -> Self {
+    fn new(refs: SharedRefRegistry) -> Self {
         // Never recycle a world identity: handles may outlive their world.
         // Refuse exhaustion instead of wrapping and admitting stale handles.
         static NEXT_WORLD: AtomicUsize = AtomicUsize::new(1);
@@ -170,7 +170,7 @@ impl InstanceTable {
         }
         Self(Rc::new(InstanceTableInner {
             identity,
-            access: alloc::rc::Rc::default(),
+            access: alloc::rc::Rc::new(super::memory::WorldBorrowState::new(refs)),
             slots: RefCell::new(collections::Vec::new()),
             generations: RefCell::new(collections::Vec::new()),
             in_use: RefCell::new(collections::Vec::new()),
@@ -1232,9 +1232,10 @@ impl LinkRegistry {
 
     #[inline]
     pub(crate) fn new() -> Self {
+        let arenas = LinkArenas::new();
         Self {
-            arenas: LinkArenas::new(),
-            instances: InstanceTable::new(),
+            instances: InstanceTable::new(Rc::clone(&arenas.refs)),
+            arenas,
         }
     }
 

@@ -7,7 +7,14 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use crate::{vm::entities::MemInst, WasmError};
+use crate::{
+    error::ErrorRepr,
+    vm::{
+        entities::MemInst,
+        link::{keep_exn_in, SharedRefRegistry},
+    },
+    WasmError,
+};
 
 /// Memory views borrow the world, like a slice borrowed from a Wasmtime store.
 /// Guest-to-guest calls do not touch these counters. Reentrant embedding calls
@@ -17,9 +24,17 @@ pub(crate) struct WorldBorrowState {
     pub(super) executions: Cell<usize>,
     readers: Cell<usize>,
     writer: Cell<bool>,
+    refs: SharedRefRegistry,
 }
 
 impl WorldBorrowState {
+    pub(super) fn new(refs: SharedRefRegistry) -> Self {
+        Self {
+            refs,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn enter(self: &Rc<Self>) -> Result<ExecutionGuard, WasmError> {
         if self.readers.get() != 0 || self.writer.get() {
             return Err(WasmError::trap(
@@ -76,6 +91,21 @@ impl WorldBorrowState {
 }
 
 pub(crate) struct ExecutionGuard(Rc<WorldBorrowState>);
+
+impl ExecutionGuard {
+    /// End the call and hand its result to the embedder.
+    pub(crate) fn finish<T>(self, result: Result<T, WasmError>) -> Result<T, WasmError> {
+        result.inspect_err(|error| self.hand_over(error))
+    }
+
+    /// The embedder may ask for the payload of an exception at any time. Every
+    /// error that leaves the world has to come through here.
+    pub(crate) fn hand_over(&self, error: &WasmError) {
+        if let ErrorRepr::Exception { exn, .. } = &error.repr {
+            keep_exn_in(&self.0.refs, exn.raw);
+        }
+    }
+}
 
 impl Drop for ExecutionGuard {
     fn drop(&mut self) {

@@ -69,7 +69,6 @@ impl PendingEscape {
         let Self::Throw { exn, tag } = self else {
             return None;
         };
-        store.keep_exn(exn);
         let world = store.instance_backref().self_id().world();
         Some(WasmError {
             repr: crate::error::ErrorRepr::Exception {
