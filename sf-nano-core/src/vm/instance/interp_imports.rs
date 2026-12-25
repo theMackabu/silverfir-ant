@@ -22,7 +22,7 @@ use crate::module::type_context::{
 use crate::module::type_defs::FunctionType;
 use crate::module::Module;
 use crate::value_type::ValueType;
-use crate::vm::entities::{Caller, HostCallback};
+use crate::vm::entities::{is_slot_type, Caller, HostCallback};
 use crate::vm::interpreter::{InterpInstance, InterpInstanceAccess};
 use crate::vm::link::{value_matches_type, InstanceToken, RefTypeOwner};
 use crate::vm::value::Value;
@@ -268,6 +268,60 @@ pub(super) fn call_by_index(
         for (i, ty) in func_type.results().iter().enumerate() {
             let value = raw_to_value(*ty, raw_results[i])?;
             results[i] = inst.absolutize_value_for_type(value, *ty);
+        }
+        Ok(())
+    })?
+}
+
+/// Call a function with a numeric-only signature by index. The interpreter's
+/// own frames hold the same slots, so nothing is converted; only the unused
+/// upper half of a 32-bit value is cleared.
+pub(super) fn call_slots_by_index(
+    token: InstanceToken,
+    index: usize,
+    args: &[u64],
+    results: &mut [u64],
+) -> Result<(), WasmError> {
+    fn signature(inst: &InterpInstance, index: usize) -> Result<&FunctionType, WasmError> {
+        let function = inst.module().functions().get(index);
+        Ok(function
+            .ok_or(WasmError::invalid("function index out of range"))?
+            .func_type())
+    }
+    fn used_bits(slot: u64, ty: ValueType) -> u64 {
+        match ty {
+            ValueType::I32 | ValueType::F32 => u64::from(slot as u32),
+            _ => slot,
+        }
+    }
+
+    let mut access = InterpInstanceAccess::checked_out(token);
+    let raw_args = access.with_instance(|inst| {
+        let ty = signature(inst, index)?;
+        if args.len() != ty.params().len() || results.len() != ty.results().len() {
+            return Err(WasmError::invalid("argument/result arity mismatch"));
+        }
+        if !ty
+            .params()
+            .iter()
+            .chain(ty.results())
+            .all(|ty| is_slot_type(*ty))
+        {
+            return Err(WasmError::invalid(
+                "slot calls require a numeric-only signature",
+            ));
+        }
+        let mut raw_args = crate::value::ValueBuffer::new(args.len(), 0u64);
+        for ((raw, slot), ty) in raw_args.iter_mut().zip(args).zip(ty.params()) {
+            *raw = used_bits(*slot, *ty);
+        }
+        Ok(raw_args)
+    })??;
+    InterpInstance::invoke_access(&mut access, index, &raw_args, results)?;
+    // As in `call_by_index`, read the signature again rather than clone it.
+    access.with_instance(|inst| {
+        for (slot, ty) in results.iter_mut().zip(signature(inst, index)?.results()) {
+            *slot = used_bits(*slot, *ty);
         }
         Ok(())
     })?

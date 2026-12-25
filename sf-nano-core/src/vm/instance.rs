@@ -926,8 +926,7 @@ impl WorldAccess {
     ///
     /// This skips per-value conversion and type validation, which a slot
     /// cannot fail: every bit pattern is a valid numeric value. A function
-    /// whose signature holds a reference or vector type is rejected, as is
-    /// an instance that does not run on the JIT.
+    /// whose signature holds a reference or vector type is rejected.
     pub fn call_slots(
         &self,
         id: InstanceId,
@@ -957,8 +956,13 @@ impl WorldAccess {
                 .map_err(|_| WasmError::invalid("function index out of range"))?;
             return JitInstanceLease::call_slots_token(token, index, args, results);
         }
-        let _ = (token, function_index, args, results);
-        Err(WasmError::invalid("slot calls require the JIT tier"))
+        #[cfg(sf_interp)]
+        if token.interp().is_some() {
+            return interp_imports::call_slots_by_index(token, function_index, args, results);
+        }
+        Err(WasmError::invalid(
+            "runtime-world instance has no enabled engine",
+        ))
     }
 
     /// Invoke a function by index, writing its results into `results`.

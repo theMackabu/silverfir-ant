@@ -1,6 +1,6 @@
 use sf_nano_core::value_type::ValueType;
 use sf_nano_core::{
-    Config, Engine, FunctionType, Import, InstanceId, Module, RuntimeWorld, Tier, Value,
+    Config, Engine, FunctionType, Import, InstanceId, Limits, Module, RuntimeWorld, Tier, Value,
     WorldAccess,
 };
 use std::{cell::Cell, rc::Rc};
@@ -117,10 +117,6 @@ fn guest(tier: Tier) -> Guest {
     }
 }
 
-fn jit_tiers() -> impl Iterator<Item = &'static Tier> {
-    Tier::ALL.iter().filter(|tier| tier.as_str() == "jit")
-}
-
 #[test]
 fn slot_callbacks_serve_direct_and_indirect_calls_on_every_tier() {
     for &tier in Tier::ALL {
@@ -155,7 +151,7 @@ fn slot_callbacks_serve_direct_and_indirect_calls_on_every_tier() {
 
 #[test]
 fn slot_calls_carry_every_numeric_type_bit_for_bit() {
-    for &tier in jit_tiers() {
+    for &tier in Tier::ALL {
         let guest = guest(tier);
         let call = |index: usize, args: &[u64], results: &mut [u64]| {
             guest
@@ -196,7 +192,7 @@ fn slot_calls_carry_every_numeric_type_bit_for_bit() {
 
 #[test]
 fn slot_calls_reject_what_they_cannot_carry() {
-    for &tier in jit_tiers() {
+    for &tier in Tier::ALL {
         let guest = guest(tier);
         let mut out = [0u64];
         assert!(guest
@@ -232,7 +228,7 @@ fn slot_calls_reject_what_they_cannot_carry() {
 
 #[test]
 fn a_host_function_reached_through_a_slot_call_still_runs() {
-    for &tier in jit_tiers() {
+    for &tier in Tier::ALL {
         let engine = Engine::new(Config::new().tier(tier)).unwrap();
         let mut world = RuntimeWorld::new();
         let host = Import::func("host", "twice", |_, args, results| {
@@ -257,5 +253,46 @@ fn a_host_function_reached_through_a_slot_call_still_runs() {
             .call_slots(id, 0, &[(-21_i32) as u32 as u64], &mut out)
             .unwrap();
         assert_eq!(out, [(-42_i32) as u32 as u64]);
+    }
+}
+
+#[test]
+fn a_host_memory_grows_from_the_guest_and_from_the_host() {
+    let wasm = wat::parse_str(
+        r#"(module (import "" "" (memory 1 4))
+            (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+            (func (export "size") (result i32) (memory.size))
+            (func (export "load") (param i32) (result i32) (i32.load (local.get 0))))"#,
+    )
+    .unwrap();
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let memory = Import::host_memory(Limits::new(1, Some(4)).unwrap()).unwrap();
+        let mut world = RuntimeWorld::new();
+        let id = world
+            .instantiate(
+                &engine,
+                Module::new("guest", &wasm).unwrap(),
+                &[memory.clone()],
+            )
+            .unwrap();
+        let access = world.handle();
+        let call = |index: usize, args: &[u64]| {
+            let mut out = [0u64];
+            access
+                .call_slots(id, index, args, &mut out)
+                .map(|()| out[0])
+        };
+        let pages = || memory.host_buffer().unwrap().1 / 65536;
+
+        assert_eq!(call(0, &[1]).unwrap(), 1, "{tier:?}");
+        assert_eq!((pages(), call(1, &[]).unwrap()), (2, 2), "{tier:?}");
+        assert_eq!(memory.host_memory_grow(1), Some(2), "{tier:?}");
+        assert_eq!((pages(), call(1, &[]).unwrap()), (3, 3), "{tier:?}");
+        unsafe { memory.host_buffer().unwrap().0.add(3 * 65536 - 4).write(7) };
+        assert_eq!(call(2, &[3 * 65536 - 4]).unwrap(), 7, "{tier:?}");
+        assert!(call(2, &[3 * 65536]).is_err(), "{tier:?}");
+        assert_eq!(call(0, &[2]).unwrap(), u64::from(u32::MAX), "{tier:?}");
+        assert_eq!(pages(), 3, "{tier:?}");
     }
 }

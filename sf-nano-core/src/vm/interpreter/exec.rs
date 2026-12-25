@@ -4058,14 +4058,8 @@ impl InterpInstance {
                             && want <= runtime_cap
                             && new_len <= usize::MAX as u64 =>
                     {
-                        let data = &mut mem.inst.backing_mut().data;
-                        let additional = (new_len as usize).saturating_sub(data.len());
-                        if data.try_reserve(additional).is_err() {
-                            frame[ins.c as usize] = fail;
-                        } else {
-                            data.resize(new_len as usize, 0);
-                            frame[ins.c as usize] = cur;
-                        }
+                        let grown = mem.inst.grow(delta as usize);
+                        frame[ins.c as usize] = if grown { cur } else { fail };
                     }
                     _ => frame[ins.c as usize] = fail,
                 }
