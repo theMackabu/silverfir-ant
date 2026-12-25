@@ -16,6 +16,7 @@ mod simd;
 
 use crate::collections;
 
+use crate::vm::jit::middle::frame::check_frame_slots;
 use tracked_alloc::collections::BTreeMap;
 
 use crate::{
@@ -1181,10 +1182,15 @@ impl<'a> DecodeContext<'a> {
         }
     }
 
-    fn finish(self) -> SemanticProgram {
+    fn finish(self) -> Result<SemanticProgram, WasmError> {
+        // Both counts are cast to 16 bits below.
+        check_frame_slots(
+            usize::from(self.compile.local_count) + self.scratch_locals.len(),
+            self.max_height,
+        )?;
         let mut local_types: collections::Vec<_> = self.compile.local_types.to_vec().into();
         local_types.extend_from_slice(&self.scratch_locals);
-        self.builder.finish(
+        Ok(self.builder.finish(
             self.compile.params,
             self.compile.results,
             self.compile.local_count + self.scratch_locals.len() as u16,
@@ -1192,7 +1198,7 @@ impl<'a> DecodeContext<'a> {
             local_types,
             self.compile.result_types.to_vec().into(),
             self.op_result_types,
-        )
+        ))
     }
 
     fn dispatch(&mut self, wasm_op: WasmOpcode, imm: &Immediate) -> Result<(), WasmError> {
@@ -2630,7 +2636,7 @@ pub(crate) fn decode_to_semantic_ir(
 ) -> Result<SemanticProgram, WasmError> {
     let mut cx = DecodeContext::new(compile);
     decode_function_body(&mut cx, code)?;
-    Ok(cx.finish())
+    cx.finish()
 }
 
 fn decode_function_body(cx: &mut DecodeContext<'_>, code: &[u8]) -> Result<(), WasmError> {

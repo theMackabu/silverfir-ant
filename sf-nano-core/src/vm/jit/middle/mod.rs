@@ -33,7 +33,7 @@ use crate::{
 };
 
 use self::{
-    frame::{plan_frame_layout, FrameLayoutPlan},
+    frame::{plan_function_frame, FrameLayoutPlan},
     joint_plan::JointPlanner,
     ssa_ir::{ir::SsaProgram, target::SsaTarget, validate::validate_program},
 };
@@ -76,11 +76,11 @@ pub(crate) fn prepare_function(
     semantic.validate()?;
     semantic.ensure_prepare_supported()?;
 
-    let frame = plan_frame_layout(
+    let frame = plan_function_frame(
         semantic.local_count,
         semantic.max_stack_height,
         input.config.call_scratch_slots,
-    );
+    )?;
 
     if semantic.ops.is_empty() {
         return Ok(PreparedFunction {

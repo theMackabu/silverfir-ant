@@ -320,3 +320,40 @@ fn segments_at_extreme_offsets() {
         assert!(load(wat).iter().all(Result::is_ok), "{wat}");
     }
 }
+
+/// Values that wait on the stack across a call have a slot in the frame. The
+/// slot after number 65535 is number 0, where the locals live.
+#[test]
+fn values_beyond_the_last_slot() {
+    let waiting = |count: usize| {
+        let body = [
+            vec![1, 3, 0x70], // three funcref locals, all set to null
+            [1, 2, 3].map(|local| [0xd0, 0x70, 0x21, local]).concat(),
+            [0x20, 0, 0xad].repeat(count), // local.get 0, i64.extend_i32_u
+            vec![0x10, 0],
+            vec![0x1a; count],
+            // trap unless they still are null
+            [1, 2, 3]
+                .map(|local| [0x20, local, 0xd1, 0x45, 0x04, 0x40, 0x00, 0x0b])
+                .concat(),
+            vec![0x20, 0, 0x0b],
+        ]
+        .concat();
+        module(&[
+            (1, vec![2, FUNC, 0, 0, FUNC, 1, I32, 1, I32]),
+            (3, vec![2, 0, 1]),
+            (7, vec![1, 3, b'r', b'u', b'n', 0, 1]),
+            (10, [vec![2, 2, 0, 0x0b], leb(body.len()), body].concat()),
+        ])
+    };
+    assert_accepted("2000 values", &waiting(2000));
+    // With 65531 values the first one reaches a local.
+    for count in [65_531, 65_534, 65_536, 131_080] {
+        for result in load(&waiting(count)) {
+            if let Err(error) = result {
+                let error = format!("{error:?}");
+                assert!(error.contains("too many stack slots"), "{count}: {error}");
+            }
+        }
+    }
+}

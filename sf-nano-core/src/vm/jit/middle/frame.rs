@@ -5,6 +5,14 @@
 //! - call scratch sits after locals
 //! - deep stack / call payloads live in operand slots after call scratch
 
+use crate::error::WasmError;
+
+/// The most slots a frame may have. Slots are numbered with 16 bits, and one
+/// that wraps around is the home of a local, maybe one that holds a reference.
+/// The distance to `u16::MAX` leaves room for sums of a slot and the length of
+/// a span, such as the 1000 results of a call.
+pub(crate) const MAX_FRAME_SLOTS: usize = 60_000;
+
 /// Explicit `fp[...]` frame-relative slot selected during preparation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FrameSlot(pub u16);
@@ -66,6 +74,31 @@ impl FrameLayoutPlan {
         let _ = self;
         FrameSpan::new(FrameSlot(0), count)
     }
+}
+
+/// The frame of a function in a module, which may need more slots than a frame
+/// can have.
+pub(crate) fn plan_function_frame(
+    local_count: u16,
+    max_stack_height: u16,
+    call_scratch_slots: u16,
+) -> Result<FrameLayoutPlan, WasmError> {
+    check_frame_slots(
+        usize::from(local_count) + usize::from(call_scratch_slots),
+        usize::from(max_stack_height),
+    )?;
+    Ok(plan_frame_layout(
+        local_count,
+        max_stack_height,
+        call_scratch_slots,
+    ))
+}
+
+pub(crate) fn check_frame_slots(locals: usize, max_stack_height: usize) -> Result<(), WasmError> {
+    if locals.saturating_add(max_stack_height) > MAX_FRAME_SLOTS {
+        return Err(WasmError::exhaustion("function needs too many stack slots"));
+    }
+    Ok(())
 }
 
 #[inline]

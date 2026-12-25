@@ -72,7 +72,7 @@ use crate::{
             LowerModuleInput, LoweredMachineModule,
         },
         jit::middle::{
-            frame::{plan_frame_layout, FrameLayoutPlan, FrameSpan},
+            frame::{plan_function_frame, FrameLayoutPlan, FrameSpan},
             prepare_function, ModuleFacts, PrepareInput,
         },
         jit::runtime::{
@@ -173,7 +173,6 @@ fn decode_function_semantic_raw(
             spec.func_type().results(),
         ),
     )
-    .map_err(|_err| WasmError::internal("native decode failed for function"))
 }
 
 #[derive(Clone, Debug)]
@@ -538,11 +537,11 @@ fn build_static_summaries(
                 phase_span_with_function("template_scan", Some(func_idx as u32));
             match template::scan_function(backend, spec, !module.memories.is_empty()) {
                 Ok(scan) => {
-                    let frame = plan_frame_layout(
+                    let frame = plan_function_frame(
                         scan.local_count,
                         scan.max_stack_height,
                         backend.call_scratch_slots,
-                    );
+                    )?;
                     let return_results = frame_return_results(frame, scan.result_count);
                     let summary = FunctionStaticSummary {
                         id: MachineFuncId(func_idx as u32),
@@ -575,11 +574,11 @@ fn build_static_summaries(
         }
         let sem_scan_function_phase = phase_span_with_function("sem_scan", Some(func_idx as u32));
         let semantic = decode_function_semantic(module, store, spec, backend)?;
-        let frame = plan_frame_layout(
+        let frame = plan_function_frame(
             semantic.local_count,
             semantic.max_stack_height,
             backend.call_scratch_slots,
-        );
+        )?;
         let result_count = spec.func_type().results().len() as u16;
         let return_results = frame_return_results(frame, result_count);
         let summary = FunctionStaticSummary {
