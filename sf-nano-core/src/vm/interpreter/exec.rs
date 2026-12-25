@@ -3069,9 +3069,6 @@ impl InterpInstance {
                 entry,
                 checkout: self.instance_backref.clone(),
             });
-        if func_type.results().len() > 8 {
-            return Err(WasmError::invalid("interp: too many host results"));
-        }
         let mut args: Vec<u64> = frame[arg_base..arg_base + p].iter().copied().collect();
         for (arg, &value_type) in args.iter_mut().zip(func_type.params()) {
             if value_type_is_function_ref(&self.module, value_type) {

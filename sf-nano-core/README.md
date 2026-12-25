@@ -62,8 +62,7 @@ owned Rust objects. Raw engine reference encodings are not public API.
 
 Host callbacks must fill every result with a value of the declared type.
 Incorrect types, missing results and foreign references trap before execution
-continues. The interpreter currently supports at most eight results from a host
-function. `Caller::throw` supports host exceptions, which Wasm can catch with a
+continues. `Caller::throw` supports host exceptions, which Wasm can catch with a
 `try_table` around the call.
 
 `Limits::new` and `Limits::new_64` construct immutable memory/table limits and
@@ -148,8 +147,6 @@ on ARM64 with NEON and on x86_64 with SSSE3 and SSE4.1; the remaining backends
 reject SIMD modules. On x86_64, the JIT checks CPU support at runtime.
 
 For the supported Wasm feature groups, see [the compatibility table][targets].
-The host exception and result-count limitations described above apply even
-where the guest instruction set supports exception handling and multi-value.
 
 ## Diagnostics
 
