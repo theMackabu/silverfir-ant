@@ -122,6 +122,70 @@ fn a_failed_transfer_is_not_reported_as_an_empty_one() {
     }
 }
 
+#[test]
+fn setting_one_file_time_leaves_the_other() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    const ATIM: i32 = 1;
+    const ATIM_NOW: i32 = 2;
+    const MTIM: i32 = 4;
+    const MTIM_NOW: i32 = 8;
+    let wasm = wat::parse_str(
+        r#"(module
+        (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $path (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "fd_filestat_set_times" (func $fd (param i32 i64 i64 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 200) "data")
+        (func (export "path") (param i64 i64 i32) (result i32)
+            (call $path (i32.const 3) (i32.const 1) (i32.const 200) (i32.const 4) (local.get 0) (local.get 1) (local.get 2)))
+        (func (export "fd") (param i64 i64 i32) (result i32)
+            (if (call $open (i32.const 3) (i32.const 1) (i32.const 200) (i32.const 4) (i32.const 0)
+                    (i64.const 0x800042) (i64.const 0) (i32.const 0) (i32.const 300))
+                (then (return (i32.const -1))))
+            (call $fd (i32.load (i32.const 300)) (local.get 0) (local.get 1) (local.get 2))))"#,
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("sf-nano-wasi-times-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("data");
+    let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    for func in ["path", "fd"] {
+        for flags in [0, ATIM, MTIM, ATIM | MTIM, ATIM_NOW, MTIM_NOW] {
+            std::fs::write(&file, "x").unwrap();
+            let old = std::fs::FileTimes::new()
+                .set_accessed(at(1000))
+                .set_modified(at(2000));
+            let handle = std::fs::File::options().write(true).open(&file).unwrap();
+            handle.set_times(old).unwrap();
+            let start = SystemTime::now() - Duration::from_secs(5);
+            let context = WasiContextBuilder::new().preopen_dir("/", &dir).build();
+            let engine = Engine::new(Config::new()).unwrap();
+            let mut instance = Instance::new(&engine, &wasm, &wasi_imports(context)).unwrap();
+            let args = [
+                Value::I64(3_000_000_000_000),
+                Value::I64(4_000_000_000_000),
+                Value::I32(flags),
+            ];
+            let errno = instance.invoke(func, &args).unwrap();
+            assert_eq!(errno.as_slice(), &[Value::I32(SUCCESS)], "{func} {flags}");
+            let meta = std::fs::metadata(&file).unwrap();
+            for (time, set, now, old, new) in [
+                (meta.accessed().unwrap(), ATIM, ATIM_NOW, at(1000), at(3000)),
+                (meta.modified().unwrap(), MTIM, MTIM_NOW, at(2000), at(4000)),
+            ] {
+                if flags & now != 0 {
+                    assert!(time > start, "{func} {flags}: {time:?}");
+                } else {
+                    let expected = if flags & set != 0 { new } else { old };
+                    assert_eq!(time, expected, "{func} {flags}");
+                }
+            }
+        }
+    }
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
 /// Run a test of this file again in a process of its own, whose standard
 /// descriptor `to` is replaced by `path`. True in that process.
 fn with_descriptor(test: &str, to: i32, path: &str) -> bool {
