@@ -68,6 +68,11 @@ pub(super) fn count_value_uses(kind: &MachineInstKind, reg: MachineReg) -> usize
     count
 }
 
+/// Visit every register an instruction reads.
+pub(crate) fn visit_inst_source_regs(kind: &MachineInstKind, mut f: impl FnMut(MachineReg)) {
+    visit_source_values(kind, |value| visit_value_source_reg(value, &mut f));
+}
+
 /// Visit all source (read) values in an instruction.
 pub(crate) fn visit_source_values(kind: &MachineInstKind, mut f: impl FnMut(&MachineValue)) {
     match kind {
@@ -480,11 +485,7 @@ pub(super) fn block_register_mask(block: &MachineBlock) -> u64 {
     }
     for inst in &block.ops {
         inst.kind.for_each_defined_reg(&mut note);
-        visit_source_values(&inst.kind, |value| {
-            if let MachineValue::Reg(reg) = value {
-                note(*reg);
-            }
-        });
+        visit_inst_source_regs(&inst.kind, &mut note);
     }
     visit_terminator_source_regs(&block.terminator, &mut note);
     mask
