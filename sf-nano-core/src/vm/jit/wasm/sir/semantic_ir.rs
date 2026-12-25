@@ -161,8 +161,11 @@ pub(crate) enum SemanticOpKind {
         tag_idx: u32,
         arity: u16,
     },
+    /// Makes an exception object from the top `arity` values, which stay on
+    /// the stack, and pushes the reference to it.
     AllocExnRef {
         tag_idx: u32,
+        arity: u16,
     },
     ThrowRef,
 }

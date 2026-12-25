@@ -1212,8 +1212,14 @@ fn render_machine_inst(kind: &MachineInstKind) -> String {
         MachineInstKind::EhThrowRef { exnref_slot } => {
             format!("eh.throw_ref frame[{}]", exnref_slot.0)
         }
-        MachineInstKind::EhAllocExnRef { tag_idx, dst } => {
-            format!("eh.alloc_exn_ref tag={} -> r{}", tag_idx, dst.0)
+        MachineInstKind::EhAllocExnRef { tag_idx, args, dst } => {
+            format!(
+                "eh.alloc_exn_ref tag={} args=[{}..{}) -> r{}",
+                tag_idx,
+                args.start.0,
+                args.start.0 + args.count,
+                dst.0
+            )
         }
         MachineInstKind::MemoryGrow {
             mem_idx,

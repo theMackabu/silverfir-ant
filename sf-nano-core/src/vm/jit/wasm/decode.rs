@@ -846,19 +846,10 @@ impl<'a> DecodeContext<'a> {
         let (arity, _results) = self.compile.resolve_tag_type(tag_idx);
         if let Some(resolved) = self.match_throw_to_catch(tag_idx) {
             if resolved.forwards_exn {
-                if arity == 0 {
-                    let op_idx = self.push_op(SemanticOpKind::AllocExnRef { tag_idx });
-                    self.record_result_types(op_idx, &[ValueType::ref_exn()]);
-                    if !self.unreachable {
-                        self.push_typed_value_with_exn_tag(ValueType::ref_exn(), Some(tag_idx));
-                    }
-                } else {
-                    let op_idx = self.current_index();
-                    self.push_op(PrimitiveOpKind::RefNull);
-                    self.record_result_types(op_idx, &[ValueType::ref_exn()]);
-                    if !self.unreachable {
-                        self.push_typed_value_with_exn_tag(ValueType::ref_exn(), Some(tag_idx));
-                    }
+                let op_idx = self.push_op(SemanticOpKind::AllocExnRef { tag_idx, arity });
+                self.record_result_types(op_idx, &[ValueType::ref_exn()]);
+                if !self.unreachable {
+                    self.push_typed_value_with_exn_tag(ValueType::ref_exn(), Some(tag_idx));
                 }
             }
             self.pop_typed_values(resolved.arity as usize);

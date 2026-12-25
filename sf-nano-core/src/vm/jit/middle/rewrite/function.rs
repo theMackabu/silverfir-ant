@@ -753,8 +753,10 @@ fn lower_block_body_op(
                 config,
             )
         }
-        SemanticOpKind::AllocExnRef { tag_idx } => lower_alloc_exn_ref(
+        SemanticOpKind::AllocExnRef { tag_idx, arity } => lower_alloc_exn_ref(
             *tag_idx,
+            *arity,
+            frame,
             semantic,
             semantic_index,
             state,
@@ -1146,6 +1148,8 @@ fn live_scalar_call_result(
 
 fn lower_alloc_exn_ref(
     tag_idx: u32,
+    arity: u16,
+    frame: FrameLayoutPlan,
     semantic: &SemanticProgram,
     semantic_index: usize,
     state: &mut BlockState,
@@ -1155,9 +1159,15 @@ fn lower_alloc_exn_ref(
     values: &mut ValueAlloc,
     builder: &mut ProgramBuilder,
 ) -> Result<(), WasmError> {
+    // The discipline has spilled the payload to its operand slots.
+    let payload = frame.operand_slot(state.height().saturating_sub(arity));
     lower_primitive(
         semantic,
-        &PrimitiveOpKind::EhAllocExnRef { tag_idx },
+        &PrimitiveOpKind::EhAllocExnRef {
+            tag_idx,
+            payload_slot: payload.0,
+            arity,
+        },
         semantic_index,
         state,
         planner,
@@ -1568,9 +1578,11 @@ fn lower_block_terminator(
                 planner,
             )?))
         }
-        SemanticOpKind::AllocExnRef { tag_idx } => {
+        SemanticOpKind::AllocExnRef { tag_idx, arity } => {
             lower_alloc_exn_ref(
                 *tag_idx,
+                *arity,
+                frame,
                 semantic,
                 semantic_index,
                 state,

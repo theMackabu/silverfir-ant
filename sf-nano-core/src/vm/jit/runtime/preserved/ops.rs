@@ -200,24 +200,9 @@ pub(super) fn do_eh_throw_ref(
         return Err(trap_error("null reference"));
     }
 
-    let tag_identity = {
-        let store = current_store(ctx)?;
-        let exn_idx = exn_handle
-            .pooled_index()
-            .ok_or_else(|| trap_error("invalid exception reference"))?;
-        let ref_registry = store.clone_ref_registry();
-        let registry = ref_registry.borrow();
-        let entry = registry
-            .get(exn_idx)
-            .cloned()
-            .ok_or_else(|| trap_error("invalid exception reference"))?;
-        match entry {
-            // Exception objects are immutable and can enter the registry only
-            // through the typed Wasm throw path or validated HostThrow path.
-            RefRegistryEntry::Exn(exn) => exn.tag,
-            _ => return Err(trap_error("throw_ref operand is not an exception")),
-        }
-    };
+    let tag_identity = current_store(ctx)?
+        .exn_tag(exn_handle)
+        .ok_or_else(|| trap_error("throw_ref operand is not an exception"))?;
 
     raise_exception(ctx, tag_identity, exn_handle)
 }

@@ -1019,14 +1019,14 @@ impl<'a> Arm32Backend<'a> {
                     None,
                 )?;
             }
-            MachineInstKind::EhAllocExnRef { tag_idx, dst } => {
+            MachineInstKind::EhAllocExnRef { tag_idx, args, dst } => {
                 self.compile_preserved_result(
                     preserved_op::EH_ALLOC_EXN_REF,
                     *tag_idx,
                     0,
                     MachineValue::Reg(MACHINE_FP_REG),
-                    MachineValue::Imm64(0),
-                    MachineValue::Imm64(0),
+                    MachineValue::Imm64(args.start.0 as u64),
+                    MachineValue::Imm64(args.count as u64),
                     MachineStorageType::GpWord,
                     *dst,
                 )?;
