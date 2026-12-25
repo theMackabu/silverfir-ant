@@ -148,6 +148,8 @@ fn preserves_load(kind: &MachineInstKind, load: ContextLoad) -> bool {
         return false;
     }
     match kind {
+        #[cfg(sf_has_simd)]
+        MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => false,
         MachineInstKind::Store { addr, width, .. } => {
             !store_may_alias(load.addr, load.width, *addr, *width)
         }

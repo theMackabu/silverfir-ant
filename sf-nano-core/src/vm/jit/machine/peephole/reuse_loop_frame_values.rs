@@ -238,6 +238,8 @@ fn loop_preserves_frame_value(
     loop_nodes.iter().all(|&index| {
         let block = &blocks[index];
         block.ops.iter().all(|inst| match inst.kind {
+            #[cfg(sf_has_simd)]
+            MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => false,
             MachineInstKind::Store { addr, width, .. } => {
                 !store_may_alias(load.addr, load.width, addr, width)
             }

@@ -112,6 +112,10 @@ pub(super) fn track_store_effects(
                 });
             }
         }
+        #[cfg(sf_has_simd)]
+        MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => {
+            tracked.clear()
+        }
         MachineInstKind::IndexedStore { .. }
         | MachineInstKind::MemoryFill { .. }
         | MachineInstKind::MemoryCopy { .. }

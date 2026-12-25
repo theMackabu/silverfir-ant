@@ -77,6 +77,10 @@ pub(super) fn reuse_loaded_values(
                     }
                 }
             }
+            #[cfg(sf_has_simd)]
+            MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => {
+                tracked.clear()
+            }
             MachineInstKind::Store { addr, width, .. } => {
                 tracked.retain(|entry| !store_may_alias(entry.addr, entry.width, *addr, *width));
             }
