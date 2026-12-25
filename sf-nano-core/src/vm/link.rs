@@ -80,9 +80,9 @@ pub(crate) enum WorldSlot {
     Vacant,
 }
 
-struct InstanceTableInner {
+pub(super) struct InstanceTableInner {
     identity: usize,
-    access: alloc::rc::Rc<super::memory::WorldBorrowState>,
+    pub(super) access: alloc::rc::Rc<super::memory::WorldBorrowState>,
     slots: RefCell<collections::Vec<WorldSlot>>,
     generations: RefCell<collections::Vec<u32>>,
     in_use: RefCell<collections::Vec<u32>>,
@@ -130,7 +130,7 @@ pub(crate) struct InstanceToken {
     /// therefore proves no token exists, so no aliasing checkout can be
     /// outstanding. Changing this to a `Weak` would compile, pass every test,
     /// and silently unsound that path.
-    table: Rc<InstanceTableInner>,
+    pub(super) table: Rc<InstanceTableInner>,
     id: InstanceId,
     pointer: InstancePointer,
 }

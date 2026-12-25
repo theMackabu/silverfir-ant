@@ -45,8 +45,7 @@ pub(super) fn bind(
     module: &Module,
     imports: &[Import],
 ) -> Result<
-    impl for<'a> FnMut(&str, &str, &mut Caller<'a>, &[u64], &mut [u64]) -> Result<(), WasmError>
-        + 'static,
+    impl for<'a> Fn(&str, &str, &mut Caller<'a>, &[u64], &mut [u64]) -> Result<(), WasmError> + 'static,
     WasmError,
 > {
     let mut bound: Vec<Bound> = Vec::new();
@@ -174,6 +173,25 @@ pub(super) fn bind(
     )
 }
 
+/// Native stack to allow for one level of the host calling back into a guest.
+/// An optimized build uses about 4 KiB, without the callback's own frames.
+const NATIVE_BYTES_PER_REENTRY: usize = 6 * 1024;
+
+/// Begin a call from the embedder, unless too many are nested already. Every
+/// level also takes native stack, whose size the engine cannot see: a guest
+/// that needs no operand stack could otherwise recurse through the host until
+/// the process dies. The limit counts all instances of the world, and grows
+/// with the configured stack; the default suits a 2 MiB thread.
+fn enter(token: InstanceToken) -> Result<InterpInstanceAccess<'static>, WasmError> {
+    let nested = token.table.access.executions.get();
+    let access = InterpInstanceAccess::checked_out(token);
+    let stack = access.with_instance(|inst| inst.config().get_wasm_stack_bytes())?;
+    if nested > (stack / NATIVE_BYTES_PER_REENTRY).max(16) {
+        return Err(WasmError::trap("call stack exhausted"));
+    }
+    Ok(access)
+}
+
 /// Call an export by name with typed values, the way the JIT's instance
 /// does, on top of the interpreter's index-and-raw-word call path.
 pub(super) fn invoke_by_name(
@@ -181,7 +199,7 @@ pub(super) fn invoke_by_name(
     name: &str,
     args: &[Value],
 ) -> Result<Vec<Value>, WasmError> {
-    let mut access = InterpInstanceAccess::checked_out(token);
+    let mut access = enter(token)?;
     let (idx, func_type) = access.with_instance(|inst| {
         let idx = inst
             .find_export(name)
@@ -233,7 +251,7 @@ pub(super) fn call_by_index(
     args: &[Value],
     results: &mut [Value],
 ) -> Result<(), WasmError> {
-    let mut access = InterpInstanceAccess::checked_out(token);
+    let mut access = enter(token)?;
     let raw_args = access.with_instance(|inst| {
         let mut raw_args: Vec<u64> = Vec::with_capacity(args.len());
         let func_type = inst
@@ -295,7 +313,7 @@ pub(super) fn call_slots_by_index(
         }
     }
 
-    let mut access = InterpInstanceAccess::checked_out(token);
+    let mut access = enter(token)?;
     let raw_args = access.with_instance(|inst| {
         let ty = signature(inst, index)?;
         if args.len() != ty.params().len() || results.len() != ty.results().len() {
@@ -333,7 +351,7 @@ pub(super) fn invoke_by_index(
     idx: usize,
     args: &[Value],
 ) -> Result<Vec<Value>, WasmError> {
-    let mut access = InterpInstanceAccess::checked_out(token);
+    let mut access = enter(token)?;
     let (n_params, n_results) = access
         .with_instance(|inst| inst.func_arity(idx))?
         .ok_or(WasmError::invalid("function index out of range"))?;

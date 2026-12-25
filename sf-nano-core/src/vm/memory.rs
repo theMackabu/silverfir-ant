@@ -14,7 +14,7 @@ use crate::{vm::entities::MemInst, WasmError};
 /// are allowed, but cannot begin while an external memory view exists.
 #[derive(Default)]
 pub(crate) struct WorldBorrowState {
-    executions: Cell<usize>,
+    pub(super) executions: Cell<usize>,
     readers: Cell<usize>,
     writer: Cell<bool>,
 }

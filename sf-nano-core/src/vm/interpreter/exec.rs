@@ -60,6 +60,9 @@ const MAX_CALL_DEPTH: u32 = 4096;
 /// dispatch chain can plant.
 const MAX_RET_RECORDS: u32 = MAX_CALL_DEPTH + 8;
 
+/// The fewest records a call can start with.
+const MIN_RET_RECORDS: usize = 16;
+
 /// Slots in the operand stack, from the embedder's configured budget.
 ///
 /// The engine's `wasm_stack_bytes`. The hosted default is 2 MiB, which is
@@ -79,7 +82,7 @@ fn configured_stack_slots(config: &Config) -> usize {
 /// for, so a small budget buys a proportionally small return stack rather
 /// than the full 4096-deep one (131 KB, a third of a Pico 2's heap).
 fn configured_ret_records(stack_slots: usize) -> usize {
-    (stack_slots / 4).clamp(16, MAX_RET_RECORDS as usize)
+    (stack_slots / 4).clamp(MIN_RET_RECORDS, MAX_RET_RECORDS as usize)
 }
 
 /// Host dispatcher for imported functions: called with the import's module
@@ -91,17 +94,19 @@ fn configured_ret_records(stack_slots: usize) -> usize {
 /// The signature carries only std types (`&mut [u8]`, not this crate's
 /// tracked collections), so external callers stay feature-independent.
 type DynHostDispatch =
-    dyn for<'a> FnMut(&str, &str, &mut Caller<'a>, &[u64], &mut [u64]) -> Result<(), WasmError>;
+    dyn for<'a> Fn(&str, &str, &mut Caller<'a>, &[u64], &mut [u64]) -> Result<(), WasmError>;
 
+/// Shared, not borrowed, while it runs: a callback may call back into the guest,
+/// which may call the host again.
 #[derive(Clone)]
 pub(crate) struct HostDispatch {
-    callback: Rc<RefCell<Box<DynHostDispatch>>>,
+    callback: Rc<Box<DynHostDispatch>>,
 }
 
 impl HostDispatch {
     fn new(callback: Box<DynHostDispatch>) -> Self {
         Self {
-            callback: Rc::new(RefCell::new(callback)),
+            callback: Rc::new(callback),
         }
     }
 
@@ -113,11 +118,7 @@ impl HostDispatch {
         args: &[u64],
         results: &mut [u64],
     ) -> Result<(), WasmError> {
-        let mut callback = self
-            .callback
-            .try_borrow_mut()
-            .map_err(|_| WasmError::trap("interp: host dispatcher is already active"))?;
-        callback(module, name, caller, args, results)
+        (self.callback)(module, name, caller, args, results)
     }
 }
 
@@ -663,6 +664,10 @@ pub(crate) struct InterpInstance {
     config: Config,
     stack: Option<Vec<u64>>,
     ret_stack: Option<Vec<u64>>,
+    /// What the call that owns the buffers leaves unused, in slots of `stack`
+    /// and of `ret_stack`: the size of a re-entry's temporary pair. Nested
+    /// calls together therefore never use more than one configured stack.
+    reentry_room: (usize, usize),
     host: Option<HostDispatch>,
     funcref_host: Option<SharedFuncRefHost>,
     /// Stable import names for calls that leave an instance materialization.
@@ -1597,6 +1602,7 @@ impl InterpInstance {
             // left while an outer call owns the reusable buffers.
             stack: Some(Vec::new()),
             ret_stack: Some(Vec::new()),
+            reentry_room: (0, 0),
             host,
             funcref_host: funcref_host.map(|host| Rc::new(RefCell::new(host))),
             import_names,
@@ -2008,7 +2014,7 @@ impl InterpInstance {
 
     pub(crate) fn boxed_caller_host<F>(host: F) -> HostDispatch
     where
-        F: for<'a> FnMut(&str, &str, &mut Caller<'a>, &[u64], &mut [u64]) -> Result<(), WasmError>
+        F: for<'a> Fn(&str, &str, &mut Caller<'a>, &[u64], &mut [u64]) -> Result<(), WasmError>
             + 'static,
     {
         let host: alloc::boxed::Box<DynHostDispatch> = alloc::boxed::Box::new(host);
@@ -2448,6 +2454,10 @@ impl InterpInstance {
         }
     }
 
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// A global's raw 64-bit value by index.
     pub(crate) fn global_at(&self, idx: usize) -> Option<u64> {
         // Through the shared cell where there is one: the array slot beside a
@@ -2565,14 +2575,22 @@ impl InterpInstance {
             let mut stack = stack.unwrap_or_default();
             let mut ret_stack = ret_stack.unwrap_or_default();
             if stack.is_empty() {
-                let slots = configured_stack_slots(&instance.config);
+                let (slots, ret_slots) = if reentrant {
+                    instance.reentry_room
+                } else {
+                    let slots = configured_stack_slots(&instance.config);
+                    (slots, configured_ret_records(slots) * (RET_RECORD / 8))
+                };
+                if ret_slots < MIN_RET_RECORDS * (RET_RECORD / 8) {
+                    return Err(WasmError::trap("call stack exhausted"));
+                }
                 // Zeroed in full: native dispatch roams the whole region
                 // through raw pointers, so every slot must be initialized.
                 stack = vec![0u64; slots];
-                ret_stack = vec![0u64; configured_ret_records(slots) * (RET_RECORD / 8)];
+                ret_stack = vec![0u64; ret_slots];
             }
-            (stack, ret_stack, reentrant)
-        })?;
+            Ok((stack, ret_stack, reentrant))
+        })??;
 
         let outcome = Self::drive_on(access, root, args, &mut stack, &mut ret_stack, results);
 
@@ -2638,7 +2656,16 @@ impl InterpInstance {
             // This is the re-entry barrier. Host callbacks, installed
             // funcref hooks, and foreign instances may all check out this
             // same slot, so no token-derived instance reference is live.
-            match Self::run_external_call(access, &call) {
+            let room = (
+                ctx.stack.len() - (act.base + act.func.frame_slots as usize),
+                ctx.ret_stack.len() - ctx.ret_cursor / 8,
+            );
+            let outer_room = access.with_instance_mut(|instance| {
+                core::mem::replace(&mut instance.reentry_room, room)
+            })?;
+            let called = Self::run_external_call(access, &call);
+            access.with_instance_mut(|instance| instance.reentry_room = outer_room)?;
+            match called {
                 Ok(returned) => {
                     ctx.stack[result_base..result_base + returned.len()].copy_from_slice(&returned);
                     ctx.acc = returned.first().copied().unwrap_or(0);
@@ -4695,7 +4722,7 @@ mod tests {
         where
             F: FnMut(&str, &str, &mut [u8], &[u64], &mut [u64]) -> Result<(), WasmError> + 'static,
         {
-            let mut host = host;
+            let host = RefCell::new(host);
             let wrapped = move |module: &str,
                                 name: &str,
                                 caller: &mut Caller<'_>,
@@ -4703,7 +4730,7 @@ mod tests {
                                 results: &mut [u64]| {
                 let mut empty_memory = [];
                 let memory = caller.memory_mut().unwrap_or(&mut empty_memory);
-                host(module, name, memory, args, results)
+                (host.borrow_mut())(module, name, memory, args, results)
             };
             Self::boxed_caller_host(wrapped)
         }
