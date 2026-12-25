@@ -1,5 +1,5 @@
 //! Exercise non-destructive arithmetic, wrapping, and branches on its result.
-use sf_nano_core::{Config, Engine, Instance, Value};
+use sf_nano_core::{Config, Engine, Import, Instance, Value};
 
 #[test]
 fn sums_preserve_inputs_and_branch_on_wrapped_result() {
@@ -341,4 +341,36 @@ fn full_width_and_wrapped_conditions_distinguish_zero_low_halves() {
             }
         }
     }
+}
+
+#[test]
+fn product_of_a_call_result_is_not_taken_for_its_sign_extended_argument() {
+    // The i64 argument and the i64 result of `$h` use the same stack slot. A
+    // 32-bit target may multiply two sign-extended i32s with one instruction,
+    // but must not think so of a result that replaced such a value.
+    let wasm = wat::parse_str(
+        r#"(module
+            (import "host" "k" (func $k (result i32)))
+            (import "host" "h" (func $h (param i64) (result i64)))
+            (func (export "run") (result i64) (local $y i64)
+                (local.set $y (call $h (i64.extend_i32_s (call $k))))
+                (i64.mul (local.get $y) (local.get $y))))"#,
+    )
+    .unwrap();
+    const RESULT: i64 = (5 << 40) + 3;
+    let k = Import::func("host", "k", |_, _, results| {
+        results[0] = Value::I32(-7);
+        Ok(())
+    });
+    let h = Import::func("host", "h", |_, args, results| {
+        assert_eq!(args[0], Value::I64(-7));
+        results[0] = Value::I64(RESULT);
+        Ok(())
+    });
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[k, h]).unwrap();
+    assert_eq!(
+        instance.invoke("run", &[]).unwrap().as_slice(),
+        &[Value::I64(RESULT.wrapping_mul(RESULT))]
+    );
 }
