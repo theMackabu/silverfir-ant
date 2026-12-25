@@ -105,6 +105,17 @@ impl<'a> BlockLowerContext<'a> {
                 callee_total_frame_slots,
             )?;
         }
+        // Saving a vector takes a scratch register, and so does storing a
+        // vector argument. Passing an argument in a register frees that
+        // register here while the call still needs it, so do both first.
+        #[cfg(sf_has_simd)]
+        if self.save_dirty_vector_cells().is_err() {
+            if !load_args_from_frame {
+                self.publish_call_args_to_frame(args)?;
+                load_args_from_frame = true;
+            }
+            self.save_dirty_vector_cells()?;
+        }
         let machine_args = if load_args_from_frame {
             self.prepare_internal_call_args_from_frame(args, &param_locs, args.frame_base)?
         } else {
@@ -660,12 +671,15 @@ impl<'a> BlockLowerContext<'a> {
     ) -> Result<MachineCallArgs, WasmError> {
         let mut call_args = self.empty_call_args(args, param_locs, args.frame_base);
         for loc in param_locs {
-            match *loc {
-                MachineParamLoc::Frame { param_index, .. } => {
-                    if let Some(arg) = call_live_arg(args, param_index) {
-                        self.publish_value_to_frame_slot(arg.value, arg.frame_slot)?;
-                    }
+            if let MachineParamLoc::Frame { param_index, .. } = *loc {
+                if let Some(arg) = call_live_arg(args, param_index) {
+                    self.publish_value_to_frame_slot(arg.value, arg.frame_slot)?;
                 }
+            }
+        }
+        for loc in param_locs {
+            match *loc {
+                MachineParamLoc::Frame { .. } => {}
                 MachineParamLoc::GpArg {
                     param_index,
                     lane,

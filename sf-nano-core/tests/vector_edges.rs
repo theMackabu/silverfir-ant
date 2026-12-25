@@ -1,4 +1,5 @@
-//! Vectors and mixed-width floats that change registers between blocks.
+//! Vectors around control flow and calls, and mixed-width floats that change
+//! registers between blocks.
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
 use sf_nano_core::{Config, Engine, Instance, Tier, Value};
@@ -101,4 +102,50 @@ fn an_unwritten_vector_local_may_be_loaded_early() {
             (call $f (local.get $go)))"#;
     assert_eq!(run(body, &[Value::I32(1)]), [Value::I64(1)]);
     assert_eq!(run(body, &[Value::I32(0)]), [Value::I64(1)]);
+}
+
+/// Saving a vector to the frame needs an integer register, which must not be
+/// one that already holds an argument.
+#[test]
+fn a_call_keeps_its_integer_arguments_while_vectors_are_saved() {
+    let body = r#"
+        (func $pick (param f32 v128 i32 i64) (result i64)
+            (local i32 i32 i32 i32 i32 i32 i32 i32 i32)
+            (i64.add (i64.mul (i64.extend_i32_u (local.get 2)) (i64.const 1000)) (local.get 3)))
+        (func (export "run") (param $i i32) (param $j i64) (result i64 i64)
+            (local $v v128)
+            (local.set $v (i64x2.splat (local.get $j)))
+            (call $pick (f32.const 0) (local.get $v) (local.get $i) (local.get $j))
+            (i64x2.extract_lane 1 (local.get $v)))"#;
+    assert_eq!(
+        run(body, &[Value::I32(7), Value::I64(9)]),
+        [Value::I64(7009), Value::I64(9)]
+    );
+}
+
+/// The same with every argument register in use and vector arguments that
+/// follow the integers.
+#[test]
+fn vector_arguments_after_integers_do_not_replace_them() {
+    let body = r#"
+        (func $sum (param i64 i64 i64 i64 i64 i64 v128 v128) (result i64)
+            (local i32 i32 i32 i32 i32 i32 i32 i32 i32)
+            (i64.add (i64.add
+                (i64.add (local.get 0) (i64.mul (local.get 1) (i64.const 10)))
+                (i64.add (i64.mul (local.get 2) (i64.const 100)) (i64.mul (local.get 3) (i64.const 1000))))
+                (i64.add
+                (i64.add (i64.mul (local.get 4) (i64.const 10000)) (i64.mul (local.get 5) (i64.const 100000)))
+                (i64.add (i64x2.extract_lane 0 (local.get 6)) (i64x2.extract_lane 1 (local.get 7))))))
+        (func (export "run") (param $x i64) (result i64)
+            (local $a v128) (local $b v128)
+            (local.set $a (i64x2.splat (i64.mul (local.get $x) (i64.const 1000000))))
+            (local.set $b (i64x2.splat (i64.mul (local.get $x) (i64.const 20000000))))
+            (i64.add
+                (call $sum
+                    (i64.add (local.get $x) (i64.const 0)) (i64.add (local.get $x) (i64.const 1))
+                    (i64.add (local.get $x) (i64.const 2)) (i64.add (local.get $x) (i64.const 3))
+                    (i64.add (local.get $x) (i64.const 4)) (i64.add (local.get $x) (i64.const 5))
+                    (local.get $a) (local.get $b))
+                (i64x2.extract_lane 0 (i64x2.sub (local.get $a) (local.get $a)))))"#;
+    assert_eq!(run(body, &[Value::I64(1)]), [Value::I64(21_654_321)]);
 }
