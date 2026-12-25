@@ -3004,6 +3004,30 @@ impl<'a> X86_64Backend<'a> {
                 };
                 self.core.bind_label(done);
             }
+            // The operands share a register, so the sign is already right.
+            MachineFloatBinaryOp::Copysign if lhs_fp == rhs_fp => {
+                if result_fp != lhs_fp as u8 {
+                    enc::movaps_rr(&mut self.core.text, result_fp, lhs_fp as u8);
+                }
+            }
+            MachineFloatBinaryOp::Copysign if result_fp == rhs_fp as u8 => {
+                // Copying lhs into the result would lose the sign, so replace
+                // the magnitude in place: ((rhs ^ lhs) & sign) ^ lhs.
+                let mask_xmm = if lhs_fp as u8 == *fp0 as u8 {
+                    *fp1 as u8
+                } else {
+                    *fp0 as u8
+                };
+                let sign_mask = match width {
+                    MachineFloatWidth::F32 => 0x8000_0000u64,
+                    MachineFloatWidth::F64 => 0x8000_0000_0000_0000u64,
+                };
+                self.materialize_u64(*gp0, sign_mask);
+                enc::movq_xmm_r64(&mut self.core.text, mask_xmm, *gp0);
+                enc::xorpd(&mut self.core.text, result_fp, lhs_fp as u8);
+                enc::andpd(&mut self.core.text, result_fp, mask_xmm);
+                enc::xorpd(&mut self.core.text, result_fp, lhs_fp as u8);
+            }
             MachineFloatBinaryOp::Copysign => {
                 // magnitude of lhs, sign of rhs.
                 // Strategy: clear sign of lhs (abs), extract sign of rhs, OR them.

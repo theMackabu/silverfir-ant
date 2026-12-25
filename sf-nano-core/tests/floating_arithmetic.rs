@@ -116,3 +116,46 @@ fn scalar_arithmetic_preserves_live_operands_and_ieee_results() {
         }
     }
 }
+
+/// The sign operand may share a register with the result or with the magnitude.
+#[test]
+fn copysign_keeps_the_sign_of_a_computed_operand() {
+    for (ty, bits) in [("f32", 32), ("f64", 64)] {
+        let source = format!(
+            r#"(module
+                (func (export "computed_sign") (param {ty}) (result {ty})
+                    ({ty}.copysign ({ty}.const 1.5) ({ty}.add (local.get 0) ({ty}.const 1))))
+                (func (export "both_computed") (param {ty}) (result {ty})
+                    ({ty}.copysign
+                        ({ty}.mul (local.get 0) ({ty}.const 2))
+                        ({ty}.add (local.get 0) ({ty}.const 1))))
+                (func (export "same_operand") (param {ty}) (result {ty})
+                    (local.set 0 ({ty}.add (local.get 0) ({ty}.const 1)))
+                    (local.set 0 ({ty}.copysign (local.get 0) (local.get 0)))
+                    (local.get 0)))"#
+        );
+        let wasm = wat::parse_str(source).unwrap();
+        let value = |x: f64| {
+            if bits == 32 {
+                Value::F32(x as f32)
+            } else {
+                Value::F64(x)
+            }
+        };
+        for &tier in sf_nano_core::Tier::ALL {
+            let engine = Engine::new(Config::new().tier(tier)).unwrap();
+            let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+            for x in [-5.0, 5.0] {
+                let sign = if x < 0.0 { -1.0 } else { 1.0 };
+                for (name, expected) in [
+                    ("computed_sign", 1.5 * sign),
+                    ("both_computed", 10.0 * sign),
+                    ("same_operand", x + 1.0),
+                ] {
+                    let result = instance.invoke(name, &[value(x)]).unwrap();
+                    assert_eq!(result, [value(expected)], "{tier:?} {ty} {name}({x})");
+                }
+            }
+        }
+    }
+}
