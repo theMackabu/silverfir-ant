@@ -135,3 +135,78 @@ fn borrowing_leaves_the_operands_alone() {
         }
     }
 }
+
+/// Floats and vectors stay in registers around ops that call a helper, too.
+#[test]
+fn helpers_leave_float_and_vector_locals_alone() {
+    // `total` folds one local into an i64. The interpreter has no vectors and
+    // adds up i64 locals in their place.
+    let module = |ty: &str, locals: usize, op: &str| {
+        let (add, value, bits) = match ty {
+            "f64" => ("f64.add", "f64.convert_i32_u", "i64.reinterpret_f64"),
+            "f32" => (
+                "f32.add",
+                "f32.convert_i32_u",
+                "i64.extend_i32_u (i32.reinterpret_f32",
+            ),
+            "i64" => ("i64.add", "i64.extend_i32_u", "i64.add (i64.const 0)"),
+            "v128" => (
+                "i64x2.add",
+                "i64x2.splat (i64.extend_i32_u",
+                "i64x2.extract_lane 1",
+            ),
+            _ => unreachable!("not a type of this test: {ty}"),
+        };
+        let value = format!(
+            "({value} (local.get $i)){}",
+            if ty == "v128" { ")" } else { "" }
+        );
+        let close = if ty == "f32" { ")" } else { "" };
+        let mut declare = String::new();
+        let mut update = String::new();
+        let mut total = String::new();
+        for n in 0..locals {
+            declare += &format!("(local $l{n} {ty}) ");
+            update +=
+                &format!("(local.set $l{n} ({add} ({add} {value} (local.get $l{n})) {value}))\n");
+            total +=
+                &format!("(i64.mul (i64.const 31)) (i64.add ({bits} (local.get $l{n}){close}))\n");
+        }
+        wat::parse_str(format!(
+            r#"(module
+                (memory 1)
+                (table $table 9 funcref)
+                (elem declare func $leaf)
+                (func $leaf)
+                (func (export "run") (param $i i32) (result i64) {declare}
+                    (loop $again
+                        {update}
+                        {op}
+                        (br_if $again (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+                    (i64.const 1)
+                    {total}))"#
+        ))
+        .expect("valid module")
+    };
+    for op in [
+        "(memory.copy (i32.const 64) (i32.const 512) (i32.add (local.get $i) (i32.const 40)))",
+        "(memory.fill (i32.const 64) (i32.const 1) (i32.add (local.get $i) (i32.const 40)))",
+        "(drop (memory.grow (i32.const 1)))",
+        "(drop (table.grow $table (ref.null func) (i32.const 1)))",
+        "(table.set $table (i32.const 1) (ref.func $leaf))",
+    ] {
+        for ty in ["f64", "f32", "v128"] {
+            if ty == "v128" && !cfg!(sf_has_simd) {
+                continue;
+            }
+            let reference = if ty == "v128" { "i64" } else { ty };
+            for locals in (1..34).step_by(4) {
+                assert_eq!(
+                    run(Tier::Jit, &module(ty, locals, op), &[8]),
+                    run(Tier::Interp, &module(reference, locals, op), &[8]),
+                    "{locals} {ty} locals around {op}"
+                );
+            }
+        }
+    }
+}
