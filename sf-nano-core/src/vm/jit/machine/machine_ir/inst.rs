@@ -458,8 +458,10 @@ pub(crate) enum MachineInstKind {
     EhThrowRef {
         exnref_slot: FrameSlot,
     },
+    /// Makes an exception object from the payload in the `args` frame slots.
     EhAllocExnRef {
         tag_idx: u32,
+        args: FrameSpan,
         dst: MachineReg,
     },
     MemoryGrow {

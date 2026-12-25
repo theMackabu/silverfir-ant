@@ -16,7 +16,10 @@ use crate::{
             MachineSign, MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue,
             MACHINE_MEM0_BASE_REG,
         },
-        jit::middle::ssa_ir::ir::{SsaOperand, SsaValue},
+        jit::middle::{
+            frame::FrameSpan,
+            ssa_ir::ir::{SsaOperand, SsaValue},
+        },
         jit::runtime::layout::native_runtime_abi_layout,
         jit::wasm::primitive_op::PrimitiveOpKind,
     },
@@ -485,12 +488,13 @@ impl<'a> BlockLowerContext<'a> {
     pub(super) fn lower_eh_alloc_exn_ref(
         &mut self,
         tag_idx: u32,
+        args: FrameSpan,
         results: &[SsaValue],
     ) -> Result<(), WasmError> {
         let result = single_result(results)?;
         let dst = self.alloc_result_value(result)?;
         self.emit_machine_inst(MachineInst {
-            kind: MachineInstKind::EhAllocExnRef { tag_idx, dst },
+            kind: MachineInstKind::EhAllocExnRef { tag_idx, args, dst },
         });
         Ok(())
     }

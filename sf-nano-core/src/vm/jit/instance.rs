@@ -185,11 +185,6 @@ impl JitInstance {
     }
 
     #[inline]
-    pub(crate) fn clone_ref_registry(&self) -> SharedRefRegistry {
-        Rc::clone(&self.ref_registry)
-    }
-
-    #[inline]
     pub(crate) fn gc_heap(&self) -> &Rc<RefCell<GcHeap>> {
         &self.gc_heap
     }
@@ -203,6 +198,14 @@ impl JitInstance {
         fields: collections::Vec<Value>,
     ) -> RefValue {
         alloc_exn_in(&self.ref_registry, tag, fields)
+    }
+
+    /// The tag of the exception object `handle` names, if it names one.
+    pub(crate) fn exn_tag(&self, handle: RefValue) -> Option<TagIdentity> {
+        match self.ref_registry.borrow().get(handle.pooled_index()?)? {
+            RefRegistryEntry::Exn(exn) => Some(exn.tag),
+            _ => None,
+        }
     }
 
     pub(crate) fn register_local_function(&mut self, local_index: usize) -> RefValue {

@@ -16,7 +16,7 @@ use crate::{
         },
         jit::middle::{
             cell::CellId,
-            frame::FrameSlot,
+            frame::{FrameSlot, FrameSpan},
             ssa_ir::ir::{
                 DecodedOperand, SsaEdge, SsaInst, SsaInstView, SsaOp, SsaOperand,
                 SsaScalarResultLoc, SsaTerminator, SsaValue,
@@ -776,8 +776,16 @@ impl<'a> BlockLowerContext<'a> {
                 self.lower_elem_drop(*elem_idx)?;
                 LeafLowering::InPlace
             }
-            P::EhAllocExnRef { tag_idx } => {
-                self.lower_eh_alloc_exn_ref(*tag_idx, results)?;
+            P::EhAllocExnRef {
+                tag_idx,
+                payload_slot,
+                arity,
+            } => {
+                let payload = FrameSpan {
+                    start: FrameSlot(*payload_slot),
+                    count: *arity,
+                };
+                self.lower_eh_alloc_exn_ref(*tag_idx, payload, results)?;
                 LeafLowering::InPlace
             }
             P::GlobalGet { idx } => {
