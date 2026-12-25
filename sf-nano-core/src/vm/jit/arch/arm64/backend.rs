@@ -72,6 +72,18 @@ const CALLEE_SAVED_FRAME_SIZE: u32 = {
     total.div_ceil(abi::stack_alignment_bytes()) * abi::stack_alignment_bytes()
 };
 
+/// Where the saved FP registers start in a body's register save area, and the
+/// size of that area.
+fn preserved_dynamic_save_layout(gp_regs: usize, fp_regs: usize) -> (u32, u32) {
+    let gp_bytes = gp_regs as u32 * STACK_SLOT_BYTES;
+    let fp_offset = gp_bytes.next_multiple_of(PRESERVED_DYNAMIC_FP_SLOT_BYTES);
+    let used = fp_offset + fp_regs as u32 * PRESERVED_DYNAMIC_FP_SLOT_BYTES;
+    (
+        fp_offset,
+        used.next_multiple_of(abi::stack_alignment_bytes()),
+    )
+}
+
 #[cfg(not(sf_has_simd))]
 const fn stack_u64_slot(offset_bytes: u32) -> u32 {
     offset_bytes / STACK_SLOT_BYTES
@@ -515,11 +527,7 @@ impl<'a> Arm64Backend<'a> {
 
     fn lower_preserved_dynamic_body_save(&mut self) {
         let (gp_regs, fp_regs) = self.preserved_dynamic_body_regs();
-        let gp_bytes = gp_regs.len() as u32 * STACK_SLOT_BYTES;
-        let fp_offset =
-            gp_bytes.div_ceil(PRESERVED_DYNAMIC_FP_SLOT_BYTES) * PRESERVED_DYNAMIC_FP_SLOT_BYTES;
-        let used = fp_offset + fp_regs.len() as u32 * PRESERVED_DYNAMIC_FP_SLOT_BYTES;
-        let total = used.div_ceil(abi::stack_alignment_bytes()) * abi::stack_alignment_bytes();
+        let (fp_offset, total) = preserved_dynamic_save_layout(gp_regs.len(), fp_regs.len());
         if total == 0 {
             return;
         }
@@ -572,11 +580,7 @@ impl<'a> Arm64Backend<'a> {
 
     pub(super) fn lower_preserved_dynamic_body_restore(&mut self) {
         let (gp_regs, fp_regs) = self.preserved_dynamic_body_regs();
-        let gp_bytes = gp_regs.len() as u32 * STACK_SLOT_BYTES;
-        let fp_offset =
-            gp_bytes.div_ceil(PRESERVED_DYNAMIC_FP_SLOT_BYTES) * PRESERVED_DYNAMIC_FP_SLOT_BYTES;
-        let used = fp_offset + fp_regs.len() as u32 * PRESERVED_DYNAMIC_FP_SLOT_BYTES;
-        let total = used.div_ceil(abi::stack_alignment_bytes()) * abi::stack_alignment_bytes();
+        let (fp_offset, total) = preserved_dynamic_save_layout(gp_regs.len(), fp_regs.len());
         if total == 0 {
             return;
         }
@@ -882,6 +886,12 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
         self.lower_cbnz(abi::C_RET0, done);
         self.lower_root_result_copy_to_public_slots();
         self.core.bind_label(done);
+    }
+
+    fn host_bytes_per_call(&self) -> u32 {
+        let (gp_regs, fp_regs) = self.preserved_dynamic_body_regs();
+        // x29 and x30, then the saved registers.
+        16 + preserved_dynamic_save_layout(gp_regs.len(), fp_regs.len()).1
     }
 
     /// Body entry prelude. Non-leaf bodies push x29/x30 onto the host stack so

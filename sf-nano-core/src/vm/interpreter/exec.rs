@@ -36,6 +36,7 @@ use crate::vm::link::{
     alloc_exn_in, drop_caught_exn_in, keep_exn_in, ref_type_matches, FuncEntry, InstanceBackref,
     InstanceId, InstanceLease, InstanceToken, LinkArenas, LinkRegistry, RefTypeOwner,
 };
+use crate::vm::native_stack;
 use crate::vm::tag::TagIdentity;
 use crate::vm::value::{machine_raw_to_ref, ref_to_machine_raw, RefValue, Value};
 use core::cell::RefCell;
@@ -2497,6 +2498,13 @@ impl InterpInstance {
         args: &[u64],
         results: &mut [u64],
     ) -> Result<(), WasmError> {
+        // Every entry nests on the native stack, whether it comes from the
+        // embedder or from a guest calling into another instance.
+        let reserve =
+            access.with_instance(|instance| instance.config.get_native_stack_reserve_bytes())?;
+        if native_stack::remaining().is_some_and(|remaining| remaining < reserve) {
+            return Err(WasmError::trap("call stack exhausted"));
+        }
         let memory_is_borrowed = access.with_instance(|instance| {
             instance
                 .memories

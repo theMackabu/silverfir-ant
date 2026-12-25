@@ -801,6 +801,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
         let continuation_label = self.core.block_label(success.target)?;
         let continuation_is_fallthrough = fallthrough == Some(success.target);
 
+        self.core.note_call(frame_delta);
         emit_call_arg_lanes::<Self>(self, args)?;
 
         // Switch MACHINE_FP_REG to the callee frame. The callee returns with

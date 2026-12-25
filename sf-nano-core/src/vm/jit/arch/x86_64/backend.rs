@@ -399,6 +399,12 @@ impl<'a> ArchBackend<'a> for X86_64Backend<'a> {
         self.emit_body_entry_guard(next)
     }
 
+    fn host_bytes_per_call(&self) -> u32 {
+        let (saves, shim) = self.body_frame_plan();
+        // The return address, then what the prelude pushes.
+        8 + saves.len() as u32 * 8 + u32::from(shim)
+    }
+
     /// Body entry prelude. On x86_64, `call` already pushed the return
     /// address onto the host stack when the caller stub entered, leaving SP
     /// misaligned by 8 (relative to the 16-byte requirement). The body

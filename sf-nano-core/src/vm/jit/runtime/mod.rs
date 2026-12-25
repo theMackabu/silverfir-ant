@@ -20,6 +20,7 @@ pub(crate) mod dispatch_view;
 pub(crate) mod frame_values;
 #[cfg(sf_has_guard_pages)]
 pub(crate) mod guard_pages;
+pub(crate) mod host_stack;
 pub(crate) mod layout;
 pub(crate) mod os;
 pub(crate) mod preserved;

@@ -301,10 +301,12 @@ fn compile_function_impl<'a, A: ArchBackend<'a>>(
         .and_then(|offset| *offset)
         .ok_or_else(|| WasmError::internal("body_local_error label is unresolved"))?;
 
+    let host_bytes_per_call = b.host_bytes_per_call();
     b.into_core().finish_artifact(
         internal_entry_offset,
         #[cfg(sf_has_guard_pages)]
         body_local_error_offset,
+        host_bytes_per_call,
         #[cfg(sf_has_debug_regions)]
         debug_regions,
     )
@@ -426,10 +428,12 @@ where
         .and_then(|offset| *offset)
         .ok_or_else(|| WasmError::internal("body_local_error label is unresolved"))?;
 
+    let host_bytes_per_call = b.host_bytes_per_call();
     b.into_core().finish_artifact(
         internal_entry_offset,
         #[cfg(sf_has_guard_pages)]
         body_local_error_offset,
+        host_bytes_per_call,
         #[cfg(sf_has_debug_regions)]
         debug_regions,
     )

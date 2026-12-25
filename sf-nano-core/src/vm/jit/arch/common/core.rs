@@ -16,6 +16,7 @@ use crate::{
 #[cfg(any(sf_backend_armv7a, sf_backend_thumbm, sf_backend_riscv32))]
 use crate::vm::jit::machine::low32_liveness::Low32DeadHiDefs;
 use crate::vm::jit::runtime::code::CodegenModuleView;
+use crate::vm::jit::runtime::host_stack::HostStackRatio;
 
 use super::helpers::{is_identity_edge, trap_kind_index, MACHINE_TRAP_KIND_COUNT};
 use super::text_emitter::TextEmitter;
@@ -73,6 +74,8 @@ pub(crate) struct CompilerCore<'a> {
     pub local_ptr_patches: collections::Vec<PendingLocalPtrPatch>,
     pub direct_call_patches: collections::Vec<DirectCallPatch>,
     pub deferred_traps: collections::Vec<(usize, MachineTrapKind)>,
+    /// The smallest distance from this body's wasm frame to a callee's.
+    pub min_frame_delta: Option<u32>,
     pub fp_reg_widths: collections::Vec<Option<MachineFloatWidth>>,
     #[cfg(any(sf_backend_armv7a, sf_backend_thumbm, sf_backend_riscv32))]
     pub low32_dead_hi_defs: Low32DeadHiDefs,
@@ -159,6 +162,7 @@ impl<'a> CompilerCore<'a> {
             local_ptr_patches: collections::Vec::new(),
             direct_call_patches: collections::Vec::new(),
             deferred_traps: collections::Vec::new(),
+            min_frame_delta: None,
             catch_stubs: collections::Vec::new(),
             fp_reg_widths,
             #[cfg(any(sf_backend_armv7a, sf_backend_thumbm, sf_backend_riscv32))]
@@ -526,6 +530,7 @@ impl<'a> CompilerCore<'a> {
         self,
         internal_entry_offset: usize,
         #[cfg(sf_has_guard_pages)] body_local_error_offset: usize,
+        host_bytes_per_call: u32,
         #[cfg(sf_has_debug_regions)] debug_regions: collections::Vec<DebugRegion>,
     ) -> Result<FunctionArtifact, WasmError> {
         let mut local_ptr_patches = self.resolved_ptr_patches;
@@ -548,9 +553,21 @@ impl<'a> CompilerCore<'a> {
             #[cfg(sf_has_guard_pages)]
             body_local_error_offset,
             internal_entry_offset,
+            host_stack: self
+                .min_frame_delta
+                .map_or(HostStackRatio::NO_CALLS, |wasm_bytes| {
+                    HostStackRatio::of_call(host_bytes_per_call, wasm_bytes)
+                }),
             #[cfg(sf_has_debug_regions)]
             debug_regions,
         })
+    }
+
+    /// Record a compiled call whose callee's frame starts `frame_delta` bytes
+    /// after this body's.
+    pub(crate) fn note_call(&mut self, frame_delta: u32) {
+        let least = self.min_frame_delta.unwrap_or(frame_delta);
+        self.min_frame_delta = Some(least.min(frame_delta));
     }
 }
 

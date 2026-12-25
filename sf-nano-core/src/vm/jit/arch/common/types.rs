@@ -8,6 +8,7 @@ use crate::vm::jit::machine::machine_ir::{
 };
 
 use super::text_emitter::TextEmitter;
+use crate::vm::jit::runtime::host_stack::HostStackRatio;
 
 // ── Debug region ─────────────────────────────────────────────────────────────
 
@@ -149,6 +150,7 @@ pub(crate) struct FunctionArtifact {
     #[cfg(sf_has_guard_pages)]
     pub body_local_error_offset: usize,
     pub internal_entry_offset: usize,
+    pub host_stack: HostStackRatio,
     #[cfg(sf_has_debug_regions)]
     pub debug_regions: collections::Vec<DebugRegion>,
 }

@@ -14,6 +14,7 @@ use crate::vm::jit::arch;
 use crate::vm::jit::arch::common::text_emitter::TextEmitter;
 use crate::vm::jit::arch::common::types::{DirectCallPatch, FunctionArtifact, LocalPtrPatch};
 use crate::vm::jit::entities::ModuleInst;
+use crate::vm::jit::runtime::host_stack::HostStackRatio;
 use tracked_alloc::phase_span_with_function;
 
 use super::{full_optimization_for_bytecode_size, CompileInputs, CompileState, DecodedBudget};
@@ -34,6 +35,7 @@ struct OwnedFunctionArtifact {
     #[cfg(sf_has_guard_pages)]
     body_local_error_offset: usize,
     internal_entry_offset: usize,
+    host_stack: HostStackRatio,
     #[cfg(sf_has_debug_regions)]
     debug_regions: collections::Vec<crate::vm::jit::arch::common::types::DebugRegion>,
 }
@@ -48,6 +50,7 @@ impl OwnedFunctionArtifact {
             #[cfg(sf_has_guard_pages)]
             body_local_error_offset: artifact.body_local_error_offset,
             internal_entry_offset: artifact.internal_entry_offset,
+            host_stack: artifact.host_stack,
             #[cfg(sf_has_debug_regions)]
             debug_regions: artifact.debug_regions,
         }
@@ -63,6 +66,7 @@ impl OwnedFunctionArtifact {
             #[cfg(sf_has_guard_pages)]
             body_local_error_offset: self.body_local_error_offset,
             internal_entry_offset: self.internal_entry_offset,
+            host_stack: self.host_stack,
             #[cfg(sf_has_debug_regions)]
             debug_regions: self.debug_regions,
         }

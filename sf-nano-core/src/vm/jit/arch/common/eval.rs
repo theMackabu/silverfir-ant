@@ -79,7 +79,7 @@ pub(crate) fn eval(
         .ok_or_else(|| WasmError::internal("native entry is missing finalized code"))?;
     let store_ptr = access.store_pointer()?;
 
-    let (stack_bytes, n_globals, installed) = access.with_store(|store| {
+    let (stack_bytes, host_reserve, n_globals, installed) = access.with_store(|store| {
         if store.module().functions.get(local_index as usize).is_none() {
             return Err(WasmError::internal(
                 "native entry function index is out of range",
@@ -87,6 +87,7 @@ pub(crate) fn eval(
         }
         Ok((
             store.config().get_wasm_stack_bytes(),
+            store.config().get_native_stack_reserve_bytes(),
             store.module().globals.len(),
             store.native_context(),
         ))
@@ -99,7 +100,8 @@ pub(crate) fn eval(
         }
     };
 
-    let (stack_base, activation) = unsafe { (*ctx).enter_activation(compiled, stack_bytes) }?;
+    let (stack_base, activation) =
+        unsafe { (*ctx).enter_activation(compiled, stack_bytes, host_reserve) }?;
 
     let result = (|| {
         ensure_stack_capacity(

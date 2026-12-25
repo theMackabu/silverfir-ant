@@ -110,6 +110,7 @@ pub(crate) fn compile_module(
         function_info_bytes.extend_from_slice(&info.frame_prefix_slots.to_le_bytes());
     }
 
+    let host_stack: collections::Vec<_> = artifacts.iter().map(|a| a.host_stack).collect();
     let mut executable = module
         .native_code_buffer()
         .map_err(|err| WasmError::internal(err))?;
@@ -142,8 +143,8 @@ pub(crate) fn compile_module(
     executable.emit_bytes(&function_info_bytes);
     let written_len = executable.len().saturating_sub(written_start);
     executable.finish_write(written_start, written_len);
-    compiled
-        .publish_local_call_infos(unsafe { executable.as_ptr().add(function_info_table_offset) });
+    let info_table = unsafe { executable.as_ptr().add(function_info_table_offset) };
+    compiled.publish(info_table, host_stack);
 
     #[cfg(sf_jitdump)]
     {

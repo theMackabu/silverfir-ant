@@ -97,6 +97,7 @@ pub(super) fn load(
             entry: unsafe { executable.fn_ptr::<NativeRootEntry>(cached.base) },
             internal_entry_addr: base + cached.internal_entry,
             text_len: cached.text_len,
+            host_stack: cached.host_stack,
             #[cfg(sf_has_guard_pages)]
             body_local_error_addr: base + cached.error_offset,
             #[cfg(sf_jitdump)]
@@ -146,6 +147,7 @@ pub(super) fn export(
                 error_offset: function_base,
                 total_frame_slots: abi.total_frame_slots,
                 frame_prefix_slots: abi.frame_prefix_slots,
+                host_stack: function.host_stack,
             })
         })
         .collect();

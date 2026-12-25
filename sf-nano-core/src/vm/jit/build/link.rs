@@ -24,6 +24,7 @@ use crate::{
             code::{CompiledNativeModule, NativeCode, NativeCodeCache, NativeRootEntry},
             code_buf::CodeBuffer,
             dispatch_view::{NativeLocalCallInfo32, NativeLocalCallInfo64},
+            host_stack::HostStackRatio,
         },
     },
 };
@@ -34,6 +35,7 @@ pub(super) struct LinkedFunction {
     pub entry: NativeRootEntry,
     pub internal_entry_addr: usize,
     pub text_len: usize,
+    pub host_stack: HostStackRatio,
     #[cfg(sf_has_guard_pages)]
     pub body_local_error_addr: usize,
     #[cfg(sf_jitdump)]
@@ -111,6 +113,7 @@ impl Linker {
             #[cfg(sf_has_guard_pages)]
             body_local_error_offset,
             internal_entry_offset,
+            host_stack,
             #[cfg(sf_jitdump)]
             debug_regions,
             #[cfg(all(sf_has_debug_regions, not(sf_jitdump)))]
@@ -233,6 +236,7 @@ impl Linker {
             entry,
             internal_entry_addr,
             text_len,
+            host_stack,
             #[cfg(sf_has_guard_pages)]
             body_local_error_addr: unsafe {
                 executable.ptr(function_base + body_local_error_offset)
@@ -337,7 +341,8 @@ impl LinkedCode {
             .install_native_code_buffer(self.executable)
             .map_err(WasmError::internal)?;
         let compiled = Rc::new(compiled);
-        compiled.publish_local_call_infos(info_table);
+        let ratios = self.functions.iter().flatten();
+        compiled.publish(info_table, ratios.map(|function| function.host_stack));
         attach_code(module, &compiled, |func_idx| {
             Some(self.functions.get(func_idx)?.as_ref()?.entry)
         });

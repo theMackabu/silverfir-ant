@@ -92,6 +92,9 @@ pub(crate) trait ArchBackend<'a>: Sized {
         Ok(false)
     }
     fn lower_body_prelude(&mut self);
+    /// Host stack between a body's entry and that of a body it calls: return
+    /// address or link save, saved registers, padding and call record.
+    fn host_bytes_per_call(&self) -> u32;
     fn lower_body_local_error_tail(&mut self);
 
     /// Faulting read of one frame address used to validate a guarded wasm
