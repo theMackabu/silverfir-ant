@@ -7,6 +7,10 @@
 //! the fault to a wasm trap without explicit per-access bounds checks in JIT
 //! code.
 //!
+//! A store that starts inside the memory and ends beyond it always traps, but
+//! the CPU decides whether the bytes inside are written before it does. An
+//! emulated ARM64 writes them for a 16-byte store. They are the guest's own.
+//!
 //! This module is gated on `#[cfg(sf_has_guard_pages)]`. All OS coupling
 //! — reservation, per-page commit, release — is delegated to
 //! [`crate::vm::jit::runtime::os`].
