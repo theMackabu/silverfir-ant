@@ -12,11 +12,12 @@
 
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
-    MachineBlock, MachineBlockId, MachineBranchCond, MachineEdge, MachineInstKind, MachineIntWidth,
-    MachineReg, MachineRegOwner, MachineTerminator, MachineValue,
+    MachineBlock, MachineBlockId, MachineBranchCond, MachineInstKind, MachineIntWidth, MachineReg,
+    MachineRegOwner, MachineTerminator, MachineValue,
 };
 
-use super::helpers::{count_value_uses, inst_defines, terminator_uses_reg, value_is_reg};
+use super::helpers::{count_value_uses, inst_defines, terminator_uses_reg};
+use super::loop_graph::visit_edges;
 
 pub(super) fn fuse_compare_branch(
     blocks: &mut [MachineBlock],
@@ -103,7 +104,11 @@ pub(super) fn fuse_compare_branch(
         };
 
         // Reject if any edge passes dst as an arg.
-        if term_edge_uses_value(&blocks[idx].terminator, cond_reg) {
+        let mut passed_on = false;
+        visit_edges(&blocks[idx].terminator, |edge| {
+            passed_on |= edge.args.contains(&MachineValue::Reg(cond_reg));
+        });
+        if passed_on {
             continue;
         }
 
@@ -120,21 +125,6 @@ pub(super) fn fuse_compare_branch(
         if let MachineTerminator::Branch { cond, .. } = &mut blocks[idx].terminator {
             *cond = fused_cond;
         }
-    }
-}
-
-/// Check whether any edge arg in the terminator references `reg`.
-fn term_edge_uses_value(term: &MachineTerminator, reg: MachineReg) -> bool {
-    let check = |e: &MachineEdge| e.args.iter().any(|a| value_is_reg(a, reg));
-    match term {
-        MachineTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => check(then_edge) || check(else_edge),
-        MachineTerminator::Jump(edge) => check(edge),
-        MachineTerminator::JumpTable { entries, .. } => entries.iter().any(|e| check(e)),
-        _ => false,
     }
 }
 

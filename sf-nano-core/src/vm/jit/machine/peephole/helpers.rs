@@ -870,6 +870,12 @@ pub(super) fn written_memory(kind: &MachineInstKind) -> WrittenMemory {
     }
 }
 
+/// Whether nothing kept from before `kind` can be relied on after it, as for a
+/// runtime call.
+pub(super) fn may_write_anything(kind: &MachineInstKind) -> bool {
+    matches!(written_memory(kind), WrittenMemory::Anything)
+}
+
 /// Conservative may-alias between a tracked entry and a plain `Store`.
 ///
 /// Same base register: precise range overlap. Different base registers: two

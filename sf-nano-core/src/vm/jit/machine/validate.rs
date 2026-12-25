@@ -1410,7 +1410,20 @@ impl MachineModule {
                 } => {
                     self.validate_func_id(func, block_idx, callee)?;
                 }
-                _ => {}
+                MachineTerminator::Call {
+                    target: MachineCallTarget::Indirect { .. },
+                    ..
+                }
+                | MachineTerminator::TailCall {
+                    target: MachineCallTarget::Indirect { .. },
+                    ..
+                }
+                | MachineTerminator::Jump(_)
+                | MachineTerminator::Branch { .. }
+                | MachineTerminator::JumpTable { .. }
+                | MachineTerminator::Return
+                | MachineTerminator::ReturnScalar { .. }
+                | MachineTerminator::Trap { .. } => {}
             }
         }
         Ok(())

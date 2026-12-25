@@ -22,6 +22,7 @@ use crate::vm::{
     },
 };
 
+use super::helpers::may_write_anything;
 use super::loop_graph::{block_mentions_reg, pass_into_loop, visit_edges, LoopGraph};
 
 pub(super) fn hoist_loop_address_bases(
@@ -325,15 +326,16 @@ fn storage_type(
 fn loop_can_change_memory_base(blocks: &[MachineBlock], loop_nodes: &[usize]) -> bool {
     loop_nodes.iter().any(|&block_index| {
         let block = &blocks[block_index];
-        block.ops.iter().any(|inst| {
-            matches!(
-                inst.kind,
-                MachineInstKind::MemoryGrow { .. } | MachineInstKind::CallRuntime(_)
-            )
-        }) || matches!(
-            block.terminator,
-            MachineTerminator::Call { .. } | MachineTerminator::TailCall { .. }
-        )
+        let leaves_function = match block.terminator {
+            MachineTerminator::Call { .. } | MachineTerminator::TailCall { .. } => true,
+            MachineTerminator::Jump(_)
+            | MachineTerminator::Branch { .. }
+            | MachineTerminator::JumpTable { .. }
+            | MachineTerminator::Return
+            | MachineTerminator::ReturnScalar { .. }
+            | MachineTerminator::Trap { .. } => false,
+        };
+        leaves_function || block.ops.iter().any(|inst| may_write_anything(&inst.kind))
     })
 }
 

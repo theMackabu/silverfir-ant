@@ -17,9 +17,7 @@ use crate::vm::jit::machine::machine_ir::{
 };
 use crate::vm::jit::machine::ownership::DynamicOwnershipTracker;
 
-use super::helpers::{
-    inst_uses_value, reg_live_after, terminator_uses_reg, written_memory, WrittenMemory,
-};
+use super::helpers::{inst_uses_value, may_write_anything, reg_live_after, terminator_uses_reg};
 
 /// One register that currently holds a copy: `(copy, source)`.
 ///
@@ -72,7 +70,7 @@ pub(super) fn copy_propagate(
             rewrite_float_alias_sources(kind, float_aliases);
         }
 
-        if is_alias_barrier(kind) {
+        if may_write_anything(kind) {
             aliases.clear();
             float_aliases.clear();
             write += 1;
@@ -130,11 +128,6 @@ pub(super) fn copy_propagate(
     }
 }
 
-/// Whether no alias is carried past `kind`.
-fn is_alias_barrier(kind: &MachineInstKind) -> bool {
-    matches!(written_memory(kind), WrittenMemory::Anything)
-}
-
 /// Whether every read of `dst` in `later` and the terminator can read `src`.
 fn can_elide_reg_move(
     later: &[MachineInst],
@@ -157,7 +150,7 @@ fn can_elide_reg_move(
         if defines_dst {
             return true;
         }
-        if is_alias_barrier(&inst.kind) {
+        if may_write_anything(&inst.kind) {
             // copy_propagate clears aliases at helper calls, so a move can only
             // disappear here if its destination is dead after the barrier.
             return !reg_live_after(&later[index + 1..], terminator, dst);
@@ -176,7 +169,12 @@ fn terminator_call_args_use_reg(terminator: &MachineTerminator, reg: MachineReg)
         MachineTerminator::Call { args, .. } | MachineTerminator::TailCall { args, .. } => {
             call_args_use_reg(args, reg)
         }
-        _ => false,
+        MachineTerminator::Jump(_)
+        | MachineTerminator::Branch { .. }
+        | MachineTerminator::JumpTable { .. }
+        | MachineTerminator::Return
+        | MachineTerminator::ReturnScalar { .. }
+        | MachineTerminator::Trap { .. } => false,
     }
 }
 
@@ -555,10 +553,8 @@ fn rewrite_terminator_sources(term: &mut MachineTerminator, aliases: &[Alias]) {
         }
         // `can_elide_reg_move` keeps every copy the arguments or the success
         // edge of a call reads.
-        MachineTerminator::Call { target, .. } => rewrite_call_target(target, aliases),
-        MachineTerminator::TailCall { target, args } => {
+        MachineTerminator::Call { target, .. } | MachineTerminator::TailCall { target, .. } => {
             rewrite_call_target(target, aliases);
-            let _ = args;
         }
         MachineTerminator::Return | MachineTerminator::Trap { .. } => {}
         MachineTerminator::ReturnScalar { value } => rewrite_return_value(value, aliases),
