@@ -54,18 +54,12 @@ impl SemanticBuilder {
 
     fn patch_target(&mut self, idx: SemanticIndex, target: SemanticTarget) {
         if let Some(op) = self.ops.get_mut(idx.as_usize()) {
-            match &mut op.kind {
-                SemanticOpKind::If { else_target, .. } => *else_target = target,
-                SemanticOpKind::Else { end_target } => *end_target = target,
-                SemanticOpKind::Br { target: branch, .. }
-                | SemanticOpKind::BrIf { target: branch, .. }
-                | SemanticOpKind::BrOnNull { target: branch, .. }
-                | SemanticOpKind::BrOnNonNull { target: branch, .. }
-                | SemanticOpKind::BrOnCast { target: branch, .. }
-                | SemanticOpKind::BrOnCastFail { target: branch, .. }
-                | SemanticOpKind::OnThrow { handler: branch } => *branch = target,
-                _ => {}
-            }
+            // An op with several targets is patched one at a time, below.
+            debug_assert!(!matches!(
+                op.kind,
+                SemanticOpKind::BrTable { .. } | SemanticOpKind::TryTable { .. }
+            ));
+            op.kind.for_each_target_mut(|pending| *pending = target);
         }
     }
 

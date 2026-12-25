@@ -528,31 +528,9 @@ fn relocate_targets(op: &mut SemanticOpKind, offsets: &[usize]) {
 }
 
 fn map_targets(op: &mut SemanticOpKind, map: impl Fn(usize) -> usize) {
-    let relocate = |target: &mut SemanticTarget| {
+    op.for_each_target_mut(|target| {
         *target = SemanticTarget::new(map(target.index().as_usize()));
-    };
-    match op {
-        SemanticOpKind::If { else_target, .. } => relocate(else_target),
-        SemanticOpKind::Else { end_target } => relocate(end_target),
-        SemanticOpKind::Br { target, .. }
-        | SemanticOpKind::BrIf { target, .. }
-        | SemanticOpKind::BrOnNull { target, .. }
-        | SemanticOpKind::BrOnNonNull { target, .. }
-        | SemanticOpKind::BrOnCast { target, .. }
-        | SemanticOpKind::BrOnCastFail { target, .. }
-        | SemanticOpKind::OnThrow { handler: target } => relocate(target),
-        SemanticOpKind::BrTable { entries } => {
-            for entry in entries {
-                relocate(&mut entry.target);
-            }
-        }
-        SemanticOpKind::TryTable { catches, .. } => {
-            for catch in catches {
-                relocate(&mut catch.target);
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 #[cfg(test)]

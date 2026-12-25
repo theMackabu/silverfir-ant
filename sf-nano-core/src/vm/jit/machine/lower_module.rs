@@ -1288,7 +1288,13 @@ fn derive_return_results(program: &SsaProgram) -> Result<Option<MachineFrameRegi
             SsaTerminator::TailCallDirect { return_results, .. }
             | SsaTerminator::TailCallIndirect { return_results, .. }
             | SsaTerminator::TailCallRef { return_results, .. } => *return_results,
-            _ => continue,
+            SsaTerminator::Goto(_)
+            | SsaTerminator::Branch { .. }
+            | SsaTerminator::BrTable { .. }
+            | SsaTerminator::TrapUnreachable
+            | SsaTerminator::EhThrow { .. }
+            | SsaTerminator::EhThrowRef { .. }
+            | SsaTerminator::OnThrow { .. } => continue,
         };
         let region = results.map(frame_span_region);
         match derived {

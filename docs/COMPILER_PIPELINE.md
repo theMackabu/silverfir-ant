@@ -56,6 +56,15 @@ That split is what removes the need for a heavyweight global allocator. The
 backend only has to manage a bounded transient window; everything else already
 has a home.
 
+## A Rule For Every Pass
+
+A pass that decides something per kind of op must give the safe answer for a
+kind it does not know: a list of the ops that are harmless may be too short, a
+list of the ops that do harm may not. Best is a match without a default arm, so
+that a new op does not compile until someone has decided; `written_memory` in
+`machine/peephole/helpers.rs`, which says what memory an op may write, is the
+example to follow.
+
 ## 1. Wasm Bytecode -> Semantic IR
 
 Main code:

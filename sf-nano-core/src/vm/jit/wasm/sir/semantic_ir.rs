@@ -195,6 +195,58 @@ pub(crate) enum SemanticOpKind {
     Rethrow,
 }
 
+impl SemanticOpKind {
+    /// Visit the index of every op this one can branch to. There is no default
+    /// arm: a new op has to say here whether it carries a target, before code
+    /// moves around it.
+    pub(crate) fn for_each_target_mut(&mut self, mut visit: impl FnMut(&mut SemanticTarget)) {
+        match self {
+            Self::If { else_target, .. } => visit(else_target),
+            Self::Else { end_target } => visit(end_target),
+            Self::Br { target, .. }
+            | Self::BrIf { target, .. }
+            | Self::BrOnNull { target, .. }
+            | Self::BrOnNonNull { target, .. }
+            | Self::BrOnCast { target, .. }
+            | Self::BrOnCastFail { target, .. }
+            | Self::OnThrow { handler: target } => visit(target),
+            Self::BrTable { entries } => {
+                for BrTableEntry { target, .. } in entries {
+                    visit(target);
+                }
+            }
+            Self::TryTable { catches, .. } => {
+                for SemanticCatchClause { target, .. } in catches {
+                    visit(target);
+                }
+            }
+            Self::Primitive(_)
+            | Self::LocalGet { .. }
+            | Self::LocalSet { .. }
+            | Self::LocalTee { .. }
+            | Self::Block { .. }
+            | Self::Loop { .. }
+            | Self::End
+            | Self::CallDirect { .. }
+            | Self::CallIndirect { .. }
+            | Self::CallRef { .. }
+            | Self::ReturnCallDirect { .. }
+            | Self::ReturnCallIndirect { .. }
+            | Self::ReturnCallRef { .. }
+            | Self::ReturnVoid
+            | Self::ReturnOne
+            | Self::Return { .. }
+            | Self::Throw { .. }
+            | Self::AllocExnRef { .. }
+            | Self::ThrowRef
+            | Self::RaiseRef
+            | Self::StackInFrame { .. }
+            | Self::TakeException { .. }
+            | Self::Rethrow => {}
+        }
+    }
+}
+
 /// Semantic program for one function body.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SemanticProgram {
@@ -277,7 +329,14 @@ impl SemanticProgram {
     pub(crate) fn validate(&self) -> Result<(), WasmError> {
         let len = self.ops.len();
 
-        for (_index, op) in self.ops.iter().enumerate() {
+        for op in &self.ops {
+            let mut targets = Ok(());
+            op.kind.clone().for_each_target_mut(|target| {
+                if targets.is_ok() {
+                    targets = validate_target(*target, len);
+                }
+            });
+            targets?;
             match &op.kind {
                 SemanticOpKind::LocalGet { idx }
                 | SemanticOpKind::LocalSet { idx }
@@ -286,31 +345,6 @@ impl SemanticProgram {
                         return Err(WasmError::internal(
                             "semantic op uses out-of-range local (local_count=)",
                         ));
-                    }
-                }
-                SemanticOpKind::If { else_target, .. } => {
-                    validate_target(*else_target, len)?;
-                }
-                SemanticOpKind::Else { end_target } => {
-                    validate_target(*end_target, len)?;
-                }
-                SemanticOpKind::Br { target, .. }
-                | SemanticOpKind::BrIf { target, .. }
-                | SemanticOpKind::BrOnNull { target, .. }
-                | SemanticOpKind::BrOnNonNull { target, .. }
-                | SemanticOpKind::BrOnCast { target, .. }
-                | SemanticOpKind::BrOnCastFail { target, .. }
-                | SemanticOpKind::OnThrow { handler: target } => {
-                    validate_target(*target, len)?;
-                }
-                SemanticOpKind::BrTable { entries } => {
-                    for entry in entries {
-                        validate_target(entry.target, len)?;
-                    }
-                }
-                SemanticOpKind::TryTable { catches, .. } => {
-                    for catch in catches {
-                        validate_target(catch.target, len)?;
                     }
                 }
                 SemanticOpKind::ReturnVoid if self.results != 0 => {

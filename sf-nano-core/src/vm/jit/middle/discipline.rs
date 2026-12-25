@@ -822,7 +822,11 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
                 SemanticOpKind::LocalGet { idx } | SemanticOpKind::LocalTee { idx } => {
                     cell_types.get(*idx as usize).copied()
                 }
-                _ => None,
+                _ => {
+                    return Err(WasmError::internal(
+                        "the type of an op's result is not known to the stack discipline",
+                    ))
+                }
             }
             .unwrap_or(ValueType::I64);
             let result_units = result_budget_units(result_ty, push, budget.gp_unit_bytes);
