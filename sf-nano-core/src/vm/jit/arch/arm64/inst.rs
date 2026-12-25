@@ -2340,11 +2340,12 @@ impl<'a> super::backend::Arm64Backend<'a> {
                 self.core.text.emit_u32(enc::clz_64(dst, dst));
             }
             (MachineIntWidth::I32, MachineIntUnaryOp::Popcnt) => {
-                // FMOV D0, X_src (move GP to FP); CNT V0.8B; ADDV B0; UMOV Wd, V0.B[0]
+                // FMOV S0, Wn; CNT V0.8B; ADDV B0; UMOV Wd, V0.B[0]. The first
+                // clears the rest of V0: Xn may hold a sign-extended i32.
                 let fp_scratch = self.fp_scratch.scoped_alloc();
                 self.core
                     .text
-                    .emit_u32(enc::fmov_d_from_gp(*fp_scratch, *src));
+                    .emit_u32(enc::fmov_s_from_gp(*fp_scratch, *src));
                 self.core
                     .text
                     .emit_u32(enc::cnt_8b(*fp_scratch, *fp_scratch));
