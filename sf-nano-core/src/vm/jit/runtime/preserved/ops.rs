@@ -9,10 +9,12 @@ use crate::{
         jit::arch::backend_config,
         jit::gc_heap::GcRef,
         jit::instance::JitInstance,
+        jit::middle::frame::slots_of,
         jit::runtime::{
             self,
             common::{internal_error, trap_error},
             context::{NativeContext, PendingEscape},
+            frame_values::FrameValues,
             StoreAccess,
         },
         jit::value_encoding::{
@@ -93,13 +95,6 @@ fn require_arg_slots(actual: u16, expected: u16, label: &'static str) -> Result<
     Ok(())
 }
 
-#[inline]
-fn frame_slot(start_slot: u16, index: u16) -> Result<u16, WasmError> {
-    start_slot
-        .checked_add(index)
-        .ok_or_else(|| internal_error("EH helper frame slot overflow"))
-}
-
 fn read_exn_payload_fields(
     frame: *mut u64,
     start_slot: u16,
@@ -108,16 +103,11 @@ fn read_exn_payload_fields(
     store: &JitInstance,
     label: &'static str,
 ) -> Result<collections::Vec<Value>, WasmError> {
-    require_arg_slots(slot_count, params.len() as u16, label)?;
-    params
-        .iter()
-        .enumerate()
-        .map(|(index, ty)| {
-            let slot = frame_slot(start_slot, index as u16)?;
-            let raw = unsafe { frame_read(frame, slot) };
-            try_machine_raw_to_value_in_store(raw, *ty, active_gp_unit_bytes(), store)
-        })
-        .collect::<Result<_, _>>()
+    require_arg_slots(slot_count, slots_of(params), label)?;
+    // Safety: compiled code stored the payload in its frame, from `start_slot` on.
+    let mut payload =
+        unsafe { FrameValues::new(frame.add(usize::from(start_slot)), active_gp_unit_bytes()) };
+    params.iter().map(|ty| payload.read(*ty, store)).collect()
 }
 
 pub(super) fn do_eh_alloc_exn_ref(

@@ -8,15 +8,15 @@ use crate::{
         jit::arch::backend_config,
         jit::entities::FunctionInst,
         jit::instance::JitInstance,
+        jit::middle::frame::slots_of,
         jit::runtime::{
             self,
             common::{internal_error, run_frame_call_with_status, trap_error, NativeCallStatus},
             context::{NativeContext, PendingEscape},
+            frame_values::FrameValues,
             StoreAccess,
         },
-        jit::value_encoding::{
-            localize, try_machine_raw_to_value_in_store, value_to_machine_raw_in_store,
-        },
+        jit::value_encoding::localize,
         link::{value_matches_type, RefTypeOwner},
         tag::TagIdentity,
         value::{machine_raw_to_ref, RefValue, Value},
@@ -91,14 +91,18 @@ fn region_slot(
         .ok_or_else(|| internal_error("runtime-call frame slot overflow"))
 }
 
+/// # Safety
+///
+/// `region` must lie in the live frame at `frame` and have the slots of every
+/// value then read or written.
 #[inline]
-unsafe fn region_read(
-    frame: *mut u64,
-    region: RuntimeCallFrameRegion,
-    index: u16,
-    label: &'static str,
-) -> Result<u64, WasmError> {
-    Ok(unsafe { frame_read(frame, region_slot(region, index, label)?) })
+unsafe fn region_values(frame: *mut u64, region: RuntimeCallFrameRegion) -> FrameValues {
+    unsafe {
+        FrameValues::new(
+            frame.add(usize::from(region.base_slot)),
+            active_gp_unit_bytes(),
+        )
+    }
 }
 
 #[inline]
@@ -204,13 +208,13 @@ fn call_host_slots(
 
     require_region_slots(
         args_region,
-        func_type.params().len() as u16,
-        "runtime-call args span does not match function arity",
+        slots_of(func_type.params()),
+        "runtime-call args span does not match function type",
     )?;
     require_region_slots(
         results_region,
-        func_type.results().len() as u16,
-        "runtime-call result span does not match function arity",
+        slots_of(func_type.results()),
+        "runtime-call result span does not match function type",
     )?;
 
     let args = unsafe {
@@ -412,13 +416,13 @@ fn invoke_runtime_target(
 
     require_region_slots(
         args_region,
-        func_type.params().len() as u16,
-        "runtime-call args span does not match function arity",
+        slots_of(func_type.params()),
+        "runtime-call args span does not match function type",
     )?;
     require_region_slots(
         results_region,
-        func_type.results().len() as u16,
-        "runtime-call result span does not match function arity",
+        slots_of(func_type.results()),
+        "runtime-call result span does not match function type",
     )?;
 
     let mut args = crate::value::ValueBuffer::new(func_type.params().len(), Value::default());
@@ -426,17 +430,10 @@ fn invoke_runtime_target(
         let frame_owner = unsafe { &*ctx }
             .store()
             .ok_or_else(|| internal_error("runtime-call context is missing frame owner"))?;
-        let gp_unit_bytes = active_gp_unit_bytes();
-        for (index, (slot, ty)) in args.iter_mut().zip(func_type.params()).enumerate() {
-            let raw = unsafe {
-                region_read(
-                    frame,
-                    args_region,
-                    index as u16,
-                    "runtime-call arg slot is out of bounds",
-                )?
-            };
-            *slot = try_machine_raw_to_value_in_store(raw, *ty, gp_unit_bytes, frame_owner)?;
+        // Safety: the region lies in the caller's frame and fits the types.
+        let mut values = unsafe { region_values(frame, args_region) };
+        for (slot, ty) in args.iter_mut().zip(func_type.params()) {
+            *slot = values.read(*ty, frame_owner)?;
         }
     }
     let mut ret_vals = crate::value::ValueBuffer::new(func_type.results().len(), Value::default());
@@ -486,17 +483,10 @@ fn invoke_runtime_target(
         let frame_owner = ctx
             .store_mut()
             .ok_or_else(|| internal_error("runtime-call context is missing frame owner"))?;
-        for (index, value) in ret_vals.iter().copied().enumerate() {
-            let raw = value_to_machine_raw_in_store(value, active_gp_unit_bytes(), frame_owner);
-            unsafe {
-                region_write(
-                    frame,
-                    results_region,
-                    index as u16,
-                    raw,
-                    "runtime-call result slot is out of bounds",
-                )?;
-            }
+        // Safety: as for the arguments.
+        let mut values = unsafe { region_values(frame, results_region) };
+        for (value, ty) in ret_vals.iter().zip(func_type.results()) {
+            values.write(*value, *ty, frame_owner);
         }
     }
 

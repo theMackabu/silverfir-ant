@@ -1156,13 +1156,13 @@ fn lower_alloc_exn_ref(
     builder: &mut ProgramBuilder,
 ) -> Result<(), WasmError> {
     // The discipline has spilled the payload to its operand slots.
-    let payload = call_base_slot(frame, state, arity);
+    let payload = state.operand_span(frame, state.height().saturating_sub(arity), arity);
     lower_primitive(
         semantic,
         &PrimitiveOpKind::EhAllocExnRef {
             tag_idx,
-            payload_slot: payload.0,
-            arity,
+            payload_slot: payload.start.0,
+            payload_slots: payload.count,
         },
         semantic_index,
         state,

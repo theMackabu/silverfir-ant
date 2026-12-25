@@ -784,11 +784,11 @@ impl<'a> BlockLowerContext<'a> {
             P::EhAllocExnRef {
                 tag_idx,
                 payload_slot,
-                arity,
+                payload_slots,
             } => {
                 let payload = FrameSpan {
                     start: FrameSlot(*payload_slot),
-                    count: *arity,
+                    count: *payload_slots,
                 };
                 self.lower_eh_alloc_exn_ref(*tag_idx, payload, results)?;
                 LeafLowering::InPlace

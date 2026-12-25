@@ -365,11 +365,12 @@ fn walk_block(
             SemanticOpKind::Primitive(kind) => {
                 primitive_effect(kind, semantic_index, semantic, window)
             }
-            SemanticOpKind::AllocExnRef { tag_idx, arity } => primitive_effect(
+            SemanticOpKind::AllocExnRef { tag_idx, .. } => primitive_effect(
+                // The effect does not depend on where the payload is.
                 &PrimitiveOpKind::EhAllocExnRef {
                     tag_idx: *tag_idx,
                     payload_slot: 0,
-                    arity: *arity,
+                    payload_slots: 0,
                 },
                 semantic_index,
                 semantic,
