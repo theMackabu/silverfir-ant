@@ -164,22 +164,15 @@ impl HeapType {
             (a, b) if a == b => true,
             (Self::Abstract(sub), Self::Abstract(sup)) => sub.is_subtype_of(sup),
             (Self::Concrete(idx1), Self::Concrete(idx2)) => {
-                if types.types_equivalent(*idx1, *idx2) {
-                    return true;
-                }
-
-                let Some(type1) = types.get(*idx1) else {
-                    return false;
-                };
-                if type1.supertypes.contains(idx2) {
-                    return true;
-                }
-                for &supertype_idx in &type1.supertypes {
-                    if Self::Concrete(supertype_idx).is_subtype_of(&Self::Concrete(*idx2), types) {
-                        return true;
+                // A supertype comes before its subtypes, so this ends.
+                let mut current = *idx1;
+                while !types.types_equivalent(current, *idx2) {
+                    match types.get(current).and_then(|def| def.supertypes.first()) {
+                        Some(&supertype) if supertype < current => current = supertype,
+                        _ => return false,
                     }
                 }
-                false
+                true
             }
             (Self::Concrete(idx), Self::Abstract(AbstractHeapType::Func)) => types
                 .get(*idx)

@@ -31,5 +31,9 @@ pub(crate) const MAX_TABLE_SIZE: usize = u32::MAX as usize;
 // maximum number of elements a 64-bit table can have
 pub(crate) const MAX_TABLE_SIZE_64: usize = usize::MAX;
 
+/// How deep a chain of subtypes may be, from the limits of the WebAssembly
+/// JavaScript API. A type without a supertype has depth 0.
+pub(crate) const MAX_SUBTYPE_DEPTH: usize = 63;
+
 // Maximum number of locals allowed.
 pub(crate) const MAX_LOCALS: u32 = 4096;
