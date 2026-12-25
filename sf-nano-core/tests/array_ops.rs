@@ -231,3 +231,28 @@ fn array_len_returns_length() {
 fn engine() -> sf_nano_core::Engine {
     sf_nano_core::Engine::with_defaults()
 }
+
+#[test]
+fn fill_writes_values_that_are_not_i32() {
+    let wasm = compile(
+        r#"(module (type $a (array (mut i64))) (type $r (array (mut (ref null $a))))
+        (func (export "numbers") (result i64) (local $a (ref $a))
+            (local.set $a (array.new_default $a (i32.const 4)))
+            (array.fill $a (local.get $a) (i32.const 1) (i64.const 0x100000007) (i32.const 2))
+            (i64.add (array.get $a (local.get $a) (i32.const 0))
+                (i64.add (array.get $a (local.get $a) (i32.const 2)) (array.get $a (local.get $a) (i32.const 3)))))
+        (func (export "references") (result i64) (local $r (ref $r))
+            (local.set $r (array.new_default $r (i32.const 4)))
+            (array.fill $r (local.get $r) (i32.const 1) (array.new $a (i64.const 9) (i32.const 1)) (i32.const 3))
+            (array.get $a (array.get $r (local.get $r) (i32.const 3)) (i32.const 0))))"#,
+    );
+    let mut instance = Instance::new(&engine(), &wasm, &[]).unwrap();
+    assert_eq!(
+        instance.invoke("numbers", &[]).unwrap().as_slice(),
+        [Value::I64(0x1_0000_0007)]
+    );
+    assert_eq!(
+        instance.invoke("references", &[]).unwrap().as_slice(),
+        [Value::I64(9)]
+    );
+}

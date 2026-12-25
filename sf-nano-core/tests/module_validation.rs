@@ -91,6 +91,25 @@ fn array_set_checks_all_its_operands() {
 }
 
 #[test]
+fn array_fill_takes_the_value_before_the_count() {
+    for body in [
+        "(array.fill $a (local.get $a) (i32.const 0) (i32.const 1) (i32.const 2))",
+        "(array.fill $b (local.get $b) (i32.const 0) (i64.const 1) (i32.const 2))",
+        "unreachable (i64.const 1) (i32.const 2) array.fill $b",
+    ] {
+        assert!(accepts(body), "{body}");
+    }
+    for body in [
+        "(array.fill $b (local.get $b) (i32.const 0) (i32.const 1) (i64.const 2))",
+        "(array.fill $b (local.get $b) (i64.const 0) (i64.const 1) (i32.const 2))",
+        "(array.fill $b (local.get $a) (i32.const 0) (i64.const 1) (i32.const 2))",
+        "unreachable (i32.const 1) (i64.const 2) array.fill $b",
+    ] {
+        assert!(!accepts(body), "{body}");
+    }
+}
+
+#[test]
 fn reference_equality_accepts_gc_types_and_polymorphic_stack() {
     for wat in [
         "(module (type $s (struct)) (func (param (ref null $s)) (result i32) local.get 0 local.get 0 ref.eq))",
