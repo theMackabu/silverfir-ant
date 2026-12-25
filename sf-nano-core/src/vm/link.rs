@@ -675,8 +675,21 @@ pub(crate) type SharedRefRegistry = Rc<RefCell<collections::Vec<RefRegistryEntry
 //
 // The registry lives alongside the other cross-store registries so linked
 // stores can resolve the same raw handle back to the original bytes.
+//
+// Known limit: no entry is ever removed, because nothing records which frames
+// and globals still hold a handle. Every distinct vector a guest spills keeps
+// its memory until the last owner is dropped, and no `Config` setting bounds
+// it. Only storing vectors in frames and globals directly would.
 #[derive(Clone)]
-pub(crate) struct SharedSimdRegistry(Rc<RefCell<collections::Vec<[u8; 16]>>>);
+pub(crate) struct SharedSimdRegistry(Rc<RefCell<SimdRegistry>>);
+
+#[cfg(all(sf_jit, sf_has_simd))]
+struct SimdRegistry {
+    values: collections::Vec<[u8; 16]>,
+    /// The handle of each value, so that a value is stored once. An ordered
+    /// map keeps lookups fast for any values a guest may choose.
+    handles: tracked_alloc::collections::BTreeMap<u128, u64>,
+}
 
 #[cfg(all(sf_jit, sf_has_simd))]
 impl SharedSimdRegistry {
@@ -684,37 +697,27 @@ impl SharedSimdRegistry {
     pub(crate) fn new() -> Self {
         // Reserve index 0 for the all-zero vector so the common default value
         // already has a stable raw handle without a first-use allocation.
-        Self(Rc::new(RefCell::new(collections::vec![[0; 16]])))
+        Self(Rc::new(RefCell::new(SimdRegistry {
+            values: collections::vec![[0; 16]],
+            handles: [(0, 0)].into(),
+        })))
     }
 
-    #[inline]
     /// Interns a full v128 payload and returns its raw-handle slot index.
-    ///
-    /// This registry is append-only for the lifetime of its owners, and dedup
-    /// is currently a linear scan. That keeps bring-up simple, but it means
-    /// unique SIMD values grow memory monotonically and repeated inserts become
-    /// O(n). TODO: replace this with a reclaimed/deduplicated representation
-    /// once the native SIMD backend surface settles.
     pub(crate) fn intern(&self, value: [u8; 16]) -> u64 {
-        if let Some((index, _)) = self
-            .0
-            .borrow()
-            .iter()
-            .enumerate()
-            .find(|(_, existing)| **existing == value)
-        {
-            return index as u64;
-        }
-        let mut registry = self.0.borrow_mut();
-        let index = registry.len();
-        registry.push(value);
-        index as u64
+        let SimdRegistry { values, handles } = &mut *self.0.borrow_mut();
+        *handles
+            .entry(u128::from_ne_bytes(value))
+            .or_insert_with(|| {
+                values.push(value);
+                (values.len() - 1) as u64
+            })
     }
 
     #[inline]
     /// Resolves a raw-handle slot index back to the original v128 bytes.
     pub(crate) fn get(&self, raw: u64) -> Option<[u8; 16]> {
-        self.0.borrow().get(raw as usize).copied()
+        self.0.borrow().values.get(raw as usize).copied()
     }
 }
 
@@ -1315,6 +1318,23 @@ impl LinkRegistry {
 #[cfg(all(test, sf_interp))]
 mod tests {
     use super::*;
+
+    #[cfg(all(sf_jit, sf_has_simd))]
+    #[test]
+    fn equal_vectors_share_a_handle_and_handles_stay_valid() {
+        let registry = SharedSimdRegistry::new();
+        assert_eq!(registry.intern([0; 16]), 0);
+        // Values that differ in one bit anywhere are different values.
+        let values: collections::Vec<[u8; 16]> =
+            (0..128).map(|bit| (1u128 << bit).to_ne_bytes()).collect();
+        let handles: collections::Vec<u64> = values.iter().map(|v| registry.intern(*v)).collect();
+        for (value, handle) in values.iter().zip(&handles) {
+            assert_eq!(registry.intern(*value), *handle);
+            assert_eq!(registry.get(*handle), Some(*value));
+        }
+        assert_eq!(registry.get(values.len() as u64 + 1), None);
+        assert_eq!(registry.get(u64::MAX), None);
+    }
 
     #[test]
     fn shared_registry_owns_exception_payloads() {
