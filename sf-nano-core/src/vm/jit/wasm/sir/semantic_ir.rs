@@ -212,6 +212,11 @@ fn semantic_op_result_arity(kind: &SemanticOpKind) -> Option<usize> {
 }
 
 impl SemanticProgram {
+    /// The first result type decode recorded for the op at `index`, if any.
+    pub(crate) fn declared_result_type(&self, index: usize) -> Option<ValueType> {
+        self.op_result_types.get(&index)?.first().copied()
+    }
+
     #[cfg(not(sf_has_simd))]
     fn requires_simd(&self) -> bool {
         self.local_types

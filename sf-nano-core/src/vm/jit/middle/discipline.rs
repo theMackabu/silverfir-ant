@@ -715,6 +715,9 @@ pub(crate) fn count_cached_cell_budget_units(
 /// `unreachable` is skipped whole (no prefix, no trailing clamp), matching the
 /// rewriter's early return. Every other op runs its structural action followed
 /// by a trailing capacity clamp.
+///
+/// `declared_type` is the type decode recorded for the op's result. It is asked
+/// for only when the op itself does not determine one, as for `global.get`.
 pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
     op: &SemanticOpKind,
     window: &mut Window,
@@ -723,6 +726,7 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
     resident: &mut CellSet,
     cell_types: &[ValueType],
     budget: BankBudget,
+    declared_type: impl FnOnce() -> Option<ValueType>,
 ) -> Result<(), WasmError> {
     if matches!(op, SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable)) {
         return Ok(());
@@ -741,7 +745,21 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
         StructuralAction::PrimitiveFill { pop, push } => {
             // Ensure capacity BEFORE filling (the fill must not be undone by a
             // subsequent spill), reserving room for the pushed results.
-            let result_units = emit_result_budget_units(op, cell_types, push, budget.gp_unit_bytes);
+            let result_ty = match op {
+                _ if push == 0 => None,
+                SemanticOpKind::Primitive(PrimitiveOpKind::Select) => {
+                    window.type_at_stack_index(window.height().saturating_sub(pop))
+                }
+                SemanticOpKind::Primitive(kind) => {
+                    primitive_op::result_type(kind).or_else(declared_type)
+                }
+                SemanticOpKind::LocalGet { idx } | SemanticOpKind::LocalTee { idx } => {
+                    cell_types.get(*idx as usize).copied()
+                }
+                _ => None,
+            }
+            .unwrap_or(ValueType::I64);
+            let result_units = result_budget_units(result_ty, push, budget.gp_unit_bytes);
             window.ensure_capacity(
                 driver,
                 frame,
@@ -777,39 +795,13 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
     Ok(())
 }
 
-/// Result types the emit-side capacity reservation charges for an op's pushed
-/// results: primitive result type(s), or the accessed local's type for
-/// `local.get` / `local.tee`, or none otherwise.
-fn emit_result_budget_units(
-    op: &SemanticOpKind,
-    cell_types: &[ValueType],
-    push: u16,
-    gp_unit_bytes: u8,
-) -> (usize, usize) {
-    if push == 0 {
-        return (0, 0);
-    }
-    let local_ty = |idx: u16| {
-        cell_types
-            .get(idx as usize)
-            .copied()
-            .unwrap_or(ValueType::I64)
-    };
-    let result_ty = match op {
-        SemanticOpKind::Primitive(kind) => {
-            primitive_op::result_type(kind).unwrap_or(ValueType::I64)
-        }
-        SemanticOpKind::LocalGet { idx } | SemanticOpKind::LocalTee { idx } => local_ty(*idx),
-        _ => return (0, 0),
-    };
+/// Budget units of `push` results of type `ty`.
+fn result_budget_units(ty: ValueType, push: u16, gp_unit_bytes: u8) -> (usize, usize) {
     let count = push as usize;
-    if result_ty.is_fp() {
+    if ty.is_fp() {
         (0, count)
     } else {
-        (
-            gp_value_budget_units(result_ty, gp_unit_bytes).saturating_mul(count),
-            0,
-        )
+        (gp_value_budget_units(ty, gp_unit_bytes) * count, 0)
     }
 }
 
@@ -908,6 +900,7 @@ mod tests {
                 gp_live_budget: 3,
                 fp_live_budget: 0,
             },
+            || None,
         )
         .expect("cache overwrite discipline");
 
@@ -944,6 +937,7 @@ mod tests {
                 gp_live_budget: 8,
                 fp_live_budget: 0,
             },
+            || None,
         )
         .expect("cache overwrite discipline");
 
@@ -983,6 +977,7 @@ mod tests {
             &mut resident,
             &[ValueType::F64; 3],
             budget,
+            || None,
         )
         .expect("primitive discipline");
 
@@ -990,6 +985,41 @@ mod tests {
         let (_, cached) = super::count_cached_cell_budget_units(&resident, &[ValueType::F64; 3], 8);
         assert_eq!(window.live_types().len(), 2);
         assert!(live + cached <= 3, "{live} live and {cached} cached lanes");
+    }
+
+    #[test]
+    fn typed_results_reserve_a_lane_in_their_own_bank() {
+        // An FP bank full of residents; the op's opcode alone has no type.
+        let global = PrimitiveOpKind::GlobalGet { idx: 0 };
+        for (op, height) in [(global, 0u16), (PrimitiveOpKind::Select, 3)] {
+            let cells = [CellId(0), CellId(1)];
+            let mut resident = cells.into_iter().collect::<CellSet>();
+            let mut window = Window::default();
+            let stack = [ValueType::F64, ValueType::F64, ValueType::I32];
+            let aliases = [Some(cells[0]), Some(cells[1]), None];
+            window.push_core(&stack[..height as usize], &aliases[..height as usize]);
+
+            apply_op_discipline(
+                &SemanticOpKind::Primitive(op),
+                &mut window,
+                &mut RecordingDriver::default(),
+                plan_frame_layout(2, 3, 0),
+                &mut resident,
+                &[ValueType::F64; 2],
+                BankBudget {
+                    gp_unit_bytes: 8,
+                    gp_live_budget: 4,
+                    fp_live_budget: 2,
+                },
+                || Some(ValueType::F64),
+            )
+            .expect("typed result discipline");
+
+            window.consume_core(height as usize);
+            window.push_core(&[ValueType::F64], &[None]);
+            let (_, live) = window.effective_live_units(&resident, 8);
+            assert!(live + resident.iter().count() <= 2, "height {height}");
+        }
     }
 
     #[test]
@@ -1018,6 +1048,7 @@ mod tests {
                 gp_live_budget: 1,
                 fp_live_budget: 0,
             },
+            || None,
         )
         .expect("identity cache set discipline");
 
