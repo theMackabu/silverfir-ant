@@ -182,6 +182,8 @@ const REG_PLAN: RegPlan = RegPlan {
         gp(13),
         gp(14),
         gp(15),
+        // The call itself writes x30.
+        gp(30),
     ],
     gp_scratch: &[gp(16), gp(17)],
 
@@ -451,9 +453,10 @@ const fn preserved_io_size() -> u32 {
 /// Byte offset of the GP save area within the preserved-helper frame.
 pub(super) const PRESERVED_HELPER_GP_OFFSET: u32 = preserved_io_size();
 
-/// Byte offset of the FP save area within the preserved-helper frame.
+/// Byte offset of the FP save area within the preserved-helper frame, aligned
+/// for the scaled offsets of whole Q registers.
 pub(super) const PRESERVED_HELPER_FP_OFFSET: u32 =
-    PRESERVED_HELPER_GP_OFFSET + PRESERVED_GP_COUNT as u32 * 8;
+    (PRESERVED_HELPER_GP_OFFSET + PRESERVED_GP_COUNT as u32 * 8).next_multiple_of(16);
 
 /// Stack frame size for the preserved-helper save area + I/O region,
 /// rounded up to 16-byte alignment.
@@ -466,12 +469,12 @@ pub(super) const PRESERVED_HELPER_FRAME_SIZE: u32 = {
 mod tests {
     use super::{
         compile_backend_config, gp, gp_dynamic_caller_saved_regs, map_reg, GP_INTERNAL_SCRATCH,
-        MACHINE_FIXED_REG_COUNT,
+        MACHINE_FIXED_REG_COUNT, REG_PLAN,
     };
     use crate::vm::jit::machine::machine_ir::MachineReg;
 
     #[test]
-    fn dynamic_plan_reclaims_host_fp_and_lr_without_cross_call_lr_preservation() {
+    fn dynamic_plan_reclaims_host_fp_and_lr() {
         let config = compile_backend_config();
         assert_eq!(config.allocatable_gp_dynamic_budget(), 23);
         assert_eq!(config.gp_internal_scratch, GP_INTERNAL_SCRATCH);
@@ -485,6 +488,18 @@ mod tests {
             map_reg(MachineReg(MACHINE_FIXED_REG_COUNT + 22)).unwrap(),
             gp(29)
         );
-        assert!(!gp_dynamic_caller_saved_regs().contains(&gp(30)));
+    }
+
+    #[test]
+    fn helpers_save_every_dynamic_register_a_c_call_may_change() {
+        for reg in REG_PLAN.gp_dynamic {
+            let survives_a_c_call = (19..=29).contains(&reg.index());
+            assert_ne!(
+                gp_dynamic_caller_saved_regs().contains(reg),
+                survives_a_c_call,
+                "x{}",
+                reg.index()
+            );
+        }
     }
 }

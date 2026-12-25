@@ -74,6 +74,14 @@ fn reference_table_and_global() {
 }
 
 #[test]
+fn memory_and_table_helpers() {
+    check("(memory.copy (i32.const 64) (local.get $i) (i32.add (local.get $i) (i32.const 40)))");
+    check("(memory.fill (i32.const 64) (local.get $i) (i32.add (local.get $i) (i32.const 40)))");
+    check("(local.set $sum (i32.add (local.get $sum) (memory.grow (i32.const 1))))");
+    check("(local.set $sum (i32.add (local.get $sum) (table.grow $table (ref.null func) (i32.const 1))))");
+}
+
+#[test]
 fn borrowing_leaves_the_operands_alone() {
     // Parameters that are still in the registers they arrived in fill what the
     // locals leave. A register borrowed now must not be an operand's.
