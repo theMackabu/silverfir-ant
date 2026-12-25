@@ -1147,6 +1147,25 @@ impl JitInstanceLease {
         self.store().module().code_cache_loaded.get()
     }
 
+    /// Call a numeric-only function over plain slots, held by this lease alone.
+    pub(crate) fn call_slots(
+        &self,
+        idx: usize,
+        args: &[u64],
+        results: &mut [u64],
+    ) -> Result<(), WasmError> {
+        let idx =
+            u32::try_from(idx).map_err(|_| WasmError::invalid("function index out of range"))?;
+        let token = self.lease.token();
+        let store = token
+            .jit_pointer()
+            .ok_or_else(|| WasmError::internal("instance is not a JIT store"))?;
+        // Safety: the lease keeps the store where it is for as long as `self`
+        // is borrowed, and no reference to the store is live here.
+        let mut access = unsafe { runtime::StoreAccess::initializing_raw(store, token.id()) };
+        runtime::eval_slots_access(&mut access, idx, args, results)
+    }
+
     pub(crate) fn call_slots_token(
         token: InstanceToken,
         idx: u32,

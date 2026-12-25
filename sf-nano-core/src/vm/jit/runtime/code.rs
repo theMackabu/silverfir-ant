@@ -292,7 +292,7 @@ impl NativeCode {
         &self.compiled
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(crate) fn compiled_rc(&self) -> &Rc<CompiledNativeModule> {
         &self.compiled
     }

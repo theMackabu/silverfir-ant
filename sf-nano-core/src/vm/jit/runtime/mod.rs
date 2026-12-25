@@ -169,7 +169,17 @@ pub(crate) fn eval_slots(
     results: &mut [u64],
 ) -> Result<(), WasmError> {
     let mut access = StoreAccess::checked_out(token);
-    native_eval::eval_slots(&mut access, local_index, args, results)
+    eval_slots_access(&mut access, local_index, args, results)
+}
+
+#[inline]
+pub(crate) fn eval_slots_access(
+    access: &mut StoreAccess<'_>,
+    local_index: u32,
+    args: &[u64],
+    results: &mut [u64],
+) -> Result<(), WasmError> {
+    native_eval::eval_slots(access, local_index, args, results)
 }
 
 /// Run a start function while its store remains unpublished in a vacant slot.

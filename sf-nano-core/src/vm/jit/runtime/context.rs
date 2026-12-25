@@ -162,6 +162,9 @@ pub(crate) struct NativeContext {
     pub(crate) exception_answer: u32,
     stack: Option<NativeStack>,
     stack_top: *mut u64,
+    /// The code that was entered last. Holding it keeps its address from being
+    /// used for other code.
+    ready_code: Option<Rc<CompiledNativeModule>>,
     /// Host stack with which guests may use all of the wasm stack, once known.
     ample_host_stack: usize,
     activations: u32,
@@ -269,6 +272,56 @@ impl NativeContext {
         };
         self.activations += 1;
         Ok((base, state))
+    }
+
+    /// Remember that `compiled` has been entered, with all that this needs.
+    #[inline]
+    pub(crate) fn mark_ready(&mut self, compiled: &Rc<CompiledNativeModule>) {
+        // Tracing hooks into every entry, which only the long way does.
+        if !cfg!(sf_call_trace) && !self.is_ready_code(compiled) {
+            self.ready_code = Some(Rc::clone(compiled));
+        }
+    }
+
+    #[inline]
+    fn is_ready_code(&self, compiled: &Rc<CompiledNativeModule>) -> bool {
+        let ready = self.ready_code.as_ref();
+        ready.is_some_and(|ready| Rc::ptr_eq(ready, compiled))
+    }
+
+    /// Where a call of `compiled` starts if [`Self::enter_activation`] would
+    /// find nothing to do for it but to count, and `None` otherwise.
+    #[inline]
+    pub(crate) fn ready_stack(
+        &self,
+        compiled: &Rc<CompiledNativeModule>,
+        module: &ModuleInst,
+    ) -> Option<*mut u64> {
+        let unchanged = self.is_ready_code(compiled)
+            && core::ptr::eq(self.current_module, module)
+            && self.synced_epoch == Some(crate::vm::entities::view_epoch());
+        let idle = self.activations == self.suspended_calls
+            && self.error.is_none()
+            && matches!(self.pending_escape, PendingEscape::None);
+        #[cfg(sf_has_guard_pages)]
+        let idle = idle && self.trap_kind == 0;
+        if !unchanged || !idle {
+            return None;
+        }
+        if native_stack::remaining().is_some_and(|left| left < self.ample_host_stack) {
+            return None;
+        }
+        Some(self.stack_top)
+    }
+
+    #[inline]
+    pub(crate) fn begin_ready_call(&mut self) {
+        self.activations += 1;
+    }
+
+    #[inline]
+    pub(crate) fn end_ready_call(&mut self) {
+        self.activations -= 1;
     }
 
     /// Where to start with `left` bytes of host stack: so close to the end of
@@ -863,6 +916,7 @@ impl NativeContextBox {
                 stack_top: core::ptr::null_mut(),
                 ample_host_stack: usize::MAX,
                 activations: 0,
+                ready_code: None,
                 suspended_calls: 0,
                 #[cfg(sf_call_trace)]
                 trace_stack: collections::Vec::new(),

@@ -486,6 +486,33 @@ impl Instance {
         Ok(())
     }
 
+    /// Call a numeric-only function by index over plain slots, as
+    /// [`WorldAccess::call_slots`] does.
+    ///
+    /// This is the fastest way into a guest: the instance is at hand and does
+    /// not have to be looked up. Host callbacks may call it too.
+    #[inline]
+    pub fn call_slots(
+        &self,
+        function_index: usize,
+        args: &[u64],
+        results: &mut [u64],
+    ) -> Result<(), WasmError> {
+        let execution = self.registry.memory_access().enter()?;
+        let result = match &self.inner {
+            #[cfg(sf_jit)]
+            Inner::Jit(inst) => inst.call_slots(function_index, args, results),
+            #[cfg(sf_interp)]
+            Inner::Interp(inst) => interp_imports::call_slots_by_index(
+                inst.checkout_for_invocation()?,
+                function_index,
+                args,
+                results,
+            ),
+        };
+        execution.finish(result)
+    }
+
     /// Serialize this instance's compiled code so a later instantiation of
     /// the same module can skip compiling. Requires an engine configured
     /// with `Config::code_cache(true)`; returns `None` otherwise, on an

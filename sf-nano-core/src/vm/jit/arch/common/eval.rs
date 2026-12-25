@@ -3,13 +3,19 @@
 //! This is identical across all architectures since the entry signature
 //! and call convention are the same.
 
+use tracked_alloc::rc::Rc;
+
 use crate::{
     error::WasmError,
     module::type_defs::FunctionType,
     value_type::ValueType,
     vm::{
+        jit::instance::JitInstance,
         jit::runtime::{
-            code::NativeCode, context::NativeContext, frame_values::FrameValues, StoreAccess,
+            code::{CompiledNativeModule, NativeCode, NativeRootEntry},
+            context::NativeContext,
+            frame_values::FrameValues,
+            StoreAccess,
         },
         value::Value,
     },
@@ -146,31 +152,10 @@ pub(crate) fn eval(
             trap_signal::reset_debug_state();
         }
 
+        unsafe { (*ctx).mark_ready(code.compiled_rc()) };
         let status = unsafe { entry(ctx, stack_base) };
         let ctx = unsafe { &mut *ctx };
-
-        #[cfg(sf_has_guard_pages)]
-        if ctx.trap_kind != 0 {
-            let error = match ctx.trap_kind {
-                trap_signal::TRAP_STACK_OVERFLOW => trap_error(MachineTrapKind::StackOverflow),
-                _ => trap_error(MachineTrapKind::MemoryOutOfBounds),
-            };
-            #[cfg(sf_call_trace)]
-            function_trace::native_trap_current(ctx, &error);
-            return Err(error);
-        }
-
-        if status != 0 {
-            let error = ctx
-                .error
-                .take()
-                .or_else(|| {
-                    let escape = core::mem::take(&mut ctx.pending_escape);
-                    escape.into_error(ctx.store()?)
-                })
-                .unwrap_or_else(|| {
-                    WasmError::internal("native root entry failed without setting an error")
-                });
+        if let Some(error) = failure(ctx, status) {
             #[cfg(sf_call_trace)]
             function_trace::native_trap_current(ctx, &error);
             return Err(error);
@@ -203,6 +188,120 @@ pub(crate) fn eval(
     })();
     unsafe { (*ctx).leave_activation(activation) };
     result
+}
+
+/// The error with which a native entry that returned `status` has ended, if any.
+#[inline]
+fn failure(ctx: &mut NativeContext, status: u32) -> Option<WasmError> {
+    #[cfg(sf_has_guard_pages)]
+    let failed = status != 0 || ctx.trap_kind != 0;
+    #[cfg(not(sf_has_guard_pages))]
+    let failed = status != 0;
+    failed.then(|| take_failure(ctx))
+}
+
+#[cold]
+fn take_failure(ctx: &mut NativeContext) -> WasmError {
+    #[cfg(sf_has_guard_pages)]
+    if ctx.trap_kind != 0 {
+        return match ctx.trap_kind {
+            trap_signal::TRAP_STACK_OVERFLOW => trap_error(MachineTrapKind::StackOverflow),
+            _ => trap_error(MachineTrapKind::MemoryOutOfBounds),
+        };
+    }
+    let error = ctx.error.take().or_else(|| {
+        let escape = core::mem::take(&mut ctx.pending_escape);
+        escape.into_error(ctx.store()?)
+    });
+    error
+        .unwrap_or_else(|| WasmError::internal("native root entry failed without setting an error"))
+}
+
+/// A call over plain slots that needs none of the preparations of [`eval`],
+/// because the same code was entered before and nothing has changed since.
+pub(crate) struct ReadyCall {
+    ctx: *mut NativeContext,
+    frame: *mut u64,
+    entry: NativeRootEntry,
+    /// One bit for each result of 32 bits, whose slot may hold more.
+    narrow_results: u64,
+    /// The code must outlive the call even if the instance lets go of it.
+    code: Rc<CompiledNativeModule>,
+}
+
+impl ReadyCall {
+    /// `None` if the call has to go through [`eval`], which also reports what
+    /// is wrong with it.
+    #[inline]
+    pub(crate) fn prepare(
+        store: &JitInstance,
+        func_type: &FunctionType,
+        code: &NativeCode,
+        args: &[u64],
+        results: &[u64],
+    ) -> Option<Self> {
+        let (params, returned) = (func_type.params(), func_type.results());
+        if args.len() != params.len()
+            || results.len() != returned.len()
+            || results.len() > u64::BITS as usize
+        {
+            return None;
+        }
+        let ctx = store.native_context()?;
+        let entry = code.native_entry()?;
+        let compiled = code.compiled_rc();
+        // Safety: the store owns the context, and no guest runs right now.
+        let context = unsafe { &*ctx };
+        let frame = context.ready_stack(compiled, store.module())?;
+        let function = compiled.abi().functions.get(code.func_id().0 as usize)?;
+        ensure_stack_capacity(frame, context.stack_end, function.total_frame_slots).ok()?;
+        for (index, (arg, ty)) in args.iter().zip(params).enumerate() {
+            // Safety: the frame has a home for every parameter.
+            unsafe { *frame.add(index) = narrow_slot(*arg, *ty) };
+        }
+        let is_narrow = |ty: &ValueType| matches!(ty, ValueType::I32 | ValueType::F32);
+        let narrow_results = returned
+            .iter()
+            .rev()
+            .fold(0, |bits, ty| bits << 1 | u64::from(is_narrow(ty)));
+        Some(Self {
+            ctx,
+            frame,
+            entry,
+            narrow_results,
+            code: Rc::clone(compiled),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn run(self, results: &mut [u64]) -> Result<(), WasmError> {
+        let Self {
+            ctx,
+            frame,
+            entry,
+            narrow_results,
+            code: _code,
+        } = self;
+        #[cfg(sf_has_guard_pages)]
+        trap_signal::reset_debug_state();
+        // Safety: `prepare` has checked what `eval` establishes, and nothing
+        // has run in between.
+        unsafe {
+            (*ctx).begin_ready_call();
+            let status = entry(ctx, frame);
+            let error = failure(&mut *ctx, status);
+            (*ctx).end_ready_call();
+            if let Some(error) = error {
+                return Err(error);
+            }
+            for (index, result) in results.iter_mut().enumerate() {
+                let slot = *frame.add(index);
+                let narrow = narrow_results >> index & 1 != 0;
+                *result = if narrow { u64::from(slot as u32) } else { slot };
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn ensure_stack_capacity(

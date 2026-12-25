@@ -57,6 +57,16 @@ impl Module {
         Ok(module)
     }
 
+    /// [`Self::new`], which validates function bodies on several threads where
+    /// that is faster. The further threads need memory for a copy of the module
+    /// each, and end before this returns.
+    #[cfg(sf_has_std)]
+    pub fn new_parallel(name: &str, bin: &[u8]) -> Result<Self, WasmError> {
+        let module = parser::parse_module(name, bin)?;
+        validator::Validator::new(&module).validate_in_parallel(bin)?;
+        Ok(module)
+    }
+
     /// [`Self::new`] for a module that an engine with `config` will run, on
     /// several threads where `config` allows and it is faster.
     #[cfg(sf_has_std)]
@@ -66,9 +76,7 @@ impl Module {
         if !config.get_parallel_compilation() || !ample_memory {
             return Self::new(name, bin);
         }
-        let module = parser::parse_module(name, bin)?;
-        validator::Validator::new(&module).validate_in_parallel(bin)?;
-        Ok(module)
+        Self::new_parallel(name, bin)
     }
 
     /// Parse a binary whose WebAssembly validity the caller has established.

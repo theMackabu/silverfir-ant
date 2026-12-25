@@ -4,7 +4,7 @@ use crate::{
     module::type_defs::FunctionType,
     vm::{
         entities::{is_slot_type, slot_to_value, value_to_slot, Caller, HostCallback, MemInst},
-        jit::arch::common::eval::{eval as eval_native, EvalIo},
+        jit::arch::common::eval::{eval as eval_native, EvalIo, ReadyCall},
         jit::build,
         jit::runtime::{code::NativeCode, StoreAccess},
         jit::value_encoding::absolutize,
@@ -57,7 +57,13 @@ pub(super) fn eval_slots(
 ) -> Result<(), WasmError> {
     ensure_memory_is_free(access)?;
 
-    let (func_type, code) = access.with_store(|store| {
+    /// What a slot call finds out about its function.
+    enum SlotTarget {
+        Ready(ReadyCall),
+        Other(Rc<FunctionType>, Option<NativeCode>),
+    }
+
+    let target = access.with_store(|store| {
         let func = store
             .module()
             .functions
@@ -80,12 +86,19 @@ pub(super) fn eval_slots(
         let code = match func {
             FunctionInst::Local { spec, .. } => spec
                 .get_native_code()
-                .filter(|code| code.compiled().targets_active_backend())
-                .cloned(),
+                .filter(|code| code.compiled().targets_active_backend()),
             FunctionInst::Host { .. } | FunctionInst::Linked { .. } => None,
         };
-        Ok::<_, WasmError>((func.func_type_rc(), code))
+        let ready = code.and_then(|code| ReadyCall::prepare(store, func_type, code, args, results));
+        Ok::<_, WasmError>(match ready {
+            Some(ready) => SlotTarget::Ready(ready),
+            None => SlotTarget::Other(func.func_type_rc(), code.cloned()),
+        })
     })??;
+    let (func_type, code) = match target {
+        SlotTarget::Ready(ready) => return ready.run(results),
+        SlotTarget::Other(func_type, code) => (func_type, code),
+    };
 
     if let Some(code) = code {
         return eval_native(
