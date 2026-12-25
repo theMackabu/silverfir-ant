@@ -954,7 +954,7 @@ impl<'a> Arm32Backend<'a> {
                 self.core.text.emit_u32(enc::vmov_d_rr(dd, temp, *zero_s));
             }
             ParallelSource::FpTemp(id, width) => {
-                let _ = width;
+                debug_assert_eq!(dst.ty.float_width(), Some(width));
                 let temp = self.fp_scratch.reg(id);
                 self.core.text.emit_u32(enc::vmov_d(dd, temp));
             }
@@ -999,8 +999,7 @@ impl<'a> Arm32Backend<'a> {
                 let temp = self.gp_scratch.reg(id);
                 self.core.text.emit_u32(enc::mov_reg(dst_gp, temp));
             }
-            ParallelSource::FpTemp(id, width) => {
-                let _ = width;
+            ParallelSource::FpTemp(id, _) => {
                 let temp = self.fp_scratch.reg(id);
                 let hi_scratch = self.gp_scratch.scoped_alloc();
                 self.core
@@ -1109,8 +1108,6 @@ impl<'a> Arm32Backend<'a> {
         target: &MachineCallTarget,
         args: &MachineCallArgs,
     ) -> Result<(), WasmError> {
-        let fp_reg = map_fixed_reg(MACHINE_FP_REG);
-
         emit_call_arg_lanes::<Self>(self, args)?;
 
         // Arg lanes are volatile; restoring the preserved sub-frame after
@@ -1124,7 +1121,6 @@ impl<'a> Arm32Backend<'a> {
         self.core
             .text
             .emit_u32(enc::add_imm(Arm32Reg::SP, Arm32Reg::SP, 8, 0));
-        let _ = fp_reg;
 
         match target {
             MachineCallTarget::Direct(callee) => {

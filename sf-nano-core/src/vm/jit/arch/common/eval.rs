@@ -62,9 +62,7 @@ pub(crate) fn eval(
     func_type: &FunctionType,
     code: &NativeCode,
     mut io: EvalIo<'_>,
-    backend: &'static str,
 ) -> Result<(), WasmError> {
-    let _ = backend;
     if io.arity() != (func_type.params().len(), func_type.results().len()) {
         return Err(WasmError::invalid("argument/result arity mismatch"));
     }

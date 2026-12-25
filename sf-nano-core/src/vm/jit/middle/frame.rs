@@ -112,7 +112,6 @@ impl FrameLayoutPlan {
     /// The first `slots` slots, where a function leaves its results.
     #[inline]
     pub(crate) const fn return_results(self, slots: u16) -> FrameSpan {
-        let _ = self;
         FrameSpan::new(FrameSlot(0), slots)
     }
 }

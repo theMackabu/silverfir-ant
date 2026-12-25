@@ -2207,9 +2207,6 @@ impl<'a> Arm32Backend<'a> {
             )
         {
             self.compile_int_binary(MachineIntWidth::I32, op, dst_lo, lhs_lo, rhs_lo)?;
-            let _ = dst_hi;
-            let _ = lhs_hi;
-            let _ = rhs_hi;
             return Ok(());
         }
 

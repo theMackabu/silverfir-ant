@@ -17,19 +17,10 @@ fn optimize(program: &mut MachineProgram, config: BackendConfig) {
 
 /// Build a BackendConfig matching the historical machine-test register layout.
 ///
-/// `first_dynamic_gp` — old first GP dynamic register ID.
 /// `gp_reg_width` — GP register width in bytes (4 or 8).
 /// `first_fp_reg` — old first FP register ID.
 /// `reg_count` — old total register count.
-/// `_fp_dynamic_count` — old FP dynamic count.
-fn test_config(
-    first_dynamic_gp: u16,
-    gp_reg_width: u8,
-    first_fp_reg: u16,
-    reg_count: u16,
-    _fp_dynamic_count: u16,
-) -> BackendConfig {
-    let _ = first_dynamic_gp;
+fn test_config(gp_reg_width: u8, first_fp_reg: u16, reg_count: u16) -> BackendConfig {
     let gp_dynamic = (first_fp_reg - BackendConfig::FIXED) as u8;
     let fp_dynamic = reg_count.saturating_sub(first_fp_reg) as u8;
     BackendConfig::new(
@@ -92,7 +83,7 @@ fn copy_propagates_linear_value_moves_into_ops_and_edges() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(
@@ -169,7 +160,7 @@ fn copy_propagate_drops_self_move_and_advances() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 1);
@@ -233,7 +224,7 @@ fn cached_cell_param_copy_program(extra: Option<MachineInst>) -> MachineProgram 
 fn copy_propagates_copy_of_unchanged_cached_cell_block_param() {
     let mut program = cached_cell_param_copy_program(None);
 
-    optimize(&mut program, test_config(7, 8, 12, 12, 0));
+    optimize(&mut program, test_config(8, 12, 12));
 
     let block = &program.blocks[0];
     assert!(
@@ -271,7 +262,7 @@ fn keeps_copy_of_cached_cell_rewritten_before_the_copy_is_read() {
         },
     }));
 
-    optimize(&mut program, test_config(7, 8, 12, 12, 0));
+    optimize(&mut program, test_config(8, 12, 12));
 
     let block = &program.blocks[0];
     assert!(
@@ -356,7 +347,7 @@ fn copy_propagates_linear_value_load_defs_even_in_high_dynamic_regs() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 8, 12, 14, 0));
+    optimize(&mut program, test_config(8, 12, 14));
 
     let block = &program.blocks[0];
     assert_eq!(
@@ -442,7 +433,7 @@ fn copy_propagates_copy_of_cached_cell_load_while_unchanged() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 8, 12, 12, 0));
+    optimize(&mut program, test_config(8, 12, 12));
 
     let block = &program.blocks[0];
     assert!(
@@ -522,7 +513,7 @@ fn constant_folding_keeps_live_constant_when_later_select_reads_and_writes_same_
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     let block = &program.blocks[0];
     let const_idx = block
@@ -615,7 +606,7 @@ fn deduplicate_constants_kills_tracked_constant_when_i64_pair_instruction_redefi
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 12, 12, 0));
+    optimize(&mut program, test_config(4, 12, 12));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -697,7 +688,7 @@ fn forwards_non_adjacent_u64_store_load_pairs() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 5);
@@ -761,7 +752,7 @@ fn removes_u64_self_reload_after_store() {
         }],
     };
 
-    optimize(&mut program, test_config(4, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     assert_eq!(program.blocks[0].ops.len(), 1);
     assert!(matches!(
@@ -816,7 +807,7 @@ fn forwards_store_reload_exposed_by_copy_propagation() {
         }],
     };
 
-    optimize(&mut program, test_config(4, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     assert_eq!(program.blocks[0].ops.len(), 1);
     assert!(matches!(
@@ -900,7 +891,7 @@ fn carries_invariant_context_load_across_loop_backedge() {
         ],
     };
 
-    optimize(&mut program, test_config(4, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     assert_eq!(program.blocks[1].ops.len(), 1);
     assert_eq!(
@@ -987,7 +978,7 @@ fn keeps_loop_context_load_when_the_context_slot_is_written() {
         ],
     };
 
-    optimize(&mut program, test_config(4, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     assert_eq!(program.blocks[1].ops.len(), 2);
     assert!(program.blocks[1].params.is_empty());
@@ -1054,7 +1045,7 @@ fn removes_dead_block_param_carried_only_around_a_loop() {
         ],
     };
 
-    optimize(&mut program, test_config(4, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     for block_index in [1usize, 2] {
         assert_eq!(
@@ -1153,7 +1144,7 @@ fn forwards_u32_pair_self_store_reload_from_gp32_i64_slot() {
         }],
     };
 
-    optimize(&mut program, test_config(4, 4, 8, 8, 0));
+    optimize(&mut program, test_config(4, 8, 8));
 
     let block = &program.blocks[0];
     // Both stores remain (they're needed — the wasm local still has to be
@@ -1235,7 +1226,7 @@ fn preserves_u32_frame_word_before_stored_reg_is_clobbered() {
         }],
     };
 
-    optimize(&mut program, test_config(4, 4, 8, 8, 0));
+    optimize(&mut program, test_config(4, 8, 8));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 3);
@@ -1290,7 +1281,7 @@ fn does_not_forward_u32_store_into_u64_load_same_address() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 2);
@@ -1357,7 +1348,7 @@ fn u64_store_invalidates_tracked_u32_store_on_overlap() {
         }],
     };
 
-    optimize(&mut program, test_config(4, 4, 8, 8, 0));
+    optimize(&mut program, test_config(4, 8, 8));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 3);
@@ -1424,7 +1415,7 @@ fn forwards_fp_spill_reload_into_gp_move() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 11, 12, 0));
+    optimize(&mut program, test_config(8, 11, 12));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -1486,7 +1477,7 @@ fn does_not_forward_when_i64_pair_instruction_redefines_stored_source_reg() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 12, 12, 0));
+    optimize(&mut program, test_config(4, 12, 12));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -1548,7 +1539,7 @@ fn does_not_forward_when_stored_source_reg_is_redefined() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -1613,7 +1604,7 @@ fn does_not_forward_across_overlapping_store() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 8, 8, 0));
+    optimize(&mut program, test_config(8, 8, 8));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -1689,7 +1680,7 @@ fn reuses_identical_loads_when_memory_stays_unchanged() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 10, 10, 0));
+    optimize(&mut program, test_config(8, 10, 10));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 3);
@@ -1740,7 +1731,7 @@ fn reloads_the_memory_base_after_every_growth() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 10, 10, 0));
+    optimize(&mut program, test_config(8, 10, 10));
 
     assert_eq!(program.blocks[0].ops, ops);
 }
@@ -1839,7 +1830,7 @@ fn reuses_frame_loads_after_indexed_memory_fusion() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 10, 10, 0));
+    optimize(&mut program, test_config(8, 10, 10));
 
     let block = &program.blocks[0];
     let load_count = block
@@ -1915,7 +1906,7 @@ fn does_not_reuse_identical_loads_across_distinct_storage_types() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 11, 12, 0));
+    optimize(&mut program, test_config(8, 11, 12));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -1979,7 +1970,7 @@ fn does_not_reuse_load_after_loaded_reg_is_redefined() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -2046,7 +2037,7 @@ fn does_not_reuse_load_after_i64_pair_instruction_redefines_loaded_reg() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 12, 12, 0));
+    optimize(&mut program, test_config(4, 12, 12));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -2103,7 +2094,7 @@ fn copy_propagate_kills_alias_when_i64_pair_instruction_redefines_reg() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 12, 12, 0));
+    optimize(&mut program, test_config(4, 12, 12));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -2148,7 +2139,7 @@ fn preserves_linear_value_move_when_linear_source_reg_is_redefined_before_termin
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 10, 10, 0));
+    optimize(&mut program, test_config(8, 10, 10));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -2217,7 +2208,7 @@ fn copy_propagates_linear_copies_of_cached_cell_snapshots() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 2);
@@ -2280,7 +2271,7 @@ fn preserves_linear_value_move_live_across_helper_barrier() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 3);
@@ -2343,7 +2334,7 @@ fn does_not_copy_propagate_cached_cell_snapshots_into_integer_uses_or_edges() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 2);
@@ -2402,7 +2393,7 @@ fn rewrites_float_uses_of_gp_aliases_back_to_fp_regs() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 10, 12, 0));
+    optimize(&mut program, test_config(8, 10, 12));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -2447,7 +2438,7 @@ fn rewrites_u64_store_of_gp_float_alias_back_to_fp_reg() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 10, 11, 0));
+    optimize(&mut program, test_config(8, 10, 11));
 
     let block = &program.blocks[0];
     assert!(matches!(
@@ -2497,7 +2488,7 @@ fn preserves_moves_into_fp_cached_cells() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 11, 15, 2));
+    optimize(&mut program, test_config(8, 11, 15));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 2);
@@ -2564,7 +2555,7 @@ fn does_not_fuse_i64_compare_branch_on_32_bit_targets() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 4, 9, 9, 0));
+    optimize(&mut program, test_config(4, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 1);
@@ -2631,7 +2622,7 @@ fn still_fuses_i32_compare_branch_on_32_bit_targets() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 4, 9, 9, 0));
+    optimize(&mut program, test_config(4, 9, 9));
 
     let block = &program.blocks[0];
     assert!(block.ops.is_empty());
@@ -2694,7 +2685,7 @@ fn fuses_compare_branch_for_high_dynamic_result_reg() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 8, 12, 14, 0));
+    optimize(&mut program, test_config(8, 12, 14));
 
     let block = &program.blocks[0];
     assert!(
@@ -2823,7 +2814,7 @@ fn keeps_compare_read_by_an_overwriting_successor() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 8, 12, 14, 0));
+    optimize(&mut program, test_config(8, 12, 14));
 
     assert_eq!(program.blocks[0].ops, collections::vec![compare]);
     assert_eq!(program.blocks[0].terminator, branch);
@@ -2833,7 +2824,7 @@ fn keeps_compare_read_by_an_overwriting_successor() {
 fn fuses_compare_branch_across_a_trailing_spill() {
     let mut program = compare_spill_branch_program(MachineValue::Reg(MachineReg(7)));
 
-    optimize(&mut program, test_config(7, 8, 12, 14, 0));
+    optimize(&mut program, test_config(8, 12, 14));
 
     let block = &program.blocks[0];
     assert!(
@@ -2868,7 +2859,7 @@ fn fuses_compare_branch_across_a_trailing_spill() {
 fn keeps_compare_when_a_trailing_store_reads_its_result() {
     let mut program = compare_spill_branch_program(MachineValue::Reg(MachineReg(8)));
 
-    optimize(&mut program, test_config(7, 8, 12, 14, 0));
+    optimize(&mut program, test_config(8, 12, 14));
 
     let block = &program.blocks[0];
     assert!(
@@ -2924,7 +2915,7 @@ fn fuses_test_bits_for_high_dynamic_result_reg() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 12, 16, 0));
+    optimize(&mut program, test_config(8, 12, 16));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 1);
@@ -2979,7 +2970,7 @@ fn does_not_fold_constant_past_non_adjacent_instruction() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 9, 10, 1));
+    optimize(&mut program, test_config(4, 9, 10));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 3);
@@ -3039,7 +3030,7 @@ fn does_not_fold_constant_used_as_non_replaceable_address_base() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 8, 8, 0));
+    optimize(&mut program, test_config(4, 8, 8));
 
     let block = &program.blocks[0];
     assert_eq!(block.ops.len(), 2);
@@ -3096,7 +3087,7 @@ fn fuses_shru_and_into_bitfield_extract() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     let block = &program.blocks[0];
     assert_eq!(
@@ -3153,7 +3144,7 @@ fn fuses_rotate_then_xor_into_rotated_register_operand() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
 
     assert_eq!(program.blocks[0].ops.len(), 1);
     assert!(matches!(
@@ -3196,7 +3187,7 @@ fn optimized_ops(
             terminator,
         }],
     };
-    optimize(&mut program, test_config(7, 8, 9, 9, 0));
+    optimize(&mut program, test_config(8, 9, 9));
     program.blocks.swap_remove(0).ops
 }
 
@@ -3302,7 +3293,7 @@ fn skips_i64_pair_sign_ext_analysis_on_64_bit_targets() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 8, 10, 12, 0));
+    optimize(&mut program, test_config(8, 10, 12));
 
     assert!(matches!(
         program.blocks[0].ops.last().map(|inst| &inst.kind),
@@ -3417,7 +3408,7 @@ fn fuses_i64_mul_with_move_alias_then_sign_ext() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 10, 16, 0));
+    optimize(&mut program, test_config(4, 10, 16));
 
     let block = &program.blocks[0];
     let mul_inst = block.ops.last().expect("block must have a final inst");
@@ -3532,7 +3523,7 @@ fn fuses_i64_mul_with_self_spill_reload_sign_ext() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 8, 16, 0));
+    optimize(&mut program, test_config(4, 8, 16));
 
     let block = &program.blocks[0];
     let mul_inst = block.ops.last().expect("block must have a final inst");
@@ -3614,7 +3605,7 @@ fn mul_after_overwritten_spill(overwrite: MachineInst) -> MachineInstKind {
             terminator: MachineTerminator::Return,
         }],
     };
-    optimize(&mut program, test_config(7, 4, 8, 16, 0));
+    optimize(&mut program, test_config(4, 8, 16));
     program.blocks[0].ops.last().unwrap().kind.clone()
 }
 
@@ -3712,7 +3703,7 @@ fn fuses_i64_mul_after_pair_extend32s_with_copied_halves() {
         }],
     };
 
-    optimize(&mut program, test_config(7, 4, 22, 24, 0));
+    optimize(&mut program, test_config(4, 22, 24));
 
     let block = &program.blocks[0];
     let mul_inst = block.ops.last().expect("block must have a final inst");
@@ -3779,7 +3770,7 @@ fn fuses_i64_mul_from_sign_ext_pair_across_edge() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 4, 24, 24, 0));
+    optimize(&mut program, test_config(4, 24, 24));
 
     let block = &program.blocks[1];
     assert!(matches!(
@@ -3860,7 +3851,7 @@ fn does_not_fuse_cross_block_sign_ext_fact_unless_all_predecessors_agree() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 4, 24, 24, 0));
+    optimize(&mut program, test_config(4, 24, 24));
 
     let block = &program.blocks[2];
     assert!(matches!(
@@ -3957,7 +3948,7 @@ fn mul_after_join_with_a_call(call_defines_pair: bool) -> MachineInstKind {
             ),
         ],
     };
-    optimize(&mut program, test_config(7, 4, 24, 24, 0));
+    optimize(&mut program, test_config(4, 24, 24));
     program.blocks[2].ops[0].kind.clone()
 }
 
@@ -4036,7 +4027,7 @@ fn does_not_seed_cross_block_sign_ext_fact_from_self_loop_only() {
         ],
     };
 
-    optimize(&mut program, test_config(7, 4, 24, 24, 0));
+    optimize(&mut program, test_config(4, 24, 24));
 
     let block = &program.blocks[1];
     assert!(matches!(
@@ -4124,7 +4115,7 @@ fn optimize_preserves_block_ops_allocation() {
     let ops_ptr = program.blocks[0].ops.as_ptr();
     let ops_capacity = program.blocks[0].ops.capacity();
 
-    optimize(&mut program, test_config(7, 8, 12, 12, 0));
+    optimize(&mut program, test_config(8, 12, 12));
 
     assert_eq!(program.blocks[0].ops.as_ptr(), ops_ptr);
     assert_eq!(program.blocks[0].ops.capacity(), ops_capacity);

@@ -111,11 +111,11 @@ impl Linker {
             #[cfg(sf_has_guard_pages)]
             body_local_error_offset,
             internal_entry_offset,
-            #[cfg(sf_has_debug_regions)]
+            #[cfg(sf_jitdump)]
             debug_regions,
+            #[cfg(all(sf_has_debug_regions, not(sf_jitdump)))]
+                debug_regions: _,
         } = artifact;
-        #[cfg(all(sf_has_debug_regions, not(sf_jitdump)))]
-        let _ = debug_regions;
         let text_len = text.len();
         let addr_sites = text.take_addr_sites();
         let function_base = if let Some(text) = text.into_owned() {

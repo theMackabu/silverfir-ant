@@ -858,7 +858,6 @@ impl<'a> super::backend::Arm64Backend<'a> {
         target: &MachineCallTarget,
         args: &MachineCallArgs,
     ) -> Result<(), WasmError> {
-        let fp_reg = map_fixed_reg(MACHINE_FP_REG);
         let x29 = abi::host_fp_reg();
         let x30 = abi::host_lr_reg();
 
@@ -872,7 +871,6 @@ impl<'a> super::backend::Arm64Backend<'a> {
         }
         // Tail-call arguments have already been repacked to the current frame
         // prefix, so the callee reuses the current MACHINE_FP_REG value.
-        let _ = fp_reg;
 
         match target {
             MachineCallTarget::Direct(callee) => {

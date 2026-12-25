@@ -3686,8 +3686,6 @@ impl<'a> Riscv64Backend<'a> {
         target: &MachineCallTarget,
         args: &MachineCallArgs,
     ) -> Result<(), WasmError> {
-        let fp = abi::map_fixed_reg(MACHINE_FP_REG);
-
         emit_call_arg_lanes::<Self>(self, args)?;
 
         match target {
@@ -3696,7 +3694,6 @@ impl<'a> Riscv64Backend<'a> {
                     .gp_scratch
                     .scoped_alloc_excluding(abi::link_reg())
                     .detach();
-                let _ = fp;
                 self.emit_ld(abi::link_reg(), abi::stack_reg(), BODY_LINK_RA_OFFSET);
                 self.emit_restore_host_platform_regs(0);
                 self.emit_addi(abi::stack_reg(), abi::stack_reg(), BODY_LINK_FRAME_SIZE);
@@ -3709,7 +3706,6 @@ impl<'a> Riscv64Backend<'a> {
                     .scoped_alloc_excluding(abi::link_reg())
                     .detach();
                 self.emit_mv(*target, callee_entry);
-                let _ = fp;
                 self.emit_ld(abi::link_reg(), abi::stack_reg(), BODY_LINK_RA_OFFSET);
                 self.emit_restore_host_platform_regs(0);
                 self.emit_addi(abi::stack_reg(), abi::stack_reg(), BODY_LINK_FRAME_SIZE);

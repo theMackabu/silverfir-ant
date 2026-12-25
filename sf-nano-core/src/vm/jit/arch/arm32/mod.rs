@@ -58,10 +58,6 @@ unsafe extern "C" {
     fn trunc(x: f64) -> f64;
 }
 
-// `eval` is now provided by the shared `arch::common::eval::eval`. The
-// `dispatch_eval` central switch in `arch/mod.rs` routes arm32 callers
-// directly to the common entry point — no per-arch wrapper is required.
-
 /// AAPCS-friendly shim around the canonical `runtime::trap::raise_trap`
 /// helper. The canonical entry takes `kind: u64`, which AAPCS would force
 /// into register pair `r2/r3` (skipping `r1`) — annoying for the JIT trap

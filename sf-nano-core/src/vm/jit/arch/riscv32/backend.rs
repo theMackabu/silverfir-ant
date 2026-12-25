@@ -2791,9 +2791,6 @@ impl<'a> Riscv32Backend<'a> {
             )
         {
             self.lower_int_binary(MachineIntWidth::I32, op, dst_lo, lhs_lo, rhs_lo)?;
-            let _ = dst_hi;
-            let _ = lhs_hi;
-            let _ = rhs_hi;
             return Ok(());
         }
 
@@ -3116,7 +3113,6 @@ impl<'a> Riscv32Backend<'a> {
             && (1..32).contains(&n)
         {
             let dst_lo = self.map_gp_reg(dst_lo)?;
-            let _ = dst_hi;
             let (lo, _lo_guard) = self.read_gp_value_reg(lhs_lo)?;
             let (hi, _hi_guard) = self.read_gp_value_reg(lhs_hi)?;
             let tmp = self.gp_scratch.scoped_alloc().detach();
@@ -5077,14 +5073,11 @@ impl<'a> Riscv32Backend<'a> {
         target: &MachineCallTarget,
         args: &MachineCallArgs,
     ) -> Result<(), WasmError> {
-        let fp = abi::map_fixed_reg(MACHINE_FP_REG);
-
         emit_call_arg_lanes::<Self>(self, args)?;
 
         match target {
             MachineCallTarget::Direct(callee) => {
                 let scratch = self.alloc_jit_transfer_scratch();
-                let _ = fp;
                 self.emit_lw(abi::link_reg(), abi::stack_reg(), BODY_LINK_RA_OFFSET);
                 self.emit_restore_host_platform_regs(0);
                 self.emit_addi(abi::stack_reg(), abi::stack_reg(), BODY_LINK_FRAME_SIZE);
@@ -5094,7 +5087,6 @@ impl<'a> Riscv32Backend<'a> {
                 let callee_entry = self.map_gp_reg(*callee_entry)?;
                 let target = self.alloc_jit_transfer_scratch();
                 self.emit_mv(*target, callee_entry);
-                let _ = fp;
                 self.emit_lw(abi::link_reg(), abi::stack_reg(), BODY_LINK_RA_OFFSET);
                 self.emit_restore_host_platform_regs(0);
                 self.emit_addi(abi::stack_reg(), abi::stack_reg(), BODY_LINK_FRAME_SIZE);

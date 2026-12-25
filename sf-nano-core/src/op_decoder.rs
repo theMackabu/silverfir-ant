@@ -627,14 +627,16 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 }
             }
             PREFIX_FD => {
-                let op_ext: OpcodeFD = payload.read_leb128_u32()?.try_into()?;
+                // An opcode that does not exist is reported as such, also
+                // where none of them is supported.
                 #[cfg(not(sf_has_simd))]
                 {
-                    let _ = op_ext;
+                    OpcodeFD::try_from(payload.read_leb128_u32()?)?;
                     return Err(simd_opcode_error());
                 }
                 #[cfg(sf_has_simd)]
                 {
+                    let op_ext: OpcodeFD = payload.read_leb128_u32()?.try_into()?;
                     (FD(op_ext), decode_fd_immediate(payload, op_ext)?)
                 }
             }
