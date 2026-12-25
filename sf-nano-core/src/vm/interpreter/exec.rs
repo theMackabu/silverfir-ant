@@ -433,9 +433,12 @@ pub(super) struct PendingException {
 /// Per-invoke execution resources: the shared value stack and the native
 /// return stack (records of `(ret_pc, frame)`, with Rust-planted sentinel
 /// records routing a `Return` back to Rust).
-struct DriveCtx<'s> {
-    stack: &'s mut [u64],
-    ret_stack: &'s mut [u64],
+struct DriveCtx {
+    stack: Vec<u64>,
+    ret_stack: Vec<u64>,
+    /// Where the frame of the invoked function starts in `stack`: zero, or
+    /// behind the calls that wait for the host.
+    root_base: usize,
     /// Byte cursor into `ret_stack`.
     ret_cursor: usize,
     /// The accumulator relayed across native sessions: call results ride
@@ -655,21 +658,21 @@ pub(crate) struct InterpInstance {
     instance_backref: InstanceBackref,
     link_registry: LinkArenas,
     /// The operand stack and native return stack, allocated on the first
-    /// guest call and then reused by every call. `Some(empty)` is the
-    /// never-entered instance state; `None` means an outer call currently
-    /// owns the buffer and a re-entry must use a temporary pair.
+    /// guest call and then reused by every call. A running call owns them, and
+    /// hands them back while it waits for the host, so that a nested call can
+    /// go on behind its frames.
     ///
-    /// Keeping the owner slot present but empty lets instantiation avoid
+    /// Leaving them empty until then lets instantiation avoid
     /// allocating and zeroing 2 MiB of runtime-only storage. Predecode and,
     /// when there is a defined body, native linking remain eager; only memory
     /// that cannot be observed before a call is deferred.
     config: Config,
-    stack: Option<Vec<u64>>,
-    ret_stack: Option<Vec<u64>>,
-    /// What the call that owns the buffers leaves unused, in slots of `stack`
-    /// and of `ret_stack`: the size of a re-entry's temporary pair. Nested
-    /// calls together therefore never use more than one configured stack.
-    reentry_room: (usize, usize),
+    stack: Vec<u64>,
+    ret_stack: Vec<u64>,
+    /// How many slots of `stack` and of `ret_stack` belong to calls that wait
+    /// for the host. Nested calls start behind them, so all calls of an
+    /// instance together never use more than its one configured stack.
+    stacks_in_use: (usize, usize),
     host: Option<HostDispatch>,
     funcref_host: Option<SharedFuncRefHost>,
     /// Stable import names for calls that leave an instance materialization.
@@ -1597,12 +1600,9 @@ impl InterpInstance {
             instance_backref,
             link_registry,
             config,
-            // `drive` materializes the pair immediately before native code
-            // can observe it. `Some(empty)` is distinct from the `None`
-            // left while an outer call owns the reusable buffers.
-            stack: Some(Vec::new()),
-            ret_stack: Some(Vec::new()),
-            reentry_room: (0, 0),
+            stack: Vec::new(),
+            ret_stack: Vec::new(),
+            stacks_in_use: (0, 0),
             host,
             funcref_host: funcref_host.map(|host| Rc::new(RefCell::new(host))),
             import_names,
@@ -2568,75 +2568,61 @@ impl InterpInstance {
         args: &[u64],
         results: &mut [u64],
     ) -> Result<(), WasmError> {
-        let (mut stack, mut ret_stack, reentrant) = access.with_instance_mut(|instance| {
-            // Take the instance's buffers before the first guest step. A
-            // re-entry sees `None` and allocates its own pair. The owner of
-            // a never-entered instance sees `Some(empty)`, materializes the
-            // reusable pair once, and hands it back after the call.
-            let stack = instance.stack.take();
-            let ret_stack = instance.ret_stack.take();
-            let reentrant = stack.is_none();
-            debug_assert_eq!(reentrant, ret_stack.is_none());
-            let mut stack = stack.unwrap_or_default();
-            let mut ret_stack = ret_stack.unwrap_or_default();
-            if stack.is_empty() {
-                let (slots, ret_slots) = if reentrant {
-                    instance.reentry_room
-                } else {
-                    let slots = configured_stack_slots(&instance.config);
-                    (slots, configured_ret_records(slots) * (RET_RECORD / 8))
-                };
-                if ret_slots < MIN_RET_RECORDS * (RET_RECORD / 8) {
-                    return Err(WasmError::trap("call stack exhausted"));
-                }
+        let mut ctx = access.with_instance_mut(|instance| {
+            if instance.stack.is_empty() {
+                let slots = configured_stack_slots(&instance.config);
+                let ret_slots = configured_ret_records(slots) * (RET_RECORD / 8);
                 // Zeroed in full: native dispatch roams the whole region
                 // through raw pointers, so every slot must be initialized.
-                stack = vec![0u64; slots];
-                ret_stack = vec![0u64; ret_slots];
+                instance.stack = vec![0u64; slots];
+                instance.ret_stack = vec![0u64; ret_slots];
             }
-            Ok((stack, ret_stack, reentrant))
+            let (root_base, ret_base) = instance.stacks_in_use;
+            if instance.ret_stack.len() - ret_base < MIN_RET_RECORDS * (RET_RECORD / 8) {
+                return Err(WasmError::trap("call stack exhausted"));
+            }
+            Ok(DriveCtx {
+                stack: core::mem::take(&mut instance.stack),
+                ret_stack: core::mem::take(&mut instance.ret_stack),
+                root_base,
+                ret_cursor: ret_base * 8,
+                acc: 0,
+            })
         })??;
 
-        let outcome = Self::drive_on(access, root, args, &mut stack, &mut ret_stack, results);
+        let outcome = Self::drive_on(access, root, args, &mut ctx, results);
 
-        // Only the owner hands them back; a nested call drops its own.
-        if !reentrant {
-            access.with_instance_mut(|instance| {
-                instance.stack = Some(stack);
-                instance.ret_stack = Some(ret_stack);
-            })?;
-        }
+        access.with_instance_mut(|instance| {
+            instance.stack = ctx.stack;
+            instance.ret_stack = ctx.ret_stack;
+        })?;
         outcome
     }
 
-    /// Results are copied out here, while the stack that produced them is
-    /// still in hand -- a nested call runs on a different one.
+    /// Results are copied out here, before a later call reuses their slots.
     fn drive_on(
         access: &mut InterpInstanceAccess<'_>,
-        root: Activation,
+        mut root: Activation,
         args: &[u64],
-        stack: &mut [u64],
-        ret_stack: &mut [u64],
+        ctx: &mut DriveCtx,
         results: &mut [u64],
     ) -> Result<(), WasmError> {
-        if root.func.frame_slots as usize > stack.len() {
+        let base = ctx.root_base;
+        root.base = base;
+        if root.func.frame_slots as usize > ctx.stack.len() - base {
             return Err(WasmError::trap("call stack exhausted"));
         }
-        let max_depth = (ret_stack.len() / (RET_RECORD / 8)).saturating_sub(8) as u32;
-        let mut ctx = DriveCtx {
-            stack,
-            ret_stack,
-            ret_cursor: 0,
-            acc: 0,
-        };
-        ctx.stack[..args.len()].copy_from_slice(args);
+        let ret_room = ctx.ret_stack.len() - ctx.ret_cursor / 8;
+        let max_depth = (ret_room / (RET_RECORD / 8)).saturating_sub(8) as u32;
+        let frame = &mut ctx.stack[base..];
+        frame[..args.len()].copy_from_slice(args);
         // The root frame's locals get their fresh zeros here. Callee
         // frames are zeroed at the call site; the root has no call site,
         // and it used to be covered only because every invocation started
         // on a newly allocated buffer. Locals outside `[zero_start,
         // zero_end)` and every temp are written before they are read, by
         // construction in the predecoder.
-        ctx.stack[root.func.zero_start as usize..root.func.zero_end as usize].fill(0);
+        frame[root.func.zero_start as usize..root.func.zero_end as usize].fill(0);
 
         let mut act = root;
         let mut saved: Vec<SavedActivation> = Vec::new();
@@ -2646,7 +2632,7 @@ impl InterpInstance {
             // local calls, returns, and exception handling. The helper can
             // leave this scope only with an owned external-call request.
             let exit = access.with_instance_mut(|instance| {
-                instance.run_materialized(&mut act, &mut saved, &mut ctx, max_depth, results)
+                instance.run_materialized(&mut act, &mut saved, ctx, max_depth, results)
             })??;
             let MaterializedRunExit::ExternalCall {
                 call,
@@ -2661,15 +2647,21 @@ impl InterpInstance {
             // This is the re-entry barrier. Host callbacks, installed
             // funcref hooks, and foreign instances may all check out this
             // same slot, so no token-derived instance reference is live.
-            let room = (
-                ctx.stack.len() - (act.base + act.func.frame_slots as usize),
-                ctx.ret_stack.len() - ctx.ret_cursor / 8,
-            );
-            let outer_room = access.with_instance_mut(|instance| {
-                core::mem::replace(&mut instance.reentry_room, room)
+            // Until it returns, the buffers are the instance's again, for
+            // calls that nest in this one. Moving a `Vec` leaves its slots
+            // where they are.
+            let in_use = (act.base + act.func.frame_slots as usize, ctx.ret_cursor / 8);
+            let outer_in_use = access.with_instance_mut(|instance| {
+                instance.stack = core::mem::take(&mut ctx.stack);
+                instance.ret_stack = core::mem::take(&mut ctx.ret_stack);
+                core::mem::replace(&mut instance.stacks_in_use, in_use)
             })?;
             let called = Self::run_external_call(access, &call);
-            access.with_instance_mut(|instance| instance.reentry_room = outer_room)?;
+            access.with_instance_mut(|instance| {
+                ctx.stack = core::mem::take(&mut instance.stack);
+                ctx.ret_stack = core::mem::take(&mut instance.ret_stack);
+                instance.stacks_in_use = outer_in_use;
+            })?;
             match called {
                 Ok(returned) => {
                     ctx.stack[result_base..result_base + returned.len()].copy_from_slice(&returned);
@@ -2687,8 +2679,7 @@ impl InterpInstance {
                     let pending = access
                         .with_instance_mut(|instance| instance.pending_from_error(error))??;
                     access.with_instance(|instance| {
-                        instance
-                            .unwind_exception(pending, &mut act, &mut saved, &mut ctx, error_site)
+                        instance.unwind_exception(pending, &mut act, &mut saved, ctx, error_site)
                     })??;
                 }
             }
@@ -2706,7 +2697,7 @@ impl InterpInstance {
         &mut self,
         act: &mut Activation,
         saved: &mut Vec<SavedActivation>,
-        ctx: &mut DriveCtx<'_>,
+        ctx: &mut DriveCtx,
         max_depth: u32,
         results: &mut [u64],
     ) -> Result<MaterializedRunExit, WasmError> {
@@ -2839,7 +2830,7 @@ impl InterpInstance {
                     // IS the caller's staged-argument slot.
                     match saved.pop() {
                         None => {
-                            results.copy_from_slice(&ctx.stack[..results.len()]);
+                            results.copy_from_slice(&ctx.stack[ctx.root_base..][..results.len()]);
                             return Ok(MaterializedRunExit::Complete);
                         }
                         Some(parent) => {
@@ -2876,7 +2867,7 @@ impl InterpInstance {
         &self,
         pending: PendingException,
         act: &mut Activation,
-        ctx: &mut DriveCtx<'_>,
+        ctx: &mut DriveCtx,
         site: usize,
     ) -> Result<bool, WasmError> {
         let Some(handler) = act
@@ -2945,7 +2936,7 @@ impl InterpInstance {
         pending: PendingException,
         act: &mut Activation,
         saved: &mut Vec<SavedActivation>,
-        ctx: &mut DriveCtx<'_>,
+        ctx: &mut DriveCtx,
         mut current_site: Option<usize>,
     ) -> Result<(), WasmError> {
         loop {
@@ -5000,21 +4991,15 @@ mod tests {
         let engine = Engine::new(Config::new().wasm_stack_bytes(4096)).expect("engine");
         let mut inst = InterpInstance::new(&engine, module, None, &[]).expect("instantiate");
 
-        assert_eq!(inst.stack.as_ref().expect("owner stack").len(), 0);
-        assert_eq!(
-            inst.ret_stack.as_ref().expect("owner return stack").len(),
-            0
-        );
+        assert_eq!(inst.stack.len(), 0);
+        assert_eq!(inst.ret_stack.len(), 0);
 
         let run = inst.find_export("run").expect("run");
         let mut result = [u64::MAX];
         inst.invoke(run, &[1], &mut result).expect("first invoke");
         assert_eq!(result, [41]);
-        let stack = inst.stack.as_ref().expect("returned owner stack");
-        let ret_stack = inst
-            .ret_stack
-            .as_ref()
-            .expect("returned owner return stack");
+        let stack = &inst.stack;
+        let ret_stack = &inst.ret_stack;
         assert_eq!(stack.len(), configured_stack_slots(engine.config()));
         assert_eq!(
             ret_stack.len(),
@@ -5027,17 +5012,8 @@ mod tests {
         // either reusable allocation.
         inst.invoke(run, &[0], &mut result).expect("second invoke");
         assert_eq!(result, [0]);
-        assert_eq!(
-            inst.stack.as_ref().expect("owner stack").as_ptr(),
-            stack_ptr
-        );
-        assert_eq!(
-            inst.ret_stack
-                .as_ref()
-                .expect("owner return stack")
-                .as_ptr(),
-            ret_stack_ptr
-        );
+        assert_eq!(inst.stack.as_ptr(), stack_ptr);
+        assert_eq!(inst.ret_stack.as_ptr(), ret_stack_ptr);
     }
 
     #[test]
@@ -5090,11 +5066,11 @@ mod tests {
         assert!(inst.bigram_stats().is_empty());
         assert!(inst.slow_exit_stats().is_empty());
         assert!(
-            inst.stack.as_ref().is_some_and(Vec::is_empty),
+            inst.stack.is_empty(),
             "an imported start has no guest frame and must not allocate the owner stack"
         );
         assert!(
-            inst.ret_stack.as_ref().is_some_and(Vec::is_empty),
+            inst.ret_stack.is_empty(),
             "an imported start has no guest frame and must not allocate the owner return stack"
         );
     }
@@ -5114,8 +5090,8 @@ mod tests {
         let trap = inst.find_export("trap").expect("trap");
         let ok = inst.find_export("ok").expect("ok");
 
-        assert!(inst.stack.as_ref().is_some_and(Vec::is_empty));
-        assert!(inst.ret_stack.as_ref().is_some_and(Vec::is_empty));
+        assert!(inst.stack.is_empty());
+        assert!(inst.ret_stack.is_empty());
         assert!(matches!(
             inst.invoke(trap, &[], &mut []),
             Err(WasmError {
@@ -5123,40 +5099,29 @@ mod tests {
             })
         ));
 
-        let stack_ptr = inst
-            .stack
-            .as_ref()
-            .filter(|stack| !stack.is_empty())
-            .expect("trap returned the materialized owner stack")
-            .as_ptr();
-        let ret_stack_ptr = inst
-            .ret_stack
-            .as_ref()
-            .filter(|stack| !stack.is_empty())
-            .expect("trap returned the materialized owner return stack")
-            .as_ptr();
+        assert!(!inst.stack.is_empty(), "the trap returned the stacks");
+        assert!(!inst.ret_stack.is_empty());
+        let stack_ptr = inst.stack.as_ptr();
+        let ret_stack_ptr = inst.ret_stack.as_ptr();
 
         let mut result = [u64::MAX];
         inst.invoke(ok, &[], &mut result)
             .expect("instance remains callable after a trap");
         assert_eq!(result, [29]);
         assert_eq!(
-            inst.stack.as_ref().expect("owner stack").as_ptr(),
+            inst.stack.as_ptr(),
             stack_ptr,
             "the call after a trap must reuse the returned owner stack"
         );
         assert_eq!(
-            inst.ret_stack
-                .as_ref()
-                .expect("owner return stack")
-                .as_ptr(),
+            inst.ret_stack.as_ptr(),
             ret_stack_ptr,
             "the call after a trap must reuse the returned owner return stack"
         );
     }
 
     #[test]
-    fn same_instance_guest_reentry_keeps_the_outer_stacks_owned() {
+    fn a_nested_call_runs_behind_the_waiting_frames_in_the_same_stacks() {
         const INNER_INDEX: usize = 1;
         const OUTER_MARKER: u64 = 1_229_801_703_532_086_340;
         const INNER_MARKER: u64 = 6_148_933_456_521_300_104;
@@ -5209,30 +5174,25 @@ mod tests {
                 .checkout(id)
                 .ok_or_else(|| WasmError::internal("same-instance checkout failed"))?;
             let mut inner_access = InterpInstanceAccess::checked_out(token);
-            inner_access.with_instance(|instance| {
-                assert!(
-                    instance.stack.is_none(),
-                    "the active outer guest call must own its operand stack"
-                );
-                assert!(
-                    instance.ret_stack.is_none(),
-                    "the active outer guest call must own its return stack"
-                );
-            })?;
+            let stacks = |instance: &InterpInstance| {
+                let (slots, ret_slots) = instance.stacks_in_use;
+                assert!(slots > 0 && ret_slots > 0, "the outer call has frames");
+                (
+                    instance.stack.as_ptr(),
+                    instance.ret_stack.as_ptr(),
+                    instance.stack[..slots].to_vec(),
+                    instance.ret_stack[..ret_slots].to_vec(),
+                )
+            };
+            let before = inner_access.with_instance(stacks)?;
 
             let mut inner_result = [u64::MAX];
             InterpInstance::invoke_access(&mut inner_access, INNER_INDEX, args, &mut inner_result)?;
             assert_eq!(inner_result, [args[0] ^ INNER_MARKER]);
-            inner_access.with_instance(|instance| {
-                assert!(
-                    instance.stack.is_none(),
-                    "a reentrant guest call must drop, not return, its temporary operand stack"
-                );
-                assert!(
-                    instance.ret_stack.is_none(),
-                    "a reentrant guest call must drop, not return, its temporary return stack"
-                );
-            })?;
+            assert!(
+                before == inner_access.with_instance(stacks)?,
+                "a nested call must neither move the stacks nor write to frames that wait"
+            );
             results[0] = inner_result[0];
             callback_reentered.set(true);
             Ok(())
@@ -5265,16 +5225,8 @@ mod tests {
         let mut result = [u64::MAX];
         invoke_lease(&inst, inner, &[7], &mut result).expect("warm owner stacks");
         assert_eq!(result, [7 ^ INNER_MARKER]);
-        let (stack_ptr, ret_stack_ptr) = inst.with_instance(|instance| {
-            (
-                instance.stack.as_ref().expect("owner stack").as_ptr(),
-                instance
-                    .ret_stack
-                    .as_ref()
-                    .expect("owner return stack")
-                    .as_ptr(),
-            )
-        });
+        let (stack_ptr, ret_stack_ptr) =
+            inst.with_instance(|instance| (instance.stack.as_ptr(), instance.ret_stack.as_ptr()));
 
         invoke_lease(&inst, outer, &[11], &mut result).expect("same-instance guest reentry");
         assert!(
@@ -5287,22 +5239,8 @@ mod tests {
             "the inner root writes local slot 1 too, but must not overwrite the outer local"
         );
         inst.with_instance(|instance| {
-            assert_eq!(
-                instance
-                    .stack
-                    .as_ref()
-                    .expect("returned owner stack")
-                    .as_ptr(),
-                stack_ptr
-            );
-            assert_eq!(
-                instance
-                    .ret_stack
-                    .as_ref()
-                    .expect("returned owner return stack")
-                    .as_ptr(),
-                ret_stack_ptr
-            );
+            assert_eq!(instance.stack.as_ptr(), stack_ptr);
+            assert_eq!(instance.ret_stack.as_ptr(), ret_stack_ptr);
         });
     }
 
@@ -5322,14 +5260,8 @@ mod tests {
         let engine = Engine::new(Config::new().wasm_stack_bytes(4096)).expect("engine");
         let mut inst = InterpInstance::new(&engine, module, None, &[]).expect("instantiate");
 
-        assert_eq!(
-            inst.stack.as_ref().expect("owner stack").len(),
-            configured_stack_slots(engine.config())
-        );
-        assert!(inst
-            .ret_stack
-            .as_ref()
-            .is_some_and(|return_stack| !return_stack.is_empty()));
+        assert_eq!(inst.stack.len(), configured_stack_slots(engine.config()));
+        assert!(!inst.ret_stack.is_empty());
         let get = inst.find_export("get").expect("get");
         let mut result = [u64::MAX];
         inst.invoke(get, &[], &mut result).expect("invoke get");
