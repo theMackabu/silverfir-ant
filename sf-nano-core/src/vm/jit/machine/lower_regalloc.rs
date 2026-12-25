@@ -760,13 +760,8 @@ impl<'a> BlockLowerContext<'a> {
         if let Some(regs) = self.try_borrow_free_gp_dynamic_regs(count) {
             return Ok(Some(regs));
         }
-        // Same housekeeping as alloc_*: drop lanes whose owning SSA value
-        // is already dead. Publishing register params only releases values
-        // that already have canonical frame homes.
-        self.release_dead_values()?;
-        if let Some(regs) = self.try_borrow_free_gp_dynamic_regs(count) {
-            return Ok(Some(regs));
-        }
+        // Unlike alloc_*, do not release dead values: in the middle of an op
+        // those are its own operands, which it may still have to read.
         self.publish_register_params_to_frame()?;
         Ok(self.try_borrow_free_gp_dynamic_regs(count))
     }

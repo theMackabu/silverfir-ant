@@ -996,9 +996,11 @@ impl<'a> BlockLowerContext<'a> {
         let addr_value = single_arg(args)?.unwrap_value();
         let (addr, addr_hi) = self.use_memory_index_word(addr_value)?;
         self.emit_memory_index_high_trap_if_nonzero(addr_hi);
+        // Allocating the result lets go of the address, so note its register.
+        let dead_addr = self.dead_value_reg(addr_value);
         let fp_load_usable = spec.ty.float_width().is_some()
             && (spec.memidx != 0
-                || self.dead_value_reg(addr_value).is_some()
+                || dead_addr.is_some()
                 || self.borrow_gp_dynamic_regs_if_free(1)?.is_some());
         let dst = if let Some(width) = spec.ty.float_width().filter(|_| fp_load_usable) {
             self.alloc_float_value(single_result(results)?, width)?
@@ -1008,7 +1010,7 @@ impl<'a> BlockLowerContext<'a> {
         let access_bytes = spec.access_bytes();
         if spec.memidx == 0 {
             let addr32 = if self.is_fp_reg(dst) {
-                if let Some(addr32) = self.dead_value_reg(addr_value) {
+                if let Some(addr32) = dead_addr {
                     addr32
                 } else {
                     self.borrow_free_gp_dynamic_regs(1)?[0]
@@ -1112,10 +1114,12 @@ impl<'a> BlockLowerContext<'a> {
                 DecodedOperand::Const(_) | DecodedOperand::None => None,
             })
             .collect();
+        // Allocating the result lets go of the address, so note its register.
+        let dead_addr = self.dead_value_reg(addr_value);
         let dst = self.alloc_result_value_reusing_dead_inputs(single_result(results)?, &dead)?;
         let access_bytes = simd_lane_access_bytes(opcode)?;
         if memidx == 0 {
-            let addr32 = if let Some(reg) = self.dead_value_reg(addr_value) {
+            let addr32 = if let Some(reg) = dead_addr {
                 reg
             } else {
                 self.borrow_free_gp_dynamic_regs(1)?[0]
@@ -1347,10 +1351,12 @@ impl<'a> BlockLowerContext<'a> {
                 DecodedOperand::Const(_) | DecodedOperand::None => None,
             })
             .collect();
+        // Allocating the result lets go of the address, so note its register.
+        let dead_addr = self.dead_value_reg(addr_value);
         let dst = self.alloc_result_value_reusing_dead_inputs(single_result(results)?, &dead)?;
         let access_bytes = simd_load_access_bytes(opcode)?;
         if memidx == 0 {
-            let addr32 = if let Some(reg) = self.dead_value_reg(addr_value) {
+            let addr32 = if let Some(reg) = dead_addr {
                 reg
             } else {
                 self.borrow_free_gp_dynamic_regs(1)?[0]

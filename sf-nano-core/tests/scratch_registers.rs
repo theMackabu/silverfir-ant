@@ -37,18 +37,19 @@ fn module(op: &str, locals: usize) -> Vec<u8> {
     .expect("valid module")
 }
 
-fn run(tier: Tier, wasm: &[u8]) -> Vec<Value> {
+fn run(tier: Tier, wasm: &[u8], args: &[i32]) -> Vec<Value> {
     let engine = Engine::new(Config::new().tier(tier)).expect("engine");
     let mut instance = Instance::new(&engine, wasm, &[]).expect("instance");
-    instance.invoke("run", &[Value::I32(8)]).expect("run")
+    let args = args.iter().copied().map(Value::I32).collect::<Vec<_>>();
+    instance.invoke("run", &args).expect("run")
 }
 
 fn check(op: &str) {
     for locals in 0..16 {
         let wasm = module(op, locals);
         assert_eq!(
-            run(Tier::Jit, &wasm),
-            run(Tier::Interp, &wasm),
+            run(Tier::Jit, &wasm, &[8]),
+            run(Tier::Interp, &wasm, &[8]),
             "{locals} locals around {op}"
         );
     }
@@ -70,4 +71,58 @@ fn second_memory_store() {
 fn reference_table_and_global() {
     check("(table.set $table (local.get $i) (ref.func $leaf))");
     check("(global.set $ref (ref.func $leaf))");
+}
+
+#[test]
+fn borrowing_leaves_the_operands_alone() {
+    // Parameters that are still in the registers they arrived in fill what the
+    // locals leave. A register borrowed now must not be an operand's.
+    for op in [
+        "(global.set $ref (ref.func $leaf))",
+        "(global.set $size (memory.size))",
+        "(table.set $table (i32.add (local.get $l0) (i32.const 3)) (ref.func $leaf))",
+        "(i32.store $far (i32.add (local.get $l0) (i32.const 4)) (memory.size))",
+    ] {
+        for locals in 1..10 {
+            let each = |f: &dyn Fn(usize) -> String| (0..locals).map(f).collect::<String>();
+            let declare = each(&|n| format!("(local $l{n} i32) "));
+            let update = each(&|n| {
+                format!("(local.set $l{n} (i32.add (local.get $l{n}) (i32.const {n})))\n")
+            });
+            let total = each(&|n| format!("(i32.add (local.get $l{n}))\n"));
+            let wasm = wat::parse_str(format!(
+                r#"(module
+                    (memory 3)
+                    (memory $far 1)
+                    (table $table 9 funcref)
+                    (global $ref (mut funcref) (ref.null func))
+                    (global $size (mut i32) (i32.const 0))
+                    (elem declare func $leaf)
+                    (func $leaf)
+                    (func $seven (result i32) (i32.const 7))
+                    (func (export "run") (param $a i32) (param $b i32) (param $c i32) (param $i i32)
+                        (result i32) {declare} (local $n i32)
+                        {op}
+                        (loop $again
+                            {update}
+                            (br_if $again (i32.lt_u
+                                (local.tee $n (i32.add (local.get $n) (i32.const 1)))
+                                (i32.const 5))))
+                        (i32.mul (call $seven) (local.get $a))
+                        (i32.add (i32.mul (local.get $b) (local.get $c)))
+                        (i32.add (local.get $i))
+                        {total}
+                        (i32.add (global.get $size))
+                        (i32.add (i32.load $far (i32.const 4)))
+                        (i32.add (ref.is_null (global.get $ref)))
+                        (i32.add (ref.is_null (table.get $table (i32.const 3))))))"#
+            ))
+            .expect("valid module");
+            assert_eq!(
+                run(Tier::Jit, &wasm, &[100, 7, 30, 4]),
+                run(Tier::Interp, &wasm, &[100, 7, 30, 4]),
+                "{locals} locals after {op}"
+            );
+        }
+    }
 }
