@@ -923,6 +923,13 @@ fn edge_cost(
     }
 }
 
+/// The most cells of the solver's tables, which have a row for each region and
+/// a column for each local: about 50 bytes per cell. 75,000 loops and 4,000
+/// locals, in a module of 1 MB, took 14 GB.
+const MAX_SOLVER_CELLS: usize = 1 << 20;
+
+/// The function's loops as a tree of regions. If they are too many for the
+/// solver, the whole function is one region, as if it had none.
 fn build_region_tree(
     semantic: &SemanticProgram,
     cfg: &SemanticCfg,
@@ -938,8 +945,14 @@ fn build_region_tree(
     }];
     let mut stack = collections::Vec::<StructuredFrame>::new();
 
+    let loops = (semantic.ops.iter())
+        .filter(|op| matches!(op.kind, SemanticOpKind::Loop { .. }))
+        .count();
+    let split_loops = loops.saturating_mul(semantic.local_count.into()) <= MAX_SOLVER_CELLS;
+
     for (index, op) in semantic.ops.iter().enumerate() {
         match op.kind {
+            SemanticOpKind::Loop { .. } if !split_loops => stack.push(StructuredFrame::Other),
             SemanticOpKind::Loop { .. } => {
                 let parent = current_parent_region(&stack);
                 let region_id = nodes.len();
@@ -1259,6 +1272,37 @@ mod tests {
         let nominated =
             nominate_preserved(&meta, &benefit, &[64.0], nomination_config(6, 0), &params);
         assert_eq!(nominated, collections::vec![false]);
+    }
+
+    #[test]
+    fn too_many_loops_for_the_tables_become_one_region() {
+        use crate::vm::{jit::middle::cfg::build_semantic_cfg, jit::wasm::semantic_ir::SemanticOp};
+
+        let regions = |loops: usize, locals: u16| {
+            let empty_loop = [
+                SemanticOpKind::Loop {
+                    params: 0,
+                    results: 0,
+                },
+                SemanticOpKind::End,
+            ];
+            let semantic = SemanticProgram {
+                local_count: locals,
+                local_types: collections::vec![ValueType::I32; locals.into()],
+                ops: core::iter::repeat_n(empty_loop, loops)
+                    .flatten()
+                    .chain([SemanticOpKind::ReturnVoid])
+                    .map(|kind| SemanticOp { kind })
+                    .collect(),
+                ..SemanticProgram::default()
+            };
+            let cfg = build_semantic_cfg(&semantic);
+            build_region_tree(&semantic, &cfg, &Algorithm4Params::default())
+                .nodes
+                .len()
+        };
+        assert_eq!(regions(256, 4096), 257);
+        assert_eq!(regions(257, 4096), 1);
     }
 
     #[test]
