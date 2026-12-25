@@ -34,7 +34,7 @@ use crate::vm::jit::machine::machine_ir::{
 };
 
 use super::helpers::{inst_defines, inst_uses_value, reg_live_after};
-use super::hoist_loop_address_bases::{visit_edges, LoopGraph};
+use super::loop_graph::{visit_edges, LoopGraph};
 
 pub(super) fn fold_induction_offsets(program: &mut MachineProgram, loop_graph: &LoopGraph) {
     for natural_loop in &loop_graph.loops {
@@ -702,10 +702,7 @@ mod tests {
     }
 
     fn run(program: &mut MachineProgram) {
-        let graph = super::super::hoist_loop_address_bases::analyze_loop_graph(
-            &program.blocks,
-            program.entry,
-        );
+        let graph = super::super::loop_graph::analyze_loop_graph(&program.blocks, program.entry);
         fold_induction_offsets(program, &graph);
     }
 

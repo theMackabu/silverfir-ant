@@ -71,7 +71,7 @@ use crate::vm::jit::machine::machine_ir::{
     MACHINE_FP_REG,
 };
 
-use super::hoist_loop_address_bases::{block_index_for_id, visit_edges};
+use super::loop_graph::{block_index_for_id, visit_edges};
 
 /// Where the value in a GP register came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

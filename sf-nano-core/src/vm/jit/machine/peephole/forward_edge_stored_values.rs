@@ -30,7 +30,7 @@ use crate::vm::jit::machine::machine_ir::{
 };
 
 use super::forward_stored_values::track_store_effects;
-use super::hoist_loop_address_bases::{block_index_for_id, visit_edges, visit_edges_mut};
+use super::loop_graph::{block_index_for_id, visit_edges, visit_edges_mut};
 use super::TrackedStore;
 
 /// Reloads are looked for among a successor's first few instructions only:

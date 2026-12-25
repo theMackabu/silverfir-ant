@@ -16,7 +16,7 @@ use super::helpers::{
     block_register_mask, inst_defines, reg_bit, store_may_alias, terminator_uses_reg,
     touches_only_operands,
 };
-use super::hoist_loop_address_bases::{
+use super::loop_graph::{
     block_mentions_reg, loop_preheaders, pass_into_loop, LoopGraph, NaturalLoop,
 };
 use super::{optimize_block, BlockOptCtx};
@@ -244,7 +244,7 @@ fn try_cache_word(
 
 #[cfg(test)]
 mod tests {
-    use super::super::hoist_loop_address_bases::analyze_loop_graph;
+    use super::super::loop_graph::analyze_loop_graph;
     use super::*;
     use crate::vm::jit::backend::BackendConfig;
     use crate::vm::jit::machine::machine_ir::{

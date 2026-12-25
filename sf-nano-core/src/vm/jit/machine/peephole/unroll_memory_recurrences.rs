@@ -23,7 +23,7 @@ use crate::vm::jit::machine::machine_ir::{
     MachineMemWidth, MachineReg, MachineTerminator, MachineValue, MACHINE_FP_REG,
 };
 
-use super::hoist_loop_address_bases::visit_edges_mut;
+use super::loop_graph::visit_edges_mut;
 
 /// From a distance of six on, the measured loops lose almost nothing.
 const MAX_DISTANCE: usize = 4;

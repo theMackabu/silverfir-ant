@@ -7,7 +7,7 @@ use crate::vm::jit::machine::machine_ir::{
 };
 
 use super::helpers::{visit_source_values, visit_terminator_non_edge_source_regs};
-use super::hoist_loop_address_bases::{block_index_for_id, visit_edges, visit_edges_mut};
+use super::loop_graph::{block_index_for_id, visit_edges, visit_edges_mut};
 
 /// The current block's parameters whose fate is still open, by register.
 ///

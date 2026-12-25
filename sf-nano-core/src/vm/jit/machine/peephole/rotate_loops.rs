@@ -36,7 +36,7 @@ use crate::vm::jit::machine::machine_ir::{
     MachineTerminator, MachineValue,
 };
 
-use super::hoist_loop_address_bases::{block_index_for_id, visit_edges};
+use super::loop_graph::{block_index_for_id, visit_edges};
 
 pub(super) fn rotate_loops(blocks: &mut [MachineBlock], entry: MachineBlockId) {
     let candidates: collections::Vec<(usize, usize)> = (0..blocks.len())

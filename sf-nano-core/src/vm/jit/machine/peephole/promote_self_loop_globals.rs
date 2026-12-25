@@ -21,7 +21,7 @@ use crate::vm::jit::machine::machine_ir::{
 use crate::vm::jit::{backend::BackendConfig, runtime::layout::native_runtime_abi_layout};
 
 use super::helpers::{inst_defines, store_may_alias};
-use super::hoist_loop_address_bases::{block_index_for_id, LoopGraph};
+use super::loop_graph::{block_index_for_id, LoopGraph};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScalarLoad {
@@ -553,8 +553,7 @@ mod tests {
 
     fn run_promotion(program: &mut MachineProgram, config: BackendConfig) {
         let entry = program.entry;
-        let graph =
-            super::super::hoist_loop_address_bases::analyze_loop_graph(&program.blocks, entry);
+        let graph = super::super::loop_graph::analyze_loop_graph(&program.blocks, entry);
         promote_self_loop_globals(&mut program.blocks, &graph, entry, config);
     }
 

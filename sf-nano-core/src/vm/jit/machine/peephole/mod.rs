@@ -68,6 +68,7 @@ mod fuse_smull_sign_ext;
 pub(crate) mod helpers;
 mod hoist_loop_address_bases;
 mod hoist_loop_fp_constants;
+mod loop_graph;
 mod promote_self_loop_globals;
 mod recognize_memmove;
 mod relax_index_extends;
@@ -332,7 +333,7 @@ pub(crate) fn optimize(
     // arguments, but not CFG targets, so frame-value reuse can consume the
     // same predecessor/dominance analysis.
     let entry = program.entry;
-    let loop_graph = hoist_loop_address_bases::analyze_loop_graph(&program.blocks, entry);
+    let loop_graph = loop_graph::analyze_loop_graph(&program.blocks, entry);
     hoist_loop_address_bases::hoist_loop_address_bases(program, config, &loop_graph);
     reuse_loop_frame_values::reuse_loop_frame_values(&mut program.blocks, &loop_graph, entry);
     reuse_loop_context_loads::reuse_loop_context_loads(&mut program.blocks, entry);

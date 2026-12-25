@@ -18,7 +18,7 @@ use crate::vm::jit::machine::machine_ir::{
 use super::helpers::{
     block_register_mask, reg_bit, touches_only_operands, visit_terminator_source_regs,
 };
-use super::hoist_loop_address_bases::{loop_preheaders, pass_into_loop, LoopGraph, NaturalLoop};
+use super::loop_graph::{loop_preheaders, pass_into_loop, LoopGraph, NaturalLoop};
 
 struct LoopConstant {
     width: MachineFloatWidth,
@@ -197,7 +197,7 @@ fn preserves_fp_lanes(kind: &MachineInstKind) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::hoist_loop_address_bases::analyze_loop_graph;
+    use super::super::loop_graph::analyze_loop_graph;
     use super::*;
     use crate::vm::jit::machine::machine_ir::{
         MachineBlockId, MachineBranchCond, MachineCallRuntime, MachineCompareKind, MachineConstId,
