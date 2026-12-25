@@ -147,7 +147,11 @@ pub(crate) fn locals_reads_before_write(semantic: &SemanticProgram) -> collectio
                                 reachable = true;
                             }
                         }
+                        // Its label is its start, so no branch meets here.
                         FrameKind::Loop => {}
+                    }
+                    if let Some(branches) = &frame.branch_def_set {
+                        record_branch(&mut stack, branches);
                     }
                 }
             }
@@ -233,28 +237,29 @@ enum FrameKind {
 struct Frame {
     kind: FrameKind,
     entry_def_set: collections::Vec<bool>,
+    /// The locals defined on every branch inside this frame so far.
     branch_def_set: Option<collections::Vec<bool>>,
     if_arm_def_set: Option<collections::Vec<bool>>,
     if_arm_reachable: bool,
 }
 
 /// A branch may target the end of any enclosing non-loop frame, so each such
-/// end keeps only the locals defined on every branch that reaches it. The
-/// intersection is taken in place; a frame allocates its set on its first
+/// end keeps only the locals defined on every branch inside it. A branch is
+/// recorded in the innermost frame, whose end passes the set on to the next
+/// one: recording it in all of them takes n * n steps for n nested blocks.
+/// The intersection is taken in place; a frame allocates its set on its first
 /// branch only.
 fn record_branch(stack: &mut [Frame], def_set: &[bool]) {
-    for frame in stack
-        .iter_mut()
-        .filter(|frame| frame.kind != FrameKind::Loop)
-    {
-        match &mut frame.branch_def_set {
-            Some(existing) => {
-                for (slot, &bit) in existing.iter_mut().zip(def_set) {
-                    *slot &= bit;
-                }
+    let Some(frame) = stack.last_mut() else {
+        return;
+    };
+    match &mut frame.branch_def_set {
+        Some(existing) => {
+            for (slot, &bit) in existing.iter_mut().zip(def_set) {
+                *slot &= bit;
             }
-            None => frame.branch_def_set = Some(def_set.to_vec().into()),
         }
+        None => frame.branch_def_set = Some(def_set.to_vec().into()),
     }
 }
 
