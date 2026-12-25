@@ -1257,7 +1257,8 @@ pub(crate) fn derive_return_abi(
     }
 }
 
-fn return_terminator_from_frame(return_abi: &MachineReturnAbi) -> MachineTerminator {
+/// Return the results a function has stored from frame slot zero on.
+pub(crate) fn return_terminator_from_frame(return_abi: &MachineReturnAbi) -> MachineTerminator {
     match return_abi {
         MachineReturnAbi::ScalarGp { ty } => MachineTerminator::ReturnScalar {
             value: MachineReturnValue::ScalarGp {

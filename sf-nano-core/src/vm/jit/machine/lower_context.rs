@@ -9,8 +9,8 @@ use crate::{
     vm::{
         jit::machine::machine_ir::{
             MachineAddr, MachineFuncId, MachineFunctionAbi, MachineInst, MachineInstKind,
-            MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineParamLoc, MachineReg,
-            MachineRegOwner, MachineStorageType, MachineValue,
+            MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineReg, MachineRegOwner,
+            MachineStorageType, MachineValue,
         },
         jit::middle::{
             cell::CellId,
@@ -27,7 +27,7 @@ use super::{
     lower_regalloc::{
         canonical_cached_cell_mem_width, gp_reg_int_width, gp_reg_mem_width,
         lir_value_storage_type, reserve_nonlinear_dynamic_reg, value_type_storage_type,
-        MachineRegFile,
+        MachineRegFile, ParamRegisters,
     },
     lower_util::{compute_remaining_uses, RemainingUses},
 };
@@ -204,54 +204,15 @@ fn initial_param_slot_state(
         .max(usize::from(abi.frame_prefix_slots));
     let mut states = collections::vec![ParamSlotState::FrameAuthoritative; state_len];
     for loc in &abi.param_locs {
-        let (param_index, lo, hi, ty) = match *loc {
-            MachineParamLoc::Frame { .. } => continue,
-            MachineParamLoc::GpArg {
-                param_index,
-                lane,
-                ty,
-            } => {
-                let lo = regfile
-                    .ordered_gp_allocatable(lane as usize)
-                    .ok_or_else(|| {
-                        WasmError::internal(
-                            "internal GP argument lane exceeds dynamic register budget",
-                        )
-                    })?;
-                (param_index, lo, None, ty)
-            }
-            MachineParamLoc::GpArgPair {
-                param_index,
-                lo_lane,
-                hi_lane,
-            } => {
-                let lo = regfile
-                    .ordered_gp_allocatable(lo_lane as usize)
-                    .ok_or_else(|| {
-                        WasmError::internal(
-                            "internal GP argument lo lane exceeds dynamic register budget",
-                        )
-                    })?;
-                let hi = regfile
-                    .ordered_gp_allocatable(hi_lane as usize)
-                    .ok_or_else(|| {
-                        WasmError::internal(
-                            "internal GP argument hi lane exceeds dynamic register budget",
-                        )
-                    })?;
-                (param_index, lo, Some(hi), MachineStorageType::GpI64)
-            }
-            MachineParamLoc::FpArg {
-                param_index,
-                lane,
-                ty,
-            } => {
-                let lo = regfile.fp_dynamic(lane as usize).ok_or_else(|| {
-                    WasmError::internal("internal FP argument lane exceeds dynamic register budget")
-                })?;
-                (param_index, lo, None, ty)
-            }
+        let Some(arrival) = regfile.param_registers(*loc)? else {
+            continue;
         };
+        let ParamRegisters {
+            param_index,
+            lo,
+            hi,
+            ty,
+        } = arrival;
         if let Some(state) = states.get_mut(param_index as usize) {
             *state = ParamSlotState::RegisterOnly { lo, hi, ty };
         }

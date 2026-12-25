@@ -72,7 +72,7 @@ use crate::{
             LowerModuleInput, LoweredMachineModule,
         },
         jit::middle::{
-            frame::{plan_frame_layout, FrameLayoutPlan, FrameSlot, FrameSpan},
+            frame::{plan_frame_layout, FrameLayoutPlan, FrameSpan},
             prepare_function, ModuleFacts, PrepareInput,
         },
         jit::runtime::{
@@ -203,12 +203,6 @@ impl FunctionStaticSummary {
 
 fn frame_return_results(frame: FrameLayoutPlan, result_count: u16) -> Option<MachineFrameRegion> {
     (result_count > 0).then(|| frame_span_region(frame.return_results(result_count)))
-}
-
-fn frame_return_abi(return_results: Option<MachineFrameRegion>) -> MachineReturnAbi {
-    return_results
-        .map(|results| MachineReturnAbi::FrameFallback { results })
-        .unwrap_or(MachineReturnAbi::None)
 }
 
 #[derive(Clone, Debug)]
@@ -553,18 +547,19 @@ fn build_static_summaries(
                     let summary = FunctionStaticSummary {
                         id: MachineFuncId(func_idx as u32),
                         frame,
-                        // Streaming template bodies read parameters from
-                        // canonical frame slots, without SSA entry bindings.
-                        // Both public stubs and local callers must populate
-                        // those slots instead of sending register arguments.
-                        param_locs: (0..spec.func_type().params().len())
-                            .map(|index| MachineParamLoc::Frame {
-                                param_index: index as u16,
-                                slot: FrameSlot(index as u16),
-                            })
-                            .collect(),
+                        // Indirect calls know only the type of their callee, so
+                        // the ABI must follow from the type whichever way a
+                        // function is compiled.
+                        param_locs: derive_param_locs_from_types(
+                            spec.func_type().params(),
+                            backend,
+                        ),
                         result_count: scan.result_count,
-                        return_abi: frame_return_abi(return_results),
+                        return_abi: derive_return_abi(
+                            spec.func_type().results(),
+                            return_results,
+                            backend,
+                        ),
                     };
                     abi.functions[func_idx] = summary.abi();
                     is_local_func[func_idx] = true;
