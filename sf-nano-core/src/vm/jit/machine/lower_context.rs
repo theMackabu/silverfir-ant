@@ -763,7 +763,16 @@ impl<'a> BlockLowerContext<'a> {
         index: usize,
     ) -> Result<BoundCachedCell, WasmError> {
         if self.cache_bindings.get(index).copied().flatten().is_none() {
-            let preferred = self.allocate_cache_binding(index)?;
+            let preferred = match self.allocate_cache_binding(index)? {
+                Some(binding) => binding,
+                None => {
+                    // As for values: parameters hold the registers they
+                    // arrived in until they are stored.
+                    self.publish_register_params_to_frame()?;
+                    self.allocate_cache_binding(index)?
+                        .ok_or_else(|| WasmError::internal("cached local found no free register"))?
+                }
+            };
             self.bind_cached_cell_to_regs(index, preferred.reg, preferred.hi_reg)?;
         }
         self.bound_cached_cell(index)
@@ -1233,7 +1242,7 @@ impl<'a> BlockLowerContext<'a> {
         }
     }
 
-    fn allocate_cache_binding(&self, index: usize) -> Result<CachedCellBinding, WasmError> {
+    fn allocate_cache_binding(&self, index: usize) -> Result<Option<CachedCellBinding>, WasmError> {
         let preferred_preserved = self.prefers_preserved_cache_binding(index);
         if let Some(binding) = self.preferred_cache_binding(index) {
             if self.cache_binding_matches_preference(
@@ -1241,21 +1250,16 @@ impl<'a> BlockLowerContext<'a> {
                 binding.hi_reg,
                 Some(preferred_preserved),
             ) {
-                return Ok(binding);
+                return Ok(Some(binding));
             }
         }
         if let Some(binding) = self.find_cache_binding(index, Some(preferred_preserved))? {
-            return Ok(binding);
+            return Ok(Some(binding));
         }
         if let Some(binding) = self.preferred_cache_binding(index) {
-            return Ok(binding);
+            return Ok(Some(binding));
         }
-        if let Some(binding) = self.find_cache_binding(index, None)? {
-            return Ok(binding);
-        }
-        Err(WasmError::internal(
-            "middle cache demand exceeded available dynamic lanes after canonical register params were frame-published",
-        ))
+        self.find_cache_binding(index, None)
     }
 
     fn find_cache_binding(

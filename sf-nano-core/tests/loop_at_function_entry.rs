@@ -74,6 +74,53 @@ fn parameters_are_stored_once() {
 }
 
 #[test]
+fn parameters_make_way_for_the_locals_of_a_loop() {
+    // The parameters are read only after the call, so they are still in the
+    // registers they arrived in when the locals are loaded for the loop.
+    for locals in 0..12 {
+        let each = |f: &dyn Fn(usize) -> String| (0..locals).map(f).collect::<String>();
+        let declare = each(&|n| format!("(local $l{n} i32) "));
+        let store = each(&|n| {
+            format!(
+                "(i32.store offset={} (i32.const 0) (local.get $l{n}))\n",
+                4 * n
+            )
+        });
+        let total = (1..8)
+            .map(|n| format!("(i32.add (i32.mul (i32.const 3)) (local.get {n}))\n"))
+            .collect::<String>();
+        let wasm = wat::parse_str(format!(
+            r#"(module
+                (memory 1)
+                (func $seven (result i32) (i32.const 7))
+                (func (export "run") (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+                    (local $i i32) (local $j i32) {declare}
+                    (block $done
+                        (loop $outer
+                            (br_if $done (i32.ge_s (local.get $i) (i32.const 8)))
+                            (local.set $j (i32.const 0))
+                            (block $next
+                                (loop $inner
+                                    (br_if $next (i32.ge_s (local.get $j) (i32.const 8)))
+                                    {store}
+                                    (local.set $j (i32.add (local.get $j) (i32.const 1)))
+                                    (br $inner)))
+                            (local.set $i (i32.add (local.get $i) (i32.const 4)))
+                            (br $outer)))
+                    (i32.mul (call $seven) (local.get 0))
+                    {total}))"#
+        ))
+        .expect("valid module");
+        let args = [1, 4, 7, 10, 13, 16, 19, 22].map(Value::I32);
+        assert_eq!(
+            run(Tier::Jit, &wasm, &args),
+            run(Tier::Interp, &wasm, &args),
+            "{locals} locals"
+        );
+    }
+}
+
+#[test]
 fn locals_are_zeroed_once() {
     check("", "(local $i i32) (local $sum i32)", 1, ITERATIONS, &[]);
 }
