@@ -693,6 +693,12 @@ pub(crate) fn compute_lightweight_plan(
                 state.height as usize,
                 "block-entry type stack length must equal stack height"
             );
+            // The first op may push these values to the frame before the
+            // pressure is measured below, as a call does, but they arrive in
+            // lanes.
+            let (gp, fp) = state.budget_units_at(spill, state.height - spill, gp_unit_bytes);
+            peak_gp[block_index] = peak_gp[block_index].max(gp);
+            peak_fp[block_index] = peak_fp[block_index].max(fp);
             block_entries[block_index] = EntryState {
                 stack_height: state.height,
                 spill_depth: spill,

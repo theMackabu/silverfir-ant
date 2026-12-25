@@ -129,3 +129,80 @@ fn check(shape: &str, types: &[&str], below: usize) {
         }
     }
 }
+
+/// Values that arrive at a block keep their registers although the block's
+/// first operation stores them at once, and locals want the same registers.
+#[test]
+fn a_block_may_store_the_values_it_receives_first_thing() {
+    let first_ops = [
+        "",
+        "(call $g)",
+        "(loop (call $g))",
+        "(block (call $g))",
+        "(br 0)",
+        "(return)",
+        "(nop) (call $g)",
+    ];
+    for ty in ["i32", "i64", "f32", "f64"] {
+        for hot in [0, 4, 12, 16] {
+            for count in [2, 4, 8, 12, 20] {
+                for first in first_ops {
+                    for arms in [
+                        format!("(then) (else {first})"),
+                        format!("(then {first}) (else)"),
+                    ] {
+                        check_stored_first(ty, hot, count, &arms);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_stored_first(ty: &str, hot: usize, count: usize, arms: &str) {
+    let all = format!("{ty} ").repeat(count);
+    let locals: String = (0..hot).map(|i| format!("(local $h{i} {ty}) ")).collect();
+    let init: String = (0..hot)
+        .map(|i| format!("(local.set $h{i} ({ty}.const {i})) "))
+        .collect();
+    // Used often enough, before and after, to be worth a register throughout.
+    let double: String = (0..hot)
+        .map(|i| format!("(local.set $h{i} ({ty}.add (local.get $h{i}) (local.get $h{i}))) "))
+        .collect();
+    let sum = (0..hot).fold(format!("({ty}.const 0)"), |sum, i| {
+        format!("({ty}.add {sum} (local.get $h{i}))")
+    });
+    let values: String = (1..=count).map(|i| format!("({ty}.const {i}) ")).collect();
+    let wasm = wat::parse_str(format!(
+        "(module (func $g) (global $s (mut {ty}) ({ty}.const 0))
+            (func (export \"locals\") (result {ty}) (global.get $s))
+            (func (export \"f\") (param $x i32) (result {all}) {locals}
+                {init} {double} {double} {values}
+                (if (param {all}) (result {all}) (local.get $x) {arms})
+                {double} {double} (global.set $s {sum})))"
+    ))
+    .unwrap();
+    let value = |value: usize| match ty {
+        "i32" => Value::I32(value as i32),
+        "i64" => Value::I64(value as i64),
+        "f32" => Value::F32(value as f32),
+        _ => Value::F64(value as f64),
+    };
+    let expected: Vec<Value> = (1..=count).map(value).collect();
+    for &tier in Tier::ALL {
+        let name = format!("{tier:?} {hot} locals, {count} {ty}, {arms}");
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut instance =
+            Instance::new(&engine, &wasm, &[]).unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        for x in [0, 1] {
+            let result = instance.invoke("f", &[Value::I32(x)]).unwrap();
+            assert_eq!(result[..], expected[..], "{name}, x {x}");
+            let returned = arms.contains("return") && (x == 1) == arms.starts_with("(then (");
+            if !returned {
+                let locals = instance.invoke("locals", &[]).unwrap();
+                let sum = 16 * (0..hot).sum::<usize>();
+                assert_eq!(locals[..], [value(sum)], "{name}, x {x}");
+            }
+        }
+    }
+}
