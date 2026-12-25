@@ -2,6 +2,7 @@
 
 use crate::error::WasmError;
 use crate::value_type::ValueType;
+use crate::vm::entities::GlobalInst;
 use crate::vm::jit::instance::JitInstance;
 use crate::vm::value::{machine_raw_to_ref, ref_to_machine_raw, RefValue, Value, FUNCADDR_TOP};
 
@@ -154,6 +155,31 @@ pub(crate) fn value_to_container_raw_in_store(
         Value::Ref(r, _) => from_ref(retag_for_container(store, r, reachable)),
         other => value_to_raw_in_store(other, store),
     }
+}
+
+/// The value of a global, with an absolute reference.
+pub(crate) fn global_value(global: &GlobalInst, store: &JitInstance) -> Result<Value, WasmError> {
+    #[cfg(sf_has_simd)]
+    if global.value_type == ValueType::V128 {
+        return Ok(Value::V128(global.vector()));
+    }
+    try_raw_to_value_in_store(global.raw(), global.value_type, store)
+}
+
+/// Set global `index` of `store` to an absolute value.
+pub(crate) fn set_global_value(
+    store: &mut JitInstance,
+    index: usize,
+    value: Value,
+    reachable: bool,
+) {
+    #[cfg(sf_has_simd)]
+    if let Value::V128(value) = value {
+        store.global_mut(index).set_vector(value);
+        return;
+    }
+    let raw = value_to_container_raw_in_store(value, reachable, store);
+    store.global_mut(index).set_raw(raw);
 }
 
 #[inline]

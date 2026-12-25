@@ -576,15 +576,9 @@ fn apply_stack_effect_typed(state: &mut PrepareState, pop: u16, push: u16, resul
 }
 
 /// An op's operands as the pressure pass sees them.
-struct CountedOperands {
-    last: Option<ValueType>,
-}
+struct CountedOperands;
 
 impl Operands for CountedOperands {
-    fn last(&self) -> Option<ValueType> {
-        self.last
-    }
-
     /// The pass counts every operand as a lane of its own. An address that is
     /// really in a local's register leaves that lane for the op to borrow.
     fn address_stays(&self) -> bool {
@@ -735,7 +729,6 @@ pub(crate) fn compute_lightweight_plan(
         peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
         peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
         let gp_before = live_units.0;
-        let last = state.type_stack.last().copied();
 
         // Apply semantic effect (stack height + type changes).
         apply_semantic_effect(semantic_op, op_index, &semantic.op_result_types, &mut state);
@@ -752,7 +745,7 @@ pub(crate) fn compute_lightweight_plan(
         let gp_live = gp_before.max(live_units.0);
         if let SemanticOpKind::Primitive(kind) = &semantic_op.kind {
             if gp_live + MAX_BORROWED_GP_LANES > peak_gp[block_index] {
-                let borrowed = borrowed_gp_lanes(kind, &CountedOperands { last })
+                let borrowed = borrowed_gp_lanes(kind, &CountedOperands)
                     .saturating_sub(usize::from(gp_scratch_reserve));
                 peak_gp[block_index] = peak_gp[block_index].max(gp_live + borrowed);
             }

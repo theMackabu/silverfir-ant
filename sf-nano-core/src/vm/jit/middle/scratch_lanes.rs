@@ -8,16 +8,15 @@
 //! Both sides use this table: the planner makes room for what it says, and
 //! lowering asserts that no op borrows more.
 
-use crate::{value_type::ValueType, vm::jit::wasm::primitive_op::PrimitiveOpKind};
+use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
 
 /// No op borrows more than this.
 pub(crate) const MAX_BORROWED_GP_LANES: usize = 2;
 
-/// What the count for some ops depends on. `last` is the type of the op's last
-/// operand. `address_stays` tells whether its first operand, the address, is in
-/// a register the op may not overwrite because it holds a local.
+/// What the count for some ops depends on. `address_stays` tells whether the
+/// first operand, the address, is in a register the op may not overwrite because
+/// it holds a local.
 pub(crate) trait Operands {
-    fn last(&self) -> Option<ValueType>;
     fn address_stays(&self) -> bool;
 }
 
@@ -59,10 +58,8 @@ pub(crate) fn borrowed_gp_lanes(op: &PrimitiveOpKind, operands: &impl Operands) 
         | SimdMemStoreLaneV128 { memidx, .. } => {
             far_memory_lanes(memidx).unwrap_or_else(|| usize::from(operands.address_stays()))
         }
-        // The global's address, and a reference made absolute or a raw v128.
-        GlobalSet { retag, .. } => {
-            1 + usize::from(retag || matches!(operands.last(), Some(ValueType::V128)))
-        }
+        // The global's address, and a reference made absolute.
+        GlobalSet { retag, .. } => 1 + usize::from(retag),
         // The widened index and the table length.
         TableSet { .. } => 2,
         GlobalGet { .. } | TableGet { .. } | TableSize { .. } => 1,

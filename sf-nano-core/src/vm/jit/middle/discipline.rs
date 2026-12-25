@@ -703,11 +703,6 @@ struct WindowOperands<'a> {
 }
 
 impl Operands for WindowOperands<'_> {
-    fn last(&self) -> Option<ValueType> {
-        self.window
-            .type_at_stack_index(self.window.stack_height.checked_sub(1)?)
-    }
-
     fn address_stays(&self) -> bool {
         self.window
             .live_position(self.first)

@@ -450,6 +450,19 @@ impl GlobalInst {
             value_type,
         }
     }
+
+    #[cfg(sf_has_simd)]
+    pub(crate) fn vector(&self) -> [u8; 16] {
+        // Safety: a cell has room for a vector. See `raw` for the access.
+        unsafe { self.raw_ptr.cast::<[u8; 16]>().read() }
+    }
+
+    #[cfg(sf_has_simd)]
+    pub(crate) fn set_vector(&mut self, value: [u8; 16]) {
+        // Safety: see `vector`.
+        unsafe { self.raw_ptr.cast::<[u8; 16]>().write(value) }
+    }
+
     #[inline]
     pub(crate) fn clone_shared_cell(&self) -> Rc<GlobalCell> {
         Rc::clone(&self.cell)

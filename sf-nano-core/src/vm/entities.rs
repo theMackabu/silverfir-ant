@@ -532,22 +532,27 @@ impl MemInst {
     }
 }
 
+/// A vector fills two words, any other value the first one.
+const GLOBAL_WORDS: usize = if cfg!(sf_has_simd) { 2 } else { 1 };
+
 #[derive(Debug)]
 pub(crate) struct GlobalCell {
-    raw: UnsafeCell<u64>,
+    raw: UnsafeCell<[u64; GLOBAL_WORDS]>,
 }
 
 impl GlobalCell {
     #[inline]
     fn new(raw: u64) -> Self {
+        let mut words = [0; GLOBAL_WORDS];
+        words[0] = raw;
         Self {
-            raw: UnsafeCell::new(raw),
+            raw: UnsafeCell::new(words),
         }
     }
 
     #[inline]
     pub(crate) fn raw_ptr(&self) -> *mut u64 {
-        self.raw.get()
+        self.raw.get().cast()
     }
 }
 

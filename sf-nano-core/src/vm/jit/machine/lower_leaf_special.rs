@@ -561,7 +561,6 @@ impl<'a> BlockLowerContext<'a> {
         idx: u32,
         result: SsaValue,
     ) -> Result<(), WasmError> {
-        self.ensure_v128_raw_abi()?;
         let dst = self.alloc_result_value(result)?;
         let base = self.borrow_free_gp_dynamic_regs(1)?[0];
         self.emit_machine_inst(MachineInst {
@@ -575,16 +574,12 @@ impl<'a> BlockLowerContext<'a> {
             },
         });
         self.emit_machine_inst(MachineInst {
-            kind: MachineInstKind::Load {
-                owner: MachineRegOwner::LinearValue,
-                ty: MachineStorageType::GpWord,
-                dst: base,
+            kind: MachineInstKind::SimdLoad {
+                opcode: OpcodeFD::V128_LOAD as u32,
+                dst,
                 addr: MachineAddr { base, offset: 0 },
-                width: self.gp_word_mem_width(),
-                extension: MachineLoadExtension::None,
             },
         });
-        self.emit_v128_from_raw_reg(dst, base, MachineRegOwner::LinearValue);
         Ok(())
     }
 
@@ -721,11 +716,8 @@ impl<'a> BlockLowerContext<'a> {
         idx: u32,
         src_value: SsaValue,
     ) -> Result<(), WasmError> {
-        self.ensure_v128_raw_abi()?;
         let src = self.use_value(src_value)?;
-        let temps = self.borrow_free_gp_dynamic_regs(2)?;
-        let base = temps[0];
-        let raw = temps[1];
+        let base = self.borrow_free_gp_dynamic_regs(1)?[0];
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::Load {
                 owner: MachineRegOwner::LinearValue,
@@ -736,13 +728,11 @@ impl<'a> BlockLowerContext<'a> {
                 extension: MachineLoadExtension::None,
             },
         });
-        self.emit_v128_to_raw_reg(raw, src);
         self.emit_machine_inst(MachineInst {
-            kind: MachineInstKind::Store {
-                ty: MachineStorageType::GpWord,
+            kind: MachineInstKind::SimdStore {
+                opcode: OpcodeFD::V128_STORE as u32,
                 addr: MachineAddr { base, offset: 0 },
-                width: self.gp_word_mem_width(),
-                src: MachineValue::Reg(raw),
+                src: MachineValue::Reg(src),
             },
         });
         Ok(())

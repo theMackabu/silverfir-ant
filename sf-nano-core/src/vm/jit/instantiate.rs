@@ -38,7 +38,7 @@ use crate::vm::jit::expr_eval::eval_const_expr;
 use crate::vm::jit::instance::JitInstance;
 use crate::vm::jit::runtime;
 use crate::vm::jit::value_encoding::{
-    absolutize, retag_for_container, try_raw_to_value_in_store, value_to_container_raw_in_store,
+    absolutize, global_value, retag_for_container, set_global_value,
 };
 use crate::vm::link::{InstanceId, InstanceLease, InstanceToken, LinkRegistry};
 use crate::vm::tag::TagIdentity;
@@ -86,6 +86,18 @@ impl Value {
             ValueType::V128 => panic!("v128 cannot be decoded from a scalar raw value"),
             _ => Value::Unknown,
         }
+    }
+}
+
+impl GlobalInst {
+    fn from_value(value: &Value, mutable: bool, value_type: ValueType) -> Self {
+        #[cfg(sf_has_simd)]
+        if let Value::V128(value) = value {
+            let mut global = GlobalInst::new_raw(0, mutable, value_type);
+            global.set_vector(*value);
+            return global;
+        }
+        GlobalInst::new_raw(value.to_raw(), mutable, value_type)
     }
 }
 
@@ -677,21 +689,12 @@ impl JitInstanceLease {
 
         let mut globals: collections::Vec<GlobalInst> =
             collections::Vec::with_capacity(mod_globals.len());
-        #[cfg(sf_has_simd)]
-        let simd_registry = registry.simd_registry_shared();
         for global in &mod_globals {
             match global.def() {
                 GlobalDef::Local(_spec) => {
                     let initial = Value::default_for_type(global.value_type());
-                    #[cfg(sf_has_simd)]
-                    let raw = match initial {
-                        Value::V128(value) => simd_registry.intern(value),
-                        _ => initial.to_raw(),
-                    };
-                    #[cfg(not(sf_has_simd))]
-                    let raw = initial.to_raw();
-                    globals.push(GlobalInst::new_raw(
-                        raw,
+                    globals.push(GlobalInst::from_value(
+                        &initial,
                         global.mutable(),
                         global.value_type(),
                     ));
@@ -733,14 +736,11 @@ impl JitInstanceLease {
                                         )
                                         .into());
                                     }
-                                    #[cfg(sf_has_simd)]
-                                    let raw = match val {
-                                        Value::V128(value) => simd_registry.intern(value),
-                                        _ => val.to_raw(),
-                                    };
-                                    #[cfg(not(sf_has_simd))]
-                                    let raw = val.to_raw();
-                                    globals.push(GlobalInst::new_raw(raw, *mutable, *value_type));
+                                    globals.push(GlobalInst::from_value(
+                                        &val,
+                                        *mutable,
+                                        *value_type,
+                                    ));
                                 }
                                 ImportedGlobal::State(state) => {
                                     let actual_type = state.global.value_type;
@@ -915,13 +915,8 @@ impl JitInstanceLease {
                     if !store.module().global_needs_funcref_retag(global_idx) {
                         continue;
                     }
-                    let (raw, value_type) = {
-                        let global = store.global(global_idx);
-                        (global.raw(), global.value_type)
-                    };
-                    let value = try_raw_to_value_in_store(raw, value_type, store)?;
-                    let raw = value_to_container_raw_in_store(value, true, store);
-                    store.global_mut(global_idx).set_raw(raw);
+                    let value = global_value(store.global(global_idx), store)?;
+                    set_global_value(store, global_idx, value, true);
                 }
 
                 crate::vm::jit::build::ensure_module_compiled(store)?;
@@ -930,8 +925,7 @@ impl JitInstanceLease {
                     if let GlobalDef::Local(spec) = global.def() {
                         let value = eval_const_expr(spec.init_expr(), store)?;
                         let reachable = store.module().global_is_reachable(i);
-                        let raw = value_to_container_raw_in_store(value, reachable, store);
-                        store.global_mut(i).set_raw(raw);
+                        set_global_value(store, i, value, reachable);
                     }
                 }
 
@@ -1228,10 +1222,7 @@ impl JitInstanceLease {
             .exports()
             .iter()
             .find(|(n, k, _)| matches!(k, ExportKind::Global) && n == name)
-            .map(|(_, _, idx)| {
-                let global = store.global(*idx);
-                try_raw_to_value_in_store(global.raw(), global.value_type, store)
-            })
+            .map(|(_, _, idx)| global_value(store.global(*idx), store))
             .transpose()?)
     }
 

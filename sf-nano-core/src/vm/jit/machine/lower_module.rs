@@ -1035,12 +1035,6 @@ struct LoweredOperands<'a, 'b> {
 }
 
 impl Operands for LoweredOperands<'_, '_> {
-    fn last(&self) -> Option<ValueType> {
-        let value = self.args.iter().last()?.as_value()?;
-        let types = &self.lower.program().value_types;
-        types.get(value.0 as usize).copied()
-    }
-
     fn address_stays(&self) -> bool {
         self.args
             .get(0)

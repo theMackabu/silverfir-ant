@@ -74,10 +74,15 @@ impl Import {
         }
     }
 
+    /// The type, mutability and raw value of a global. `None` for a vector,
+    /// which does not fit in 64 bits.
     pub fn host_global_get(&self) -> Option<(ValueType, bool, u64)> {
         let ImportValue::Global(ImportedGlobal::State(g), mutable) = &self.value else {
             return None;
         };
+        if g.global.value_type == ValueType::V128 {
+            return None;
+        }
         Some((g.global.value_type, *mutable, g.global.raw()))
     }
 
@@ -85,7 +90,7 @@ impl Import {
         let ImportValue::Global(ImportedGlobal::State(g), true) = &self.value else {
             return false;
         };
-        if g.global.value_type != ty {
+        if g.global.value_type != ty || ty == ValueType::V128 {
             return false;
         }
         g.global.clone().set_raw(raw);
@@ -195,4 +200,21 @@ impl RefValue {
 /// a memory's base and length can skip re-reading them while it is unchanged.
 pub fn view_epoch() -> usize {
     crate::vm::entities::view_epoch()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_access_to_a_global_leaves_out_vectors() {
+        // Safety: neither global holds a reference.
+        let [scalar, vector] =
+            [ValueType::I64, ValueType::V128].map(|ty| unsafe { Import::host_global(ty, true, 7) });
+        assert_eq!(scalar.host_global_get(), Some((ValueType::I64, true, 7)));
+        assert!(unsafe { scalar.host_global_set(ValueType::I64, 8) });
+        assert_eq!(scalar.host_global_get(), Some((ValueType::I64, true, 8)));
+        assert_eq!(vector.host_global_get(), None);
+        assert!(!unsafe { vector.host_global_set(ValueType::V128, 8) });
+    }
 }
