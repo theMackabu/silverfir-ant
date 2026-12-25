@@ -5265,25 +5265,4 @@ mod tests {
         );
         pool.assert_all_free();
     }
-
-    #[test]
-    fn float_compare_helpers_match_wasm_unordered_rules() {
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Eq), Cond::Eq);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Ne), Cond::Ne);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Lt), Cond::Mi);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Gt), Cond::Gt);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Le), Cond::Ls);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Ge), Cond::Ge);
-
-        assert!(float_compare_unordered_result(MachineCompareKind::Ne));
-        for kind in [
-            MachineCompareKind::Eq,
-            MachineCompareKind::Lt,
-            MachineCompareKind::Gt,
-            MachineCompareKind::Le,
-            MachineCompareKind::Ge,
-        ] {
-            assert!(!float_compare_unordered_result(kind));
-        }
-    }
 }

@@ -1,5 +1,5 @@
 //! Scalar shifts preserve modulo-width counts and still-live input values.
-use sf_nano_core::{Config, Engine, Instance, Value};
+use sf_nano_core::{Config, Engine, Instance, Tier, Value};
 
 #[test]
 fn shifts_and_rotates_match_scalar_widths_with_live_inputs() {
@@ -108,6 +108,57 @@ fn shifts_and_rotates_match_scalar_widths_with_live_inputs() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Shifts by a constant, where 0 and multiples of the width change nothing.
+#[test]
+fn constant_shift_counts_wrap_at_the_width() {
+    let mut functions = String::new();
+    let mut expected = Vec::new();
+    const X: i64 = 0x8123_4567_89ab_cdef_u64 as i64;
+    for count in [0, 1, 31, 32, 33, 63, 64, 65] {
+        for op in ["shl", "shr_s", "shr_u", "rotl", "rotr"] {
+            let (x, n) = (X as i32, count as u32);
+            let narrow = match op {
+                "shl" => x.wrapping_shl(n),
+                "shr_s" => x.wrapping_shr(n),
+                "shr_u" => (x as u32).wrapping_shr(n) as i32,
+                "rotl" => x.rotate_left(n % 32),
+                _ => x.rotate_right(n % 32),
+            };
+            let wide = match op {
+                "shl" => X.wrapping_shl(n),
+                "shr_s" => X.wrapping_shr(n),
+                "shr_u" => (X as u64).wrapping_shr(n) as i64,
+                "rotl" => X.rotate_left(n % 64),
+                _ => X.rotate_right(n % 64),
+            };
+            for (ty, x, result) in [
+                ("i32", Value::I32(x), Value::I32(narrow)),
+                ("i64", Value::I64(X), Value::I64(wide)),
+            ] {
+                let name = format!("{ty}.{op} {count}");
+                functions += &format!(
+                    "(func (export \"{name}\") (param {ty}) (result {ty})
+                        ({ty}.{op} (local.get 0) ({ty}.const {count})))\n"
+                );
+                expected.push((name, x, result));
+            }
+        }
+    }
+    let wasm = wat::parse_str(format!("(module {functions})")).unwrap();
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+        for (name, x, result) in &expected {
+            let actual = instance.invoke(name, core::slice::from_ref(x)).unwrap();
+            assert_eq!(
+                actual.as_slice(),
+                core::slice::from_ref(result),
+                "{tier:?} {name}"
+            );
         }
     }
 }
