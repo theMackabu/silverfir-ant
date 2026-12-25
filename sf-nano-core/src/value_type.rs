@@ -558,7 +558,7 @@ impl ValueType {
     pub fn ensure_enabled_in_build(&self) -> Result<(), WasmError> {
         #[cfg(not(sf_has_simd))]
         if matches!(self, ValueType::V128) {
-            return Err(WasmError::invalid("SIMD is not supported on this CPU"));
+            return Err(WasmError::invalid("SIMD is not supported in this build"));
         }
         Ok(())
     }

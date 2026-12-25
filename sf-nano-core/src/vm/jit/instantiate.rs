@@ -1877,7 +1877,7 @@ mod tests {
         #[cfg(not(sf_has_simd))]
         assert_eq!(
             module.expect_err("unsupported SIMD types must be rejected"),
-            crate::WasmError::invalid("SIMD is not supported on this CPU")
+            crate::WasmError::invalid("SIMD is not supported in this build")
         );
 
         #[cfg(sf_has_simd)]

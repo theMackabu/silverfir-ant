@@ -145,7 +145,9 @@ interface is not part of this crate's embedding API.
 Both engines have backends for x86_64, ARM64, RV64, RV32, ARMv7-A and Thumb-2.
 The interpreter does not execute SIMD or GC instructions. JIT SIMD is available
 on ARM64 with NEON and on x86_64 with SSSE3 and SSE4.1; the remaining backends
-reject SIMD modules. On x86_64, the JIT checks CPU support at runtime.
+reject SIMD modules. On x86_64, the JIT checks CPU support at runtime. A build
+without the JIT refuses SIMD modules in `Module::new`, so an embedder can ask
+before it instantiates; GC modules fail when they are instantiated.
 
 For the supported Wasm feature groups, see [the compatibility table][targets].
 The host exception limitation described above applies even where the guest

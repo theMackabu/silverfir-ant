@@ -50,7 +50,7 @@
 //   (derived)      → sf_has_guard_pages  (guard-pages + jit + native 64-bit backend + supported OS)
 //   (derived)      → sf_has_debug_regions (set when any consumer of DebugRegion is compiled
 //                                          in: sf_ir_dump or sf_jitdump)
-//   (derived)      → sf_has_simd         (arm64 with NEON, x64 with SSE4.1+SSSE3)
+//   (derived)      → sf_has_simd         (jit + arm64 with NEON or x64 with SSE4.1+SSSE3)
 //   (derived)      → sf_has_apple_arm64_interp_supers
 //                                        (Apple arm64 build-time interpreter superhandlers,
 //                                         disabled by the exact interp-count diagnostic)
@@ -429,6 +429,11 @@ fn emit_subsystem_cfgs() {
 }
 
 fn emit_simd_cfg() {
+    // Only the JIT has SIMD. A build without it refuses such modules when they
+    // are parsed, as on a target without SIMD, not when they are instantiated.
+    if env::var_os("CARGO_FEATURE_JIT").is_none() {
+        return;
+    }
     match target_backend() {
         Some(TargetBackend::Arm64) => {
             require_target_feature("neon", "arm64 SIMD support requires NEON");

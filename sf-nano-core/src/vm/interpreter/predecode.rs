@@ -6183,12 +6183,14 @@ mod tests {
         // SIMD is excluded by design: a v128 lane is a representation change,
         // not more handlers. The point is that it fails predecode with a
         // message naming the family rather than desyncing or trapping later.
+        // Without the JIT, parsing refuses it already.
         let bin: StdVec<u8> =
             wat::parse_str(r#"(module (func (result v128) v128.const i32x4 0 0 0 0))"#)
                 .expect("wat");
-        let module = Module::new("t", &bin).expect("module");
         let function_handles = [RefValue::new(0)];
-        match predecode_function(&module, &[], &function_handles, &[], 0) {
+        let predecoded = Module::new("t", &bin)
+            .and_then(|module| predecode_function(&module, &[], &function_handles, &[], 0));
+        match predecoded {
             Ok(_) => panic!("SIMD must be refused"),
             Err(err) => assert!(
                 std::format!("{err:?}").contains("SIMD"),
