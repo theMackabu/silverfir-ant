@@ -18,7 +18,7 @@ use crate::error::WasmError;
 use crate::vm::entities::Caller;
 use crate::Value;
 
-use super::{FdEntry, WasiCtx};
+use super::{FdEntry, HostDir, WasiCtx};
 
 // ---------------------------------------------------------------------------
 // WASI errno constants
@@ -27,20 +27,21 @@ use super::{FdEntry, WasiCtx};
 const ERRNO_ACCES: i32 = 2;
 const ERRNO_SUCCESS: i32 = 0;
 const ERRNO_BADF: i32 = 8;
+const ERRNO_BUSY: i32 = 10;
 const ERRNO_EXIST: i32 = 20;
 const ERRNO_ILSEQ: i32 = 25;
 const ERRNO_INVAL: i32 = 28;
 const ERRNO_IO: i32 = 29;
 const ERRNO_ISDIR: i32 = 31;
-const ERRNO_LOOP: i32 = 32;
+pub(super) const ERRNO_LOOP: i32 = 32;
 const ERRNO_NAMETOOLONG: i32 = 37;
-const ERRNO_NOENT: i32 = 44;
+pub(super) const ERRNO_NOENT: i32 = 44;
 const ERRNO_NOTDIR: i32 = 54;
 const ERRNO_NOTEMPTY: i32 = 55;
 const ERRNO_NOTSOCK: i32 = 57;
 const ERRNO_PERM: i32 = 63;
 const ERRNO_SPIPE: i32 = 70;
-const ERRNO_NOTCAPABLE: i32 = 76;
+pub(super) const ERRNO_NOTCAPABLE: i32 = 76;
 
 // Flags of the two set_times calls: a value given, or the present time.
 const SET_ATIM: u32 = 1 << 0;
@@ -230,42 +231,7 @@ fn get_mem<'a>(caller: &'a mut Caller) -> Result<&'a mut [u8], WasmError> {
 // Path resolution helper
 // ---------------------------------------------------------------------------
 
-/// Resolve a relative guest path under a base host directory.
-/// Rejects absolute paths and `..` components that escape the base.
-fn resolve_under_base(base: &Path, rel: &str) -> Result<PathBuf, i32> {
-    let is_abs = {
-        let p = Path::new(rel);
-        if p.is_absolute() {
-            true
-        } else {
-            rel.starts_with('/') || rel.starts_with('\\')
-        }
-    };
-    if is_abs {
-        return Err(ERRNO_NOTCAPABLE);
-    }
-    let mut parts = collections::Vec::new();
-    for comp in rel.split(['/', '\\']) {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if parts.is_empty() {
-                return Err(ERRNO_NOTCAPABLE);
-            }
-            parts.pop();
-        } else {
-            parts.push(comp);
-        }
-    }
-    let mut out = PathBuf::from(base);
-    for c in parts {
-        out.push(c);
-    }
-    Ok(out)
-}
-
-fn path_error_to_errno(e: &std::io::Error) -> i32 {
+pub(super) fn path_error_to_errno(e: &std::io::Error) -> i32 {
     use std::io::ErrorKind as K;
 
     match e.kind() {
@@ -425,10 +391,10 @@ fn preopen_index_for_fd(ctx: &super::WasiCtx, fd: i32) -> Option<usize> {
 }
 
 #[derive(Clone, Copy)]
-struct HostPathKind {
+pub(super) struct HostPathKind {
     is_file: bool,
     is_dir: bool,
-    is_symlink: bool,
+    pub(super) is_symlink: bool,
 }
 
 impl HostPathKind {
@@ -586,18 +552,10 @@ mod rv32_linux_stat {
         Ok(stat_from_statx(unsafe { statx_buf.assume_init() }))
     }
 
-    pub(super) fn path(
-        host_path: &std::path::Path,
-        follow_symlink: bool,
-    ) -> Result<super::HostStat, std::io::Error> {
+    pub(super) fn path(host_path: &std::path::Path) -> Result<super::HostStat, std::io::Error> {
         let c_path = CString::new(host_path.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let flags = AT_NO_AUTOMOUNT
-            | if follow_symlink {
-                0
-            } else {
-                AT_SYMLINK_NOFOLLOW
-            };
+        let flags = AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW;
         statx_raw(AT_FDCWD, c_path.as_ptr(), flags)
     }
 
@@ -612,8 +570,8 @@ mod rv32_linux_stat {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "riscv32"))]
-fn stat_path_metadata(host_path: &Path, follow_symlink: bool) -> Result<HostStat, std::io::Error> {
-    rv32_linux_stat::path(host_path, follow_symlink)
+fn stat_path_metadata(host_path: &Path) -> Result<HostStat, std::io::Error> {
+    rv32_linux_stat::path(host_path)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "riscv32"))]
@@ -622,12 +580,8 @@ fn stat_file_metadata(file: &std::fs::File, _host_path: &Path) -> Result<HostSta
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "riscv32")))]
-fn stat_path_metadata(host_path: &Path, follow_symlink: bool) -> Result<HostStat, std::io::Error> {
-    let meta = if follow_symlink {
-        std::fs::metadata(host_path)?
-    } else {
-        std::fs::symlink_metadata(host_path)?
-    };
+fn stat_path_metadata(host_path: &Path) -> Result<HostStat, std::io::Error> {
+    let meta = std::fs::symlink_metadata(host_path)?;
     Ok(host_stat_from_metadata(&meta, host_path))
 }
 
@@ -637,8 +591,8 @@ fn stat_file_metadata(file: &std::fs::File, host_path: &Path) -> Result<HostStat
     Ok(host_stat_from_metadata(&meta, host_path))
 }
 
-fn stat_path_kind(host_path: &Path, follow_symlink: bool) -> Result<HostPathKind, std::io::Error> {
-    Ok(stat_path_metadata(host_path, follow_symlink)?.kind)
+pub(super) fn stat_path_kind(host_path: &Path) -> Result<HostPathKind, std::io::Error> {
+    Ok(stat_path_metadata(host_path)?.kind)
 }
 
 #[cfg(windows)]
@@ -816,7 +770,7 @@ fn derive_ino_from_meta(meta: &std::fs::Metadata, _host_path: &Path) -> u64 {
 }
 
 fn derive_ino_for_path(host_path: &Path) -> u64 {
-    match stat_path_metadata(host_path, false) {
+    match stat_path_metadata(host_path) {
         Ok(stat) => stat.ino,
         Err(_) => {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -835,21 +789,21 @@ fn derive_ino_for_path(host_path: &Path) -> u64 {
 // ---------------------------------------------------------------------------
 
 impl WasiCtx {
-    fn dir_fd_state(&self, fd: i32) -> Result<(PathBuf, u64, u64), i32> {
+    fn dir_fd_state(&self, fd: i32) -> Result<(HostDir, u64, u64), i32> {
         self.with_ctx(|ctx| {
             if let Some(idx) = preopen_index_for_fd(ctx, fd) {
                 return Ok((
-                    ctx.preopens[idx].host_path.clone(),
+                    ctx.preopens[idx].dir.clone(),
                     RIGHTS_DIR_BASE,
                     RIGHTS_DIR_INHERITING,
                 ));
             }
             match ctx.fds.get(&fd) {
                 Some(FdEntry::Dir {
-                    host_path,
+                    dir,
                     rights_base,
                     rights_inh,
-                }) => Ok((host_path.clone(), *rights_base, *rights_inh)),
+                }) => Ok((dir.clone(), *rights_base, *rights_inh)),
                 Some(FdEntry::File { .. }) => Err(ERRNO_NOTDIR),
                 None => Err(ERRNO_BADF),
             }
@@ -1714,7 +1668,10 @@ impl WasiCtx {
         };
 
         let had_trailing_slash = path_str.ends_with('/') || path_str.ends_with('\\');
-        let host_path = match resolve_under_base(&base_host_path, &path_str) {
+        let follow = (dirflags & 1) != 0;
+        // A file that must be new is not created where a link leads.
+        let exclusive = (oflags & OFLAGS_CREAT) != 0 && (oflags & OFLAGS_EXCL) != 0;
+        let host_path = match base_host_path.resolve(&path_str, follow && !exclusive) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -1735,63 +1692,36 @@ impl WasiCtx {
             return Ok(());
         }
 
-        let nofollow_kind = match stat_path_kind(&host_path, false) {
-            Ok(kind) => {
-                if kind.is_symlink && (dirflags & 1) == 0 {
-                    results[0] = Value::I32(if (oflags & OFLAGS_DIRECTORY) != 0 {
-                        ERRNO_NOTDIR
-                    } else {
-                        ERRNO_LOOP
-                    });
-                    return Ok(());
-                }
-                Some(kind)
-            }
-            Err(_) => None,
-        };
-
-        if had_trailing_slash {
-            match nofollow_kind {
-                Some(kind) => {
-                    if kind.is_file {
-                        results[0] = Value::I32(ERRNO_NOTDIR);
-                        return Ok(());
-                    }
-                }
-                None => match stat_path_kind(&host_path, false) {
-                    Ok(kind) => {
-                        if kind.is_file {
-                            results[0] = Value::I32(ERRNO_NOTDIR);
-                            return Ok(());
-                        }
-                    }
-                    Err(e) => {
-                        results[0] = Value::I32(path_error_to_errno(&e));
-                        return Ok(());
-                    }
-                },
-            }
-        }
-
-        let follow_kind = match stat_path_kind(&host_path, true) {
+        let kind = match stat_path_kind(&host_path) {
             Ok(kind) => Some(kind),
             Err(e) => {
-                if (oflags & OFLAGS_DIRECTORY) != 0 {
+                if had_trailing_slash || (oflags & OFLAGS_DIRECTORY) != 0 {
                     results[0] = Value::I32(path_error_to_errno(&e));
                     return Ok(());
                 }
                 None
             }
         };
-
-        if (oflags & OFLAGS_DIRECTORY) != 0 {
-            if !follow_kind.is_some_and(|kind| kind.is_dir) {
-                results[0] = Value::I32(ERRNO_NOTDIR);
-                return Ok(());
-            }
+        if kind.is_some_and(|kind| kind.is_symlink) {
+            results[0] = Value::I32(if follow {
+                ERRNO_EXIST
+            } else if (oflags & OFLAGS_DIRECTORY) != 0 {
+                ERRNO_NOTDIR
+            } else {
+                ERRNO_LOOP
+            });
+            return Ok(());
+        }
+        if had_trailing_slash && kind.is_some_and(|kind| kind.is_file) {
+            results[0] = Value::I32(ERRNO_NOTDIR);
+            return Ok(());
+        }
+        if (oflags & OFLAGS_DIRECTORY) != 0 && !kind.is_some_and(|kind| kind.is_dir) {
+            results[0] = Value::I32(ERRNO_NOTDIR);
+            return Ok(());
         }
 
-        if follow_kind.is_some_and(|kind| kind.is_dir) {
+        if kind.is_some_and(|kind| kind.is_dir) {
             let has_read = (rights_base & RIGHT_FD_READ) != 0;
             let has_write = (rights_base & RIGHT_FD_WRITE) != 0;
             if has_read && has_write {
@@ -1806,7 +1736,7 @@ impl WasiCtx {
             let dir_rights = rights_base & allowed_dir_base;
             let new_fd = self.with_ctx_mut(|ctx| {
                 ctx.alloc_fd(FdEntry::Dir {
-                    host_path: host_path.clone(),
+                    dir: HostDir::open(host_path),
                     rights_base: dir_rights,
                     rights_inh,
                 })
@@ -1816,8 +1746,8 @@ impl WasiCtx {
             return Ok(());
         }
 
-        if follow_kind.is_some_and(|kind| kind.is_file) {
-            if (oflags & OFLAGS_CREAT) != 0 && (oflags & OFLAGS_EXCL) != 0 {
+        if kind.is_some_and(|kind| kind.is_file) {
+            if exclusive {
                 results[0] = Value::I32(ERRNO_EXIST);
                 return Ok(());
             }
@@ -2048,7 +1978,7 @@ impl WasiCtx {
                 None
             } else if let Some(idx) = preopen_index_for_fd(ctx, from) {
                 Some(FdEntry::Dir {
-                    host_path: ctx.preopens[idx].host_path.clone(),
+                    dir: ctx.preopens[idx].dir.clone(),
                     rights_base: RIGHTS_DIR_BASE,
                     rights_inh: RIGHTS_DIR_INHERITING,
                 })
@@ -2108,10 +2038,10 @@ impl WasiCtx {
 
         let target = self.with_ctx(|ctx| {
             if let Some(idx) = preopen_index_for_fd(ctx, fd) {
-                return Ok(StatTarget::Path(ctx.preopens[idx].host_path.clone()));
+                return Ok(StatTarget::Path(ctx.preopens[idx].dir.path()?.into()));
             }
             match ctx.fds.get(&fd) {
-                Some(FdEntry::Dir { host_path, .. }) => Ok(StatTarget::Path(host_path.clone())),
+                Some(FdEntry::Dir { dir, .. }) => Ok(StatTarget::Path(dir.path()?.into())),
                 Some(FdEntry::File {
                     file, host_path, ..
                 }) => match stat_file_metadata(file, host_path) {
@@ -2123,7 +2053,7 @@ impl WasiCtx {
         });
 
         match target {
-            Ok(StatTarget::Path(host_path)) => match stat_path_metadata(&host_path, true) {
+            Ok(StatTarget::Path(host_path)) => match stat_path_metadata(&host_path) {
                 Ok(stat) => {
                     write_host_filestat(mem, buf_ptr, stat)?;
                     results[0] = Value::I32(ERRNO_SUCCESS);
@@ -2291,8 +2221,11 @@ impl WasiCtx {
         let mem = get_mem(caller)?;
         write_u32_le(mem, used_ptr, 0)?;
 
-        let host_dir = match self.dir_fd_state(fd) {
-            Ok((host, _, _)) => host,
+        let host_dir = match self
+            .dir_fd_state(fd)
+            .and_then(|(dir, _, _)| dir.path().map(Path::to_path_buf))
+        {
+            Ok(path) => path,
             Err(errno) => {
                 results[0] = Value::I32(errno);
                 return Ok(());
@@ -2697,7 +2630,7 @@ impl WasiCtx {
                 return Ok(());
             }
         };
-        let host_path = match resolve_under_base(&base_host, &rel) {
+        let host_path = match base_host.resolve_entry(&rel, ERRNO_EXIST) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -2737,7 +2670,7 @@ impl WasiCtx {
                 return Ok(());
             }
         };
-        let host_path = match resolve_under_base(&base_host, &rel) {
+        let host_path = match base_host.resolve(&rel, (flags & 1) != 0) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -2745,7 +2678,7 @@ impl WasiCtx {
             }
         };
 
-        let stat = match stat_path_metadata(&host_path, (flags & 1) != 0) {
+        let stat = match stat_path_metadata(&host_path) {
             Ok(stat) => stat,
             Err(e) => {
                 results[0] = Value::I32(path_error_to_errno(&e));
@@ -2797,25 +2730,20 @@ impl WasiCtx {
                 return Ok(());
             }
         };
-        let host_path = match resolve_under_base(&base_host, &rel) {
+        let host_path = match base_host.resolve(&rel, (flags & 1) != 0) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
                 return Ok(());
             }
         };
-        if let Err(e) = stat_path_metadata(&host_path, false) {
+        if let Err(e) = stat_path_metadata(&host_path) {
             results[0] = Value::I32(path_error_to_errno(&e));
             return Ok(());
         }
 
         let times = requested_times(fst_flags, atim, mtim);
-        let result = if (flags & 1) != 0 {
-            std::fs::set_times(&host_path, times)
-        } else {
-            std::fs::set_times_nofollow(&host_path, times)
-        };
-        results[0] = Value::I32(if result.is_ok() {
+        results[0] = Value::I32(if std::fs::set_times_nofollow(&host_path, times).is_ok() {
             ERRNO_SUCCESS
         } else {
             ERRNO_IO
@@ -2853,7 +2781,7 @@ impl WasiCtx {
             }
         };
         let rel_trimmed = rel.trim_end_matches(['/', '\\']).to_string();
-        let host = match resolve_under_base(&base_host, &rel_trimmed) {
+        let host = match base_host.resolve(&rel_trimmed, false) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -2905,7 +2833,7 @@ impl WasiCtx {
         };
         let has_trailing_slash = rel.ends_with('/') || rel.ends_with('\\');
         let rel_trimmed = rel.trim_end_matches(['/', '\\']).to_string();
-        let host = match resolve_under_base(&base_host, &rel_trimmed) {
+        let host = match base_host.resolve_entry(&rel_trimmed, ERRNO_INVAL) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -2914,7 +2842,7 @@ impl WasiCtx {
         };
 
         if has_trailing_slash {
-            match stat_path_metadata(&host, false) {
+            match stat_path_metadata(&host) {
                 Ok(stat) => {
                     if stat.kind.is_file {
                         results[0] = Value::I32(if cfg!(windows) {
@@ -2966,7 +2894,7 @@ impl WasiCtx {
         };
         let has_trailing_slash = rel.ends_with('/') || rel.ends_with('\\');
         let rel_trimmed = rel.trim_end_matches(['/', '\\']).to_string();
-        let host = match resolve_under_base(&base_host, &rel_trimmed) {
+        let host = match base_host.resolve_entry(&rel_trimmed, ERRNO_ISDIR) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -2975,7 +2903,7 @@ impl WasiCtx {
         };
 
         if has_trailing_slash {
-            match stat_path_metadata(&host, false) {
+            match stat_path_metadata(&host) {
                 Ok(stat) => {
                     results[0] = Value::I32(if stat.kind.is_dir {
                         ERRNO_ISDIR
@@ -2991,7 +2919,7 @@ impl WasiCtx {
             }
         }
 
-        if let Ok(stat) = stat_path_metadata(&host, false) {
+        if let Ok(stat) = stat_path_metadata(&host) {
             if stat.kind.is_symlink {
                 results[0] = Value::I32(match std::fs::remove_file(&host) {
                     Ok(()) => ERRNO_SUCCESS,
@@ -3061,14 +2989,14 @@ impl WasiCtx {
                 return Ok(());
             }
         };
-        let old_host = match resolve_under_base(&base_old, &old_rel) {
+        let old_host = match base_old.resolve_entry(&old_rel, ERRNO_BUSY) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
                 return Ok(());
             }
         };
-        let new_host = match resolve_under_base(&base_new, &new_rel) {
+        let new_host = match base_new.resolve_entry(&new_rel, ERRNO_BUSY) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -3076,10 +3004,9 @@ impl WasiCtx {
             }
         };
 
-        if let (Ok(old_stat), Ok(new_stat)) = (
-            stat_path_metadata(&old_host, false),
-            stat_path_metadata(&new_host, false),
-        ) {
+        if let (Ok(old_stat), Ok(new_stat)) =
+            (stat_path_metadata(&old_host), stat_path_metadata(&new_host))
+        {
             if old_stat.kind.is_dir && new_stat.kind.is_file {
                 results[0] = Value::I32(ERRNO_NOTDIR);
                 return Ok(());
@@ -3149,14 +3076,14 @@ impl WasiCtx {
             results[0] = Value::I32(ERRNO_NOENT);
             return Ok(());
         }
-        let old_host = match resolve_under_base(&base_old, &old_rel) {
+        let old_host = match base_old.resolve(&old_rel, false) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
                 return Ok(());
             }
         };
-        let new_host = match resolve_under_base(&base_new, &new_rel) {
+        let new_host = match base_new.resolve_entry(&new_rel, ERRNO_EXIST) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -3164,7 +3091,7 @@ impl WasiCtx {
             }
         };
 
-        if stat_path_metadata(&old_host, false)
+        if stat_path_metadata(&old_host)
             .map(|stat| stat.kind.is_dir)
             .unwrap_or(false)
         {
@@ -3223,14 +3150,14 @@ impl WasiCtx {
             #[cfg(not(windows))]
             {
                 let trimmed = new_rel.trim_end_matches(['/', '\\']);
-                let candidate = match resolve_under_base(&base, trimmed) {
+                let candidate = match base.resolve(trimmed, false) {
                     Ok(p) => p,
                     Err(_) => {
                         results[0] = Value::I32(ERRNO_NOENT);
                         return Ok(());
                     }
                 };
-                results[0] = Value::I32(match stat_path_metadata(&candidate, false) {
+                results[0] = Value::I32(match stat_path_metadata(&candidate) {
                     Ok(stat) => {
                         if stat.kind.is_dir {
                             ERRNO_EXIST
@@ -3255,7 +3182,7 @@ impl WasiCtx {
             return Ok(());
         }
 
-        let new_host = match resolve_under_base(&base, &new_rel) {
+        let new_host = match base.resolve_entry(&new_rel, ERRNO_EXIST) {
             Ok(p) => p,
             Err(errno) => {
                 results[0] = Value::I32(errno);
@@ -3270,9 +3197,9 @@ impl WasiCtx {
                 return Ok(());
             }
             let old_norm = PathBuf::from(old.replace('/', "\\"));
-            let is_dir = std::fs::symlink_metadata(Path::new(&base).join(&old_norm))
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
+            let is_dir = base
+                .resolve(&old, true)
+                .is_ok_and(|target| stat_path_kind(&target).is_ok_and(|kind| kind.is_dir));
             let res = if is_dir {
                 std::os::windows::fs::symlink_dir(&old_norm, &new_host)
             } else {
