@@ -150,9 +150,7 @@ impl<'a> Validator<'a> {
                 for expr in exprs {
                     let expr_type = expr.validate_in_context(self.module, &ctx)?;
                     if !expr_type.can_initialize(value_type, self.module.types()) {
-                        return Err(WasmError::invalid(
-                            "element init expression must return , got",
-                        ));
+                        return Err(WasmError::invalid("type mismatch"));
                     }
                 }
             }
@@ -176,9 +174,7 @@ impl<'a> Validator<'a> {
                     ValueType::I32
                 };
                 if offset_type != expected_type {
-                    return Err(WasmError::invalid(
-                        "element offset expression must return for",
-                    ));
+                    return Err(WasmError::invalid("type mismatch"));
                 }
                 if !init
                     .value_type()
@@ -218,7 +214,7 @@ impl<'a> Validator<'a> {
             if offset_type == expected_type {
                 Ok(())
             } else {
-                Err(WasmError::invalid("data offset expression must return for"))
+                Err(WasmError::invalid("type mismatch"))
             }
         })?;
 
@@ -270,7 +266,7 @@ impl<'a> Validator<'a> {
         for (_idx, func) in self.module.functions().iter().enumerate() {
             let ti = func.type_index() as usize;
             if ti >= type_count {
-                return Err(WasmError::invalid("Function : type index out of bounds ()"));
+                return Err(WasmError::invalid("unknown type"));
             }
         }
 
@@ -400,7 +396,7 @@ pub(super) fn validate_valtype_ref(vt: &ValueType, type_count: usize) -> Result<
     if let ValueType::Ref(rt) = vt {
         if let HeapType::Concrete(idx) = rt.heap_type {
             if (idx as usize) >= type_count {
-                return Err(WasmError::invalid("type index out of bounds ()"));
+                return Err(WasmError::invalid("unknown type"));
             }
         }
     }

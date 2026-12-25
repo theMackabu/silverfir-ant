@@ -13,6 +13,12 @@ use crate::{
 const MIN_BYTES_PER_THREAD: usize = 16 * 1024;
 const MAX_THREADS: usize = 16;
 
+/// Every thread parses the whole module. For a body that is cheap next to
+/// validating it, but imports and data only cost time and memory. So a thread
+/// has to validate this much more for each of them to be worth it.
+const BYTES_PER_IMPORT: usize = 4;
+const DATA_PER_BYTE: usize = 256;
+
 /// Whether several threads found every body valid. `false` also when one
 /// thread alone is the better choice, so it says nothing about the module:
 /// only validating in order tells which error comes first.
@@ -22,9 +28,14 @@ const MAX_THREADS: usize = 16;
 /// thread parses `bin` for itself.
 pub(super) fn all_bodies_valid(module: &Module, bin: &[u8]) -> bool {
     let count = module.functions().len();
-    let useful = (bin.len() / MIN_BYTES_PER_THREAD)
-        .min(count)
-        .min(MAX_THREADS);
+    let bodies = module.functions().iter().filter_map(|f| f.spec());
+    let (locals, body_bytes) = bodies.fold((0, 0), |(locals, bytes), spec| {
+        (locals + 1, bytes + spec.code().len())
+    });
+    let data_bytes: usize = module.data().iter().map(|data| data.get_init().len()).sum();
+    let bytes_per_thread =
+        MIN_BYTES_PER_THREAD + (count - locals) * BYTES_PER_IMPORT + data_bytes / DATA_PER_BYTE;
+    let useful = (body_bytes / bytes_per_thread).min(locals).min(MAX_THREADS);
     if cfg!(target_pointer_width = "32") || useful < 2 {
         return false;
     }
