@@ -256,3 +256,22 @@ fn fill_writes_values_that_are_not_i32() {
         [Value::I64(9)]
     );
 }
+
+#[test]
+fn constants_convert_nulls_and_hold_objects_of_a_subtype() {
+    let wasm = compile(
+        r#"(module (type $base (sub (struct (field i32))))
+        (type $more (sub $base (struct (field i32) (field i64)))) (type $list (array (ref null $base)))
+        (global $a anyref (any.convert_extern (ref.null noextern)))
+        (global $e externref (extern.convert_any (ref.null none)))
+        (global $l (ref $list) (array.new_fixed $list 2
+            (struct.new $more (i32.const 7) (i64.const 8)) (ref.null $more)))
+        (func (export "nulls") (result i32)
+            (i32.add (ref.is_null (global.get $a)) (ref.is_null (global.get $e))))
+        (func (export "field") (result i32)
+            (struct.get $base 0 (array.get $list (global.get $l) (i32.const 0)))))"#,
+    );
+    let mut instance = Instance::new(&engine(), &wasm, &[]).unwrap();
+    expect_values(instance.invoke("nulls", &[]).unwrap(), &[Value::I32(2)]);
+    expect_values(instance.invoke("field", &[]).unwrap(), &[Value::I32(7)]);
+}

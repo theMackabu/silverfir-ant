@@ -109,7 +109,9 @@ pub(crate) fn eval_const_expr(
                             pop_ref(&mut stack, "any.convert_extern expects externref")?;
                         if !matches!(
                             ref_type.heap_type,
-                            HeapType::Abstract(AbstractHeapType::Extern)
+                            HeapType::Abstract(
+                                AbstractHeapType::Extern | AbstractHeapType::NoExtern
+                            )
                         ) {
                             return Err(WasmError::invalid("any.convert_extern expects externref"));
                         }
@@ -127,16 +129,18 @@ pub(crate) fn eval_const_expr(
                     OpcodeFB::EXTERN_CONVERT_ANY => {
                         let (handle, ref_type) =
                             pop_ref(&mut stack, "extern.convert_any expects anyref")?;
-                        match ref_type.heap_type {
-                            HeapType::Abstract(AbstractHeapType::Any)
-                            | HeapType::Abstract(AbstractHeapType::Eq)
-                            | HeapType::Abstract(AbstractHeapType::I31)
-                            | HeapType::Abstract(AbstractHeapType::Struct)
-                            | HeapType::Abstract(AbstractHeapType::Array)
-                            | HeapType::Concrete(_) => {}
-                            _ => {
-                                return Err(WasmError::invalid("extern.convert_any expects anyref"))
-                            }
+                        if !matches!(
+                            ref_type.heap_type,
+                            HeapType::Abstract(
+                                AbstractHeapType::Any
+                                    | AbstractHeapType::Eq
+                                    | AbstractHeapType::I31
+                                    | AbstractHeapType::Struct
+                                    | AbstractHeapType::Array
+                                    | AbstractHeapType::None
+                            ) | HeapType::Concrete(_)
+                        ) {
+                            return Err(WasmError::invalid("extern.convert_any expects anyref"));
                         }
                         let handle = handle.to_extern().map_err(|_| {
                             WasmError::invalid("unsupported extern.convert_any in const expression")
