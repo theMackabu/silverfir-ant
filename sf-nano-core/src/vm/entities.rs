@@ -56,7 +56,7 @@ pub(crate) fn bump_view_epoch() {
     );
 }
 
-type DynSlotCallback = dyn Fn(&[u64], &mut [u64]) -> Result<(), WasmError>;
+type DynSlotFn = dyn Fn(&[u64], &mut [u64]) -> Result<(), WasmError>;
 
 /// Whether a value travels as one plain 64-bit slot at the embedding
 /// boundary: an `i32` or `f32` in the low 32 bits, an `i64` or `f64` whole.
@@ -90,10 +90,37 @@ pub(crate) fn slot_to_value(slot: u64, ty: ValueType) -> Option<Value> {
     })
 }
 
+/// A host function over plain slots, for a numeric-only signature.
+pub(crate) struct SlotCallback<F: ?Sized> {
+    results: collections::Vec<ValueType>,
+    pub(crate) call: F,
+}
+
+pub(crate) type DynSlotCallback = SlotCallback<DynSlotFn>;
+
+impl DynSlotCallback {
+    fn call_with_values(&self, params: &[Value], results: &mut [Value]) -> Result<(), WasmError> {
+        let mut input = crate::value::ValueBuffer::new(params.len(), 0u64);
+        for (slot, value) in input.iter_mut().zip(params.iter().copied()) {
+            *slot = value_to_slot(value)
+                .ok_or_else(|| WasmError::trap("slot callback received a non-numeric value"))?;
+        }
+        let mut output = crate::value::ValueBuffer::new(self.results.len(), 0u64);
+        (self.call)(&input, &mut output)?;
+        for ((result, slot), ty) in results.iter_mut().zip(output.iter()).zip(&self.results) {
+            *result = slot_to_value(*slot, *ty)
+                .ok_or_else(|| WasmError::trap("slot callback has a non-numeric result"))?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct HostCallback {
-    callback: Rc<DynHostCallback>,
-    slots: Option<Rc<DynSlotCallback>>,
+pub(crate) enum HostCallback {
+    Values(Rc<DynHostCallback>),
+    /// Engines that can pass frame slots directly call it without building
+    /// values; every other path reaches it through [`HostCallback::call`].
+    Slots(Rc<DynSlotCallback>),
 }
 
 impl HostCallback {
@@ -157,15 +184,9 @@ impl HostCallback {
     {
         let callback: AllocRc<DynHostCallback> = AllocRc::new(callback);
         let callback: Rc<DynHostCallback> = callback.into();
-        Self {
-            callback,
-            slots: None,
-        }
+        Self::Values(callback)
     }
 
-    /// A callback over plain slots for a numeric-only signature. Engines
-    /// that can pass frame slots directly call it without building values;
-    /// every other path reaches the same callback through the value form.
     pub(crate) fn from_slots<F>(
         callback: F,
         func_type: &crate::module::type_defs::FunctionType,
@@ -183,31 +204,11 @@ impl HostCallback {
                 "slot callbacks require a numeric-only signature",
             ));
         }
-        let slots: AllocRc<DynSlotCallback> = AllocRc::new(callback);
-        let slots: Rc<DynSlotCallback> = slots.into();
-        let result_types: collections::Vec<ValueType> = func_type.results().to_vec().into();
-        let by_value = Rc::clone(&slots);
-        let mut this = Self::new(move |_caller, params, results| {
-            let mut input = crate::value::ValueBuffer::new(params.len(), 0u64);
-            for (slot, value) in input.iter_mut().zip(params.iter().copied()) {
-                *slot = value_to_slot(value)
-                    .ok_or_else(|| WasmError::trap("slot callback received a non-numeric value"))?;
-            }
-            let mut output = crate::value::ValueBuffer::new(result_types.len(), 0u64);
-            by_value(&input, &mut output)?;
-            for ((result, slot), ty) in results.iter_mut().zip(output.iter()).zip(&result_types) {
-                *result = slot_to_value(*slot, *ty)
-                    .ok_or_else(|| WasmError::trap("slot callback has a non-numeric result"))?;
-            }
-            Ok(())
+        let slots: AllocRc<DynSlotCallback> = AllocRc::new(SlotCallback {
+            results: func_type.results().to_vec().into(),
+            call: callback,
         });
-        this.slots = Some(slots);
-        Ok(this)
-    }
-
-    #[inline]
-    pub(crate) fn slots(&self) -> Option<&Rc<DynSlotCallback>> {
-        self.slots.as_ref()
+        Ok(Self::Slots(slots.into()))
     }
 
     #[inline]
@@ -217,7 +218,10 @@ impl HostCallback {
         params: &[Value],
         results: &mut [Value],
     ) -> Result<(), WasmError> {
-        (self.callback)(caller, params, results)
+        match self {
+            Self::Values(callback) => callback(caller, params, results),
+            Self::Slots(slots) => slots.call_with_values(params, results),
+        }
     }
 }
 
@@ -428,7 +432,7 @@ pub(crate) struct MemInst {
 /// Enforce the engine's `wasm_memory_max_pages` against the memory's
 /// initial page count. Declared maximums are type-level growth ceilings;
 /// `memory.grow` applies the runtime cap when growth is requested.
-pub(crate) fn check_memory_quota(config: &Config, limits: &Limits) -> Result<(), WasmError> {
+fn check_memory_quota(config: &Config, limits: &Limits) -> Result<(), WasmError> {
     let initial_pages = limits.min();
     let configured = config.get_wasm_memory_max_pages() as usize;
     if initial_pages > configured {
@@ -450,13 +454,25 @@ impl MemInst {
     /// Allocate with guard-page backing (mmap + PROT_NONE guard region).
     #[cfg(sf_has_guard_pages)]
     pub(crate) fn new_guarded(config: &Config, limits: Limits) -> Result<Self, WasmError> {
+        let memory = Self::with_heap_bytes(config, limits, 0)?;
+        memory.backing.borrow_mut().guard = Some(GuardPageMemory::new(limits.min())?);
+        Ok(memory)
+    }
+
+    /// A memory with its first `bytes` zeroed on the heap: all of the declared
+    /// minimum, or none of it for a backing that is filled later.
+    pub(crate) fn with_heap_bytes(
+        config: &Config,
+        limits: Limits,
+        bytes: usize,
+    ) -> Result<Self, WasmError> {
         check_memory_quota(config, &limits)?;
-        let guard = GuardPageMemory::new(limits.min())?;
         Ok(MemInst {
             backing: Rc::new(RefCell::new(MemBacking {
-                data: collections::Vec::new(),
+                data: collections::vec![0u8; bytes],
                 host_callback_borrowed: Cell::new(false),
-                guard: Some(guard),
+                #[cfg(sf_has_guard_pages)]
+                guard: None,
             })),
             limits,
         })
@@ -502,17 +518,6 @@ impl MemInst {
             return g.base();
         }
         backing.data.as_ptr() as *mut u8
-    }
-
-    /// Base pointer and committed size, read under one borrow.
-    #[inline]
-    pub(crate) fn memory_span(&self) -> (*mut u8, usize) {
-        let backing = self.backing.borrow();
-        #[cfg(sf_has_guard_pages)]
-        if let Some(ref g) = backing.guard {
-            return (g.base(), g.len());
-        }
-        (backing.data.as_ptr() as *mut u8, backing.data.len())
     }
 
     /// Current committed size in bytes.

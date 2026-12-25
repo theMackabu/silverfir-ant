@@ -30,7 +30,7 @@ use crate::module::Module;
 use crate::utils::limits::{Limitable, Limits};
 use crate::value_type::{AbstractHeapType, HeapType, RefType, ValueType};
 use crate::vm::engine::Engine;
-use crate::vm::entities::{check_memory_quota, Caller, GlobalInst, MemBacking, MemInst, TableInst};
+use crate::vm::entities::{Caller, GlobalInst, MemInst, TableInst};
 use crate::vm::imports::{Import, ImportValue, ImportedFunction, ImportedGlobal};
 use crate::vm::link::{
     ref_type_matches, FuncEntry, InstanceBackref, InstanceId, InstanceLease, InstanceToken,
@@ -1307,17 +1307,8 @@ impl InterpInstance {
             let inst = match imported_memories.get(i).cloned().flatten() {
                 Some(shared) => shared,
                 None => {
-                    check_memory_quota(&config, limits)?;
                     let initial_bytes = limits.min() * crate::constants::WASM_PAGE_SIZE;
-                    MemInst {
-                        backing: Rc::new(RefCell::new(MemBacking {
-                            data: vec![0u8; initial_bytes],
-                            host_callback_borrowed: Cell::new(false),
-                            #[cfg(sf_has_guard_pages)]
-                            guard: None,
-                        })),
-                        limits: *limits,
-                    }
+                    MemInst::with_heap_bytes(&config, *limits, initial_bytes)?
                 }
             };
             memories.push(MemoryState {
@@ -2434,6 +2425,26 @@ impl InterpInstance {
     pub(crate) fn shared_memory_at(&self, idx: usize) -> Option<MemInst> {
         {
             self.memories.get(idx).map(|m| m.inst.clone())
+        }
+    }
+
+    /// Element segments need no visit: they are read from the module, and what
+    /// their expressions can name is a function or an immutable global.
+    pub(crate) fn visit_host_refs(&self, visit: &mut impl FnMut(usize)) {
+        for table in &self.tables {
+            match &table.entries {
+                TableEntries::Shared(table) => crate::host::visit_table(table, visit),
+                TableEntries::Private(entries) => {
+                    for &raw in entries {
+                        crate::host::visit_ref(machine_raw_to_ref(raw, SLOT_GP_UNIT_BYTES), visit);
+                    }
+                }
+            }
+        }
+        for (index, global) in self.module.globals().iter().enumerate() {
+            if let (true, Some(raw)) = (global.value_type().is_ref(), self.global_at(index)) {
+                crate::host::visit_ref(machine_raw_to_ref(raw, SLOT_GP_UNIT_BYTES), visit);
+            }
         }
     }
 

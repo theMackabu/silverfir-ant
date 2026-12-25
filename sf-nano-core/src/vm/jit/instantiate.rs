@@ -351,10 +351,10 @@ impl JitInstanceLease {
         engine: &Engine,
         module: Module,
         imports: &[Import],
+        code_cache_input: Option<alloc::vec::Vec<u8>>,
         registry: &LinkRegistry,
     ) -> Result<Self, InstanceInstantiationError> {
         let config = *engine.config();
-        let code_cache_input = module.take_code_cache();
         let mut exports = collections::Vec::new();
         for (i, f) in module.functions().iter().enumerate() {
             for name in f.export_names() {
@@ -602,7 +602,7 @@ impl JitInstanceLease {
                     }
                     #[cfg(not(sf_has_guard_pages))]
                     {
-                        memories.push(MemInst::new_unallocated(&config, mem.limits().clone())?);
+                        memories.push(MemInst::with_heap_bytes(&config, mem.limits().clone(), 0)?);
                     }
                 }
                 MemoryDef::Import {
@@ -662,7 +662,7 @@ impl JitInstanceLease {
                                 }
                                 #[cfg(not(sf_has_guard_pages))]
                                 {
-                                    MemInst::new_unallocated(&config, *import_limits)?
+                                    MemInst::with_heap_bytes(&config, *import_limits, 0)?
                                 }
                             };
                             memories.push(mem_inst);
@@ -1513,7 +1513,7 @@ mod tests {
             imports: &[Import],
         ) -> Result<Self, WasmError> {
             let registry = LinkRegistry::new();
-            Self::from_module_with_registry(engine, module, imports, &registry)
+            Self::from_module_with_registry(engine, module, imports, None, &registry)
                 .map_err(|error| error.into_parts().1)
         }
 

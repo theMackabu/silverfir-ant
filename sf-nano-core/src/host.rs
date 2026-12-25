@@ -26,12 +26,8 @@ impl Import {
         #[cfg(sf_has_guard_pages)]
         let mem = MemInst::new_guarded(&Config::new(), limits)?;
         #[cfg(not(sf_has_guard_pages))]
-        let mem = {
-            use crate::vm::jit::entities::MemInstJit;
-            let mem = MemInst::new_unallocated(&Config::new(), limits)?;
-            mem.ensure_allocated()?;
-            mem
-        };
+        let mem =
+            MemInst::with_heap_bytes(&Config::new(), limits, limits.min() * crate::WASM_PAGE_SIZE)?;
         Ok(Self::memory_with_state("", "", limits, Some(mem)))
     }
 

@@ -94,6 +94,21 @@ impl JitInstance {
         &self.module
     }
 
+    pub(crate) fn visit_host_refs(&self, visit: &mut impl FnMut(usize)) {
+        for table in &self.module.tables {
+            crate::host::visit_table(table, visit);
+        }
+        for global in &self.module.globals {
+            crate::host::visit_global(global, visit);
+        }
+        for segment in &self.module.elements {
+            for r in &segment.refs {
+                crate::host::visit_ref(*r, visit);
+            }
+        }
+        self.gc_heap().borrow().visit_host_refs(visit);
+    }
+
     #[inline]
     pub(crate) fn module_mut(&mut self) -> &mut ModuleInst {
         self.module_revision = self.module_revision.wrapping_add(1);
