@@ -44,7 +44,7 @@ pub(crate) fn visit_inst_uses(
         }
     }
     if inst.op == SsaOp::CALL {
-        visit_call_uses(&program.call_ops[usize::from(inst.meta)], visit);
+        visit_call_uses(&program.call_ops[inst.call_index()], visit);
     }
 }
 
@@ -271,6 +271,6 @@ mod tests {
         let none = SsaOperand::NONE;
         assert_eq!(uses(SsaOp::CELL_SET_SLOT, 7, [value(1), none]), [1]);
         assert!(uses(SsaOp::CELL_GET_SLOT, 7, [none, none]).is_empty());
-        assert_eq!(uses(SsaOp::CALL, 0, [none, none]), [9, 8]);
+        assert_eq!(uses(SsaOp::CALL, 0, [constant, none]), [9, 8]);
     }
 }

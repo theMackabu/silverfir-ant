@@ -171,15 +171,10 @@ impl ProgramBuilder {
         self.primitive_index = new_index;
     }
 
-    pub(super) fn push_call_op(&mut self, call: SsaCallOp) -> Result<u32, WasmError> {
-        if self.call_ops.len() > u16::MAX as usize {
-            return Err(WasmError::internal(
-                "SSA-IR call_ops overflow: function has more calls than fit in SsaInst.meta (u16)",
-            ));
-        }
+    pub(super) fn push_call_op(&mut self, call: SsaCallOp) -> u32 {
         let idx = self.call_ops.len() as u32;
         self.call_ops.push(call);
-        Ok(idx)
+        idx
     }
 }
 
@@ -1030,7 +1025,7 @@ fn lower_call_direct(
         args,
         results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
-    })?;
+    });
     match live_result {
         Some((value, ty)) => {
             state.ops.push(SsaInst::call_result(call_idx, value));
@@ -1086,7 +1081,7 @@ fn lower_call_indirect(
         args,
         results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
-    })?;
+    });
     let live_result = live_scalar_call_result(config, results, result_types, values);
     match live_result {
         Some((value, ty)) => {
@@ -1131,7 +1126,7 @@ fn lower_call_ref(
         args,
         results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
-    })?;
+    });
     let live_result = live_scalar_call_result(config, results, result_types, values);
     match live_result {
         Some((value, ty)) => {
@@ -1159,7 +1154,7 @@ fn lower_exception_op(
     values: &mut ValueAlloc,
     builder: &mut ProgramBuilder,
 ) -> Result<(), WasmError> {
-    let call_idx = builder.push_call_op(SsaCallOp::Exception(op))?;
+    let call_idx = builder.push_call_op(SsaCallOp::Exception(op));
     state.ops.push(match result {
         Some(value) => SsaInst::call_result(call_idx, value),
         None => SsaInst::call(call_idx),

@@ -197,7 +197,7 @@ impl BlockScan<'_> {
                 // The call boundary saves every dirty cell.
                 carried.fill(0);
                 set.fill(0);
-                if is_direct_local_ssa_call(self.program, self.is_local_func, inst.meta) {
+                if is_direct_local_ssa_call(self.program, self.is_local_func, inst.call_index()) {
                     for (word, preserved) in resident.iter_mut().zip(self.call_preserved) {
                         *word &= preserved;
                     }
@@ -234,8 +234,12 @@ impl BlockScan<'_> {
 /// (a lane kept assigned across the call so the post-call reload lands in the
 /// same lane), not value survival — measured worth 1.3k instructions on
 /// sqlite, so the two classifications diverge on purpose.
-fn is_direct_local_ssa_call(program: &SsaProgram, is_local_func: &[bool], call_index: u16) -> bool {
-    match program.call_ops.get(call_index as usize) {
+fn is_direct_local_ssa_call(
+    program: &SsaProgram,
+    is_local_func: &[bool],
+    call_index: usize,
+) -> bool {
+    match program.call_ops.get(call_index) {
         Some(SsaCallOp::CallDirect { callee, .. }) => is_local_func
             .get(*callee as usize)
             .copied()

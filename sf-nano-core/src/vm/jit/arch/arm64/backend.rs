@@ -98,11 +98,37 @@ const fn stack_pair_imm(offset_bytes: u32) -> i32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BranchFixupKind {
     B,
+    Short(ShortBranch),
+    /// `bl <label>` — branch with link, populates LR.
+    Bl,
+}
+
+/// A branch that depends on a condition, and reaches ±1 MiB instead of the
+/// ±128 MiB of the other ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShortBranch {
     BCond(enc::Cond),
     Cbz(Arm64Reg),
     Cbnz(Arm64Reg),
-    /// `bl <label>` — branch with link, populates LR.
-    Bl,
+}
+
+impl ShortBranch {
+    pub(super) fn encode(self, delta_words: i32) -> u32 {
+        match self {
+            Self::BCond(cond) => enc::b_cond(cond, delta_words),
+            Self::Cbz(reg) => enc::cbz_64(reg, delta_words),
+            Self::Cbnz(reg) => enc::cbnz_64(reg, delta_words),
+        }
+    }
+
+    /// The branch that is taken exactly when this one is not.
+    pub(super) fn invert(self) -> Self {
+        match self {
+            Self::BCond(cond) => Self::BCond(cond.invert()),
+            Self::Cbz(reg) => Self::Cbnz(reg),
+            Self::Cbnz(reg) => Self::Cbz(reg),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +187,10 @@ struct Arm64BodyAnalysis {
 pub(crate) struct Arm64Backend<'a> {
     pub core: CompilerCore<'a>,
     pub(super) fixups: collections::Vec<BranchFixup>,
+    /// Emit no branch or literal load that reaches only ±1 MiB.
+    pub(super) far_branches: bool,
+    /// A branch or literal load of the finished body does not reach its target.
+    out_of_reach: bool,
     pub(super) gp_scratch: ScratchPool<Arm64Reg, 2>,
     pub(super) fp_scratch: ScratchPool<Arm64FpReg, 2>,
     /// Lanes saved around the helper call being emitted.
@@ -754,6 +784,8 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
         Self {
             core,
             fixups: collections::Vec::new(),
+            far_branches: false,
+            out_of_reach: false,
             gp_scratch: abi::new_gp_scratch_pool(),
             fp_scratch: abi::new_fp_scratch_pool(),
             helper_saved_gp: collections::Vec::new(),
@@ -968,7 +1000,8 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
             self.core.direct_call_patches.push(patch);
         }
 
-        self.fp_literals.flush(&mut self.core.text)
+        self.out_of_reach |= !self.fp_literals.flush(&mut self.core.text);
+        Ok(())
     }
 
     fn lower_body_local_error_tail(&mut self) {
@@ -1220,10 +1253,8 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
         //   b.cond / cbz / cbnz imm19 signed → ±2^18 words = ±1 MiB bytes
         // The encoders mask the immediate silently (`& 0x...`), so we
         // must validate the delta here or out-of-range targets become
-        // wrong addresses at runtime. None of the current fixups should
-        // ever exceed these bounds (functions are far smaller than
-        // 1 MiB), but failing fast is the only safe option until a
-        // veneer/island pass is added.
+        // wrong addresses at runtime. A short branch that does not reach
+        // asks for another compilation, which emits none.
         const IMM19_WORD_MIN: isize = -(1 << 18);
         const IMM19_WORD_MAX: isize = (1 << 18) - 1;
         const IMM26_WORD_MIN: isize = -(1 << 25);
@@ -1242,29 +1273,13 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
                 ));
             }
             let delta_words = delta_bytes / 4;
-            let (_kind_name, in_range) = match fixup.kind {
-                BranchFixupKind::B => (
-                    "b",
-                    (IMM26_WORD_MIN..=IMM26_WORD_MAX).contains(&delta_words),
-                ),
-                BranchFixupKind::Bl => (
-                    "bl",
-                    (IMM26_WORD_MIN..=IMM26_WORD_MAX).contains(&delta_words),
-                ),
-                BranchFixupKind::BCond(_) => (
-                    "b.cond",
-                    (IMM19_WORD_MIN..=IMM19_WORD_MAX).contains(&delta_words),
-                ),
-                BranchFixupKind::Cbz(_) => (
-                    "cbz",
-                    (IMM19_WORD_MIN..=IMM19_WORD_MAX).contains(&delta_words),
-                ),
-                BranchFixupKind::Cbnz(_) => (
-                    "cbnz",
-                    (IMM19_WORD_MIN..=IMM19_WORD_MAX).contains(&delta_words),
-                ),
-            };
-            if !in_range {
+            if let BranchFixupKind::Short(_) = fixup.kind {
+                if !(IMM19_WORD_MIN..=IMM19_WORD_MAX).contains(&delta_words) {
+                    self.out_of_reach = true;
+                    return Ok(());
+                }
+            }
+            if !(IMM26_WORD_MIN..=IMM26_WORD_MAX).contains(&delta_words) {
                 return Err(WasmError::internal(
                     "arm64 branch fixup is out of pc-relative range",
                 ));
@@ -1272,14 +1287,21 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
             let delta_i32 = delta_words as i32;
             let patched = match fixup.kind {
                 BranchFixupKind::B => enc::b(delta_i32),
-                BranchFixupKind::BCond(cond) => enc::b_cond(cond, delta_i32),
-                BranchFixupKind::Cbz(reg) => enc::cbz_64(reg, delta_i32),
-                BranchFixupKind::Cbnz(reg) => enc::cbnz_64(reg, delta_i32),
+                BranchFixupKind::Short(branch) => branch.encode(delta_i32),
                 BranchFixupKind::Bl => enc::bl(delta_i32),
             };
             self.core.text.patch_u32(fixup.inst_offset, patched);
         }
         Ok(())
+    }
+
+    fn use_far_branches(&mut self) {
+        self.far_branches = true;
+        self.fp_literals.place_inline();
+    }
+
+    fn is_out_of_reach(&self) -> bool {
+        self.out_of_reach
     }
 
     fn alloc_gp_scratch(&mut self) -> u8 {

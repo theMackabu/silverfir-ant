@@ -225,16 +225,14 @@ pub(crate) struct ReadyCall {
     ctx: *mut NativeContext,
     frame: *mut u64,
     entry: NativeRootEntry,
-    /// One bit for each result of 32 bits, whose slot may hold more.
-    narrow_results: u64,
     /// The code must outlive the call even if the instance lets go of it.
     code: Rc<CompiledNativeModule>,
 }
 
 impl ReadyCall {
     /// `None` if the call has to go through [`eval`], which also reports what
-    /// is wrong with it. That includes every call with more results than
-    /// `narrow_results` has bits.
+    /// is wrong with it. Otherwise each of `results` holds the bits that `run`
+    /// has to keep of it, since the slot of a 32-bit result may hold more.
     #[inline]
     #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn prepare(
@@ -242,13 +240,10 @@ impl ReadyCall {
         func_type: &FunctionType,
         code: &NativeCode,
         args: &[u64],
-        results: &[u64],
+        results: &mut [u64],
     ) -> Option<Self> {
         let (params, returned) = (func_type.params(), func_type.results());
-        if args.len() != params.len()
-            || results.len() != returned.len()
-            || results.len() > u64::BITS as usize
-        {
+        if args.len() != params.len() || results.len() != returned.len() {
             return None;
         }
         let ctx = store.native_context()?;
@@ -263,20 +258,18 @@ impl ReadyCall {
             // Safety: the frame has a home for every parameter.
             unsafe { *frame.add(index) = narrow_slot(*arg, *ty) };
         }
-        let is_narrow = |ty: &ValueType| matches!(ty, ValueType::I32 | ValueType::F32);
-        let narrow_results = returned
-            .iter()
-            .rev()
-            .fold(0, |bits, ty| bits << 1 | u64::from(is_narrow(ty)));
+        for (result, ty) in results.iter_mut().zip(returned) {
+            *result = narrow_slot(u64::MAX, *ty);
+        }
         Some(Self {
             ctx,
             frame,
             entry,
-            narrow_results,
             code: Rc::clone(compiled),
         })
     }
 
+    /// `results` are the ones that `prepare` was given.
     #[inline]
     #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn run(self, results: &mut [u64]) -> Result<(), WasmError> {
@@ -284,7 +277,6 @@ impl ReadyCall {
             ctx,
             frame,
             entry,
-            narrow_results,
             code: _code,
         } = self;
         #[cfg(sf_has_guard_pages)]
@@ -300,9 +292,7 @@ impl ReadyCall {
                 return Err(error);
             }
             for (index, result) in results.iter_mut().enumerate() {
-                let slot = *frame.add(index);
-                let narrow = narrow_results >> index & 1 != 0;
-                *result = if narrow { u64::from(slot as u32) } else { slot };
+                *result &= *frame.add(index);
             }
         }
         Ok(())

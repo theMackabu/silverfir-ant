@@ -16,7 +16,7 @@ use super::{
     reg::{Arm64FpReg, Arm64Reg},
 };
 
-use super::backend::BranchFixup;
+use super::backend::{BranchFixup, ShortBranch};
 use super::fusion::{
     add_sub_imm_pair, cmp_imm_inst, int_binary_imm_inst, map_float_cond, map_int_cond, ExactCopy18,
 };
@@ -236,29 +236,28 @@ impl<'a> super::backend::Arm64Backend<'a> {
     }
 
     pub(super) fn lower_b_cond(&mut self, cond: enc::Cond, label: usize) {
-        let inst_offset = self.core.text.emit_u32(enc::b_cond(cond, 0));
-        self.fixups.push(BranchFixup {
-            inst_offset,
-            label,
-            kind: super::backend::BranchFixupKind::BCond(cond),
-        });
+        self.lower_short_branch(ShortBranch::BCond(cond), label);
     }
 
     pub(super) fn lower_cbnz(&mut self, reg: Arm64Reg, label: usize) {
-        let inst_offset = self.core.text.emit_u32(enc::cbnz_64(reg, 0));
-        self.fixups.push(BranchFixup {
-            inst_offset,
-            label,
-            kind: super::backend::BranchFixupKind::Cbnz(reg),
-        });
+        self.lower_short_branch(ShortBranch::Cbnz(reg), label);
     }
 
     pub(super) fn lower_cbz(&mut self, reg: Arm64Reg, label: usize) {
-        let inst_offset = self.core.text.emit_u32(enc::cbz_64(reg, 0));
+        self.lower_short_branch(ShortBranch::Cbz(reg), label);
+    }
+
+    fn lower_short_branch(&mut self, branch: ShortBranch, label: usize) {
+        if self.far_branches {
+            // Step over a branch that reaches, unless it is to be taken.
+            self.core.text.emit_u32(branch.invert().encode(2));
+            return self.lower_b(label);
+        }
+        let inst_offset = self.core.text.emit_u32(branch.encode(0));
         self.fixups.push(BranchFixup {
             inst_offset,
             label,
-            kind: super::backend::BranchFixupKind::Cbz(reg),
+            kind: super::backend::BranchFixupKind::Short(branch),
         });
     }
 

@@ -616,7 +616,7 @@ fn merge_goto_successor(
 
     // The operands of a call are not in its op, but in a table of the program.
     for inst in succ.ops.iter().filter(|inst| inst.op == SsaOp::CALL) {
-        match &mut program.call_ops[usize::from(inst.meta)] {
+        match &mut program.call_ops[inst.call_index()] {
             SsaCallOp::CallDirect { args, .. } => substitute_call(args, None, &subst),
             SsaCallOp::CallIndirect { args, index, .. } => {
                 substitute_call(args, Some(index), &subst);

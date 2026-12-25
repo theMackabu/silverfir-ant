@@ -959,7 +959,8 @@ impl WorldAccess {
     ///
     /// This skips per-value conversion and type validation, which a slot
     /// cannot fail: every bit pattern is a valid numeric value. A function
-    /// whose signature holds a reference or vector type is rejected.
+    /// whose signature holds a reference or vector type is rejected. After an
+    /// error, what `results` holds is unspecified.
     pub fn call_slots(
         &self,
         id: InstanceId,

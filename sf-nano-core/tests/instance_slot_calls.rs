@@ -45,6 +45,32 @@ fn values_of_all_types_pass_unchanged() {
 }
 
 #[test]
+fn every_one_of_many_results_keeps_to_its_type() {
+    for &tier in Tier::ALL {
+        for count in [1, 63, 64, 65, 130, 1000] {
+            // The upper half of a slot may still hold that of the i64.
+            let result = |i: usize| match i % 3 {
+                0 => ("i32 ", "(i32.wrap_i64 (local.get 0))"),
+                1 => ("i64 ", "(local.get 0)"),
+                _ => ("f32 ", "(f32.reinterpret_i32 (i32.wrap_i64 (local.get 0)))"),
+            };
+            let (types, values): (String, String) = (0..count).map(result).unzip();
+            let wat = format!("(module (func (param i64) (result {types}) {values}))");
+            let instance = instance(tier, &wat, &[]);
+            let value = 0x1234_5678_3fc0_0001;
+            let expected: Vec<u64> = (0..count)
+                .map(|i| if i % 3 == 1 { value } else { 0x3fc0_0001 })
+                .collect();
+            for round in 0..3 {
+                let mut out = vec![u64::MAX; count];
+                instance.call_slots(0, &[value], &mut out).unwrap();
+                assert_eq!(out, expected, "{tier:?}: call {round}, {count} results");
+            }
+        }
+    }
+}
+
+#[test]
 fn wrong_calls_are_refused_every_time() {
     for &tier in Tier::ALL {
         let instance = instance(

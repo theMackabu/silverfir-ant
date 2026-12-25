@@ -93,11 +93,34 @@ fn loop_headers(blocks: &[MachineBlock], entry: MachineBlockId) -> collections::
 
 // ── compile_function ─────────────────────────────────────────────────────────
 
+/// How far the branches of a body reach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// As far as those of nearly every function have to, in the fewest
+    /// instructions.
+    Near,
+    Far,
+}
+
+/// Only a finished body tells whether its branches reach, and few are too
+/// large, so those are compiled twice.
+fn compile_within_reach(
+    mut compile: impl FnMut(Reach) -> Result<Option<FunctionArtifact>, WasmError>,
+) -> Result<FunctionArtifact, WasmError> {
+    if let Some(artifact) = compile(Reach::Near)? {
+        return Ok(artifact);
+    }
+    compile(Reach::Far)?
+        .ok_or_else(|| WasmError::internal("function is too large for its far branches"))
+}
+
+/// `None` if the body needs [`Reach::Far`].
 fn compile_function_impl<'a, A: ArchBackend<'a>>(
     compiled: &'a dyn CodegenModuleView,
     function: &'a MachineFunction,
     text: super::text_emitter::TextEmitter,
-) -> Result<FunctionArtifact, WasmError> {
+    reach: Reach,
+) -> Result<Option<FunctionArtifact>, WasmError> {
     super::core::CompilerCore::validate_function(
         A::NAME,
         function,
@@ -110,6 +133,9 @@ fn compile_function_impl<'a, A: ArchBackend<'a>>(
     let mut core = CompilerCore::new(compiled, FunctionBody::Mir(function));
     core.text = text;
     let mut b = A::new(core);
+    if reach == Reach::Far {
+        b.use_far_branches();
+    }
     #[cfg(sf_has_debug_regions)]
     let mut debug_regions = collections::Vec::new();
 
@@ -292,6 +318,9 @@ fn compile_function_impl<'a, A: ArchBackend<'a>>(
 
     // Patch fixups
     b.patch_fixups()?;
+    if b.is_out_of_reach() {
+        return Ok(None);
+    }
 
     #[cfg(sf_has_guard_pages)]
     let body_local_error_offset = b
@@ -302,21 +331,26 @@ fn compile_function_impl<'a, A: ArchBackend<'a>>(
         .ok_or_else(|| WasmError::internal("body_local_error label is unresolved"))?;
 
     let host_bytes_per_call = b.host_bytes_per_call();
-    b.into_core().finish_artifact(
-        internal_entry_offset,
-        #[cfg(sf_has_guard_pages)]
-        body_local_error_offset,
-        host_bytes_per_call,
-        #[cfg(sf_has_debug_regions)]
-        debug_regions,
-    )
+    b.into_core()
+        .finish_artifact(
+            internal_entry_offset,
+            #[cfg(sf_has_guard_pages)]
+            body_local_error_offset,
+            host_bytes_per_call,
+            #[cfg(sf_has_debug_regions)]
+            debug_regions,
+        )
+        .map(Some)
 }
 
 pub(crate) fn compile_function<'a, A: ArchBackend<'a>>(
     compiled: &'a dyn CodegenModuleView,
     function: &'a MachineFunction,
 ) -> Result<FunctionArtifact, WasmError> {
-    compile_function_impl::<A>(compiled, function, super::text_emitter::TextEmitter::new())
+    compile_within_reach(|reach| {
+        let text = super::text_emitter::TextEmitter::new();
+        compile_function_impl::<A>(compiled, function, text, reach)
+    })
 }
 
 pub(crate) fn compile_function_into_buffer<'a, A: ArchBackend<'a>>(
@@ -324,11 +358,12 @@ pub(crate) fn compile_function_into_buffer<'a, A: ArchBackend<'a>>(
     function: &'a MachineFunction,
     executable: &mut CodeBuffer,
 ) -> Result<FunctionArtifact, WasmError> {
-    compile_function_impl::<A>(
-        compiled,
-        function,
-        super::text_emitter::TextEmitter::new_in_code_buffer(executable),
-    )
+    let start = executable.len();
+    compile_within_reach(|reach| {
+        executable.set_len(start);
+        let text = super::text_emitter::TextEmitter::new_in_code_buffer(executable);
+        compile_function_impl::<A>(compiled, function, text, reach)
+    })
 }
 
 pub(crate) fn compile_template_function_into_buffer<'a, A, F>(
@@ -339,11 +374,33 @@ pub(crate) fn compile_template_function_into_buffer<'a, A, F>(
 ) -> Result<FunctionArtifact, WasmError>
 where
     A: TemplateBackend<'a>,
-    F: FnOnce(&mut A) -> Result<(), WasmError>,
+    F: Fn(&mut A) -> Result<(), WasmError>,
+{
+    let start = executable.len();
+    compile_within_reach(|reach| {
+        executable.set_len(start);
+        compile_template_function_impl(compiled, func_id, executable, &emit_body, reach)
+    })
+}
+
+/// `None` if the body needs [`Reach::Far`].
+fn compile_template_function_impl<'a, A, F>(
+    compiled: &'a dyn CodegenModuleView,
+    func_id: MachineFuncId,
+    executable: &mut CodeBuffer,
+    emit_body: &F,
+    reach: Reach,
+) -> Result<Option<FunctionArtifact>, WasmError>
+where
+    A: TemplateBackend<'a>,
+    F: Fn(&mut A) -> Result<(), WasmError>,
 {
     let mut core = CompilerCore::new(compiled, FunctionBody::Template { func_id });
     core.text = super::text_emitter::TextEmitter::new_in_code_buffer(executable);
     let mut b = A::new(core);
+    if reach == Reach::Far {
+        b.use_far_branches();
+    }
     #[cfg(sf_has_debug_regions)]
     let mut debug_regions = collections::Vec::new();
 
@@ -419,6 +476,9 @@ where
     }
 
     b.patch_fixups()?;
+    if b.is_out_of_reach() {
+        return Ok(None);
+    }
 
     #[cfg(sf_has_guard_pages)]
     let body_local_error_offset = b
@@ -429,14 +489,16 @@ where
         .ok_or_else(|| WasmError::internal("body_local_error label is unresolved"))?;
 
     let host_bytes_per_call = b.host_bytes_per_call();
-    b.into_core().finish_artifact(
-        internal_entry_offset,
-        #[cfg(sf_has_guard_pages)]
-        body_local_error_offset,
-        host_bytes_per_call,
-        #[cfg(sf_has_debug_regions)]
-        debug_regions,
-    )
+    b.into_core()
+        .finish_artifact(
+            internal_entry_offset,
+            #[cfg(sf_has_guard_pages)]
+            body_local_error_offset,
+            host_bytes_per_call,
+            #[cfg(sf_has_debug_regions)]
+            debug_regions,
+        )
+        .map(Some)
 }
 
 #[cfg(sf_has_guard_pages)]

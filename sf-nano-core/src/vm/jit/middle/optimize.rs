@@ -144,7 +144,7 @@ fn fold_constants_into_operands(
     visit_terminator_uses(&terminator, &mut keep);
     for inst in &ops {
         if inst.op == SsaOp::CALL {
-            visit_call_uses(&program.call_ops[usize::from(inst.meta)], &mut keep);
+            visit_call_uses(&program.call_ops[inst.call_index()], &mut keep);
         }
     }
 

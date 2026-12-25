@@ -215,6 +215,16 @@ pub(crate) trait ArchBackend<'a>: Sized {
     /// Resolve all branch fixups after code generation is complete.
     fn patch_fixups(&mut self) -> Result<(), WasmError>;
 
+    /// Called before anything is emitted: use only branches and loads that
+    /// reach everything in the largest body the backend can compile.
+    fn use_far_branches(&mut self) {}
+
+    /// Whether `patch_fixups` found a target that is too far away, so that the
+    /// body is of no use and has to be compiled with `use_far_branches`.
+    fn is_out_of_reach(&self) -> bool {
+        false
+    }
+
     // ── Scratch allocation for parallel-move protocol ───────────────────
 
     fn alloc_gp_scratch(&mut self) -> u8;

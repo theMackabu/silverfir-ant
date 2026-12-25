@@ -100,12 +100,11 @@ pub(crate) fn compile_template_for_backend<'a, A: TemplateBackend<'a>>(
     let abi = compiled
         .runtime_for(func_id)
         .ok_or_else(|| WasmError::internal("template function has no ABI"))?;
-    let mut emitter = TemplateEmitter::new(compiled.backend(), spec, abi, has_memory)?;
     pipeline::compile_template_function_into_buffer::<A, _>(
         compiled,
         func_id,
         executable,
-        move |backend| emitter.emit(backend),
+        |backend| TemplateEmitter::new(compiled.backend(), spec, abi, has_memory)?.emit(backend),
     )
 }
 

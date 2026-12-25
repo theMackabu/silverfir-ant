@@ -21,8 +21,8 @@
 //!   operand carries only a const-pool index)
 //! - `primitive_pool: Vec<PrimitiveOpKind>` is dedup-inserted; `SsaInst.op`
 //!   holds its index
-//! - `call_ops: Vec<SsaCallOp>` backs the `Call` variant; `SsaInst.meta` is
-//!   the index
+//! - `call_ops: Vec<SsaCallOp>` backs the `Call` variant; its index takes the
+//!   first operand slot, see [`SsaInst::call_index`]
 //!
 //! Primitive ops with more than two operands spill the overflow operands into
 //! `SsaBlock.extra_args`; `SsaInst.meta` holds the start index.
@@ -208,9 +208,9 @@ pub(crate) struct CellInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SsaInst {
     pub op: SsaOp,
-    /// Secondary scalar: slot index for Fill/Spill/Local*, call-op index for
-    /// Call index for `Call`, start index into `extra_args` for primitive ops
-    /// with more than two operands, unused (0) otherwise.
+    /// Secondary scalar: slot index for Fill/Spill/Local*, start index into
+    /// `extra_args` for primitive ops with more than two operands, unused (0)
+    /// otherwise.
     pub meta: u16,
     /// Destination value; `SsaValue::NONE` when the op has no result.
     pub result: SsaValue,
@@ -309,36 +309,31 @@ impl SsaInst {
         }
     }
 
-    /// Build a Call instruction. Callers must guarantee
-    /// `call_idx <= u16::MAX` (the `meta` slot is u16); `ProgramBuilder` /
-    /// `SsaProgram::push_call_op` returns an error before reaching this.
+    /// Build a Call instruction for entry `call_idx` of `call_ops`.
     #[inline]
     pub(crate) fn call(call_idx: u32) -> Self {
-        debug_assert!(
-            call_idx <= u16::MAX as u32,
-            "call_ops index exceeds SsaInst.meta (u16) capacity"
-        );
-        Self {
-            op: SsaOp::CALL,
-            meta: call_idx as u16,
-            result: SsaValue::NONE,
-            args: [SsaOperand::NONE, SsaOperand::NONE],
-        }
+        Self::call_result(call_idx, SsaValue::NONE)
     }
 
     /// Build a Call instruction that defines one live scalar result.
     #[inline]
     pub(crate) fn call_result(call_idx: u32, result: SsaValue) -> Self {
-        debug_assert!(
-            call_idx <= u16::MAX as u32,
-            "call_ops index exceeds SsaInst.meta (u16) capacity"
-        );
         Self {
             op: SsaOp::CALL,
-            meta: call_idx as u16,
+            meta: 0,
             result,
-            args: [SsaOperand::NONE, SsaOperand::NONE],
+            args: [SsaOperand::const_idx(call_idx), SsaOperand::NONE],
         }
+    }
+
+    /// The entry of `call_ops` that a Call instruction stands for. A function
+    /// can hold more calls than `meta` can count, so the index is in the first
+    /// operand slot, tagged as a constant: what looks for the values that an
+    /// instruction reads passes over it.
+    #[inline]
+    pub(crate) fn call_index(&self) -> usize {
+        debug_assert!(self.op == SsaOp::CALL, "only calls have a call index");
+        (self.args[0].0 & SsaOperand::INDEX_MASK) as usize
     }
 
     /// Build a primitive op instruction.
@@ -551,8 +546,8 @@ fn decode_view<'a>(inst: SsaInst, program: &'a SsaProgram, block: &'a SsaBlock) 
         SsaOp::CALL => {
             let call = program
                 .call_ops
-                .get(inst.meta as usize)
-                .expect("Call meta out of range for call_ops");
+                .get(inst.call_index())
+                .expect("call index out of range for call_ops");
             SsaInstView::Call(call)
         }
         _ => {
@@ -618,7 +613,7 @@ pub(crate) struct SsaProgram {
     pub const_pool: collections::Vec<u64>,
     /// Deduplicated primitive op vocabulary; `SsaOp` carries a pool index.
     pub primitive_pool: collections::Vec<PrimitiveOpKind>,
-    /// Backing store for `Call` variants; `SsaInst.meta` is the index.
+    /// Backing store for `Call` variants, by [`SsaInst::call_index`].
     pub call_ops: collections::Vec<SsaCallOp>,
 }
 
@@ -673,16 +668,9 @@ impl SsaProgram {
 
     /// Append a call op; returns its index.
     ///
-    /// Test-only: production rewrite pushes through `ProgramBuilder`, which
-    /// also propagates overflow errors. Tests that deliberately craft more
-    /// than `u16::MAX + 1` calls would be malformed, so `assert!` is
-    /// acceptable here.
+    /// Test-only: production rewrite pushes through `ProgramBuilder`.
     #[cfg(test)]
     pub(crate) fn push_call_op(&mut self, call: SsaCallOp) -> u32 {
-        assert!(
-            self.call_ops.len() <= u16::MAX as usize,
-            "call_ops index would exceed SsaInst.meta (u16) capacity"
-        );
         let idx = self.call_ops.len() as u32;
         self.call_ops.push(call);
         idx

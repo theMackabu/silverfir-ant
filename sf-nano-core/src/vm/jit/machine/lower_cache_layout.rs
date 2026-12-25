@@ -335,9 +335,9 @@ pub(super) fn is_local_jit_call(
     program: &SsaProgram,
     is_local_func: &[bool],
     table_dispatch_modes: &[TableDispatchMode],
-    call_index: u16,
+    call_index: usize,
 ) -> bool {
-    match program.call_ops.get(call_index as usize) {
+    match program.call_ops.get(call_index) {
         Some(SsaCallOp::CallDirect { callee, .. }) => is_local_func
             .get(*callee as usize)
             .copied()
@@ -918,8 +918,12 @@ fn simulate_block_exit_layout(
                 }
             }
             SsaOp::CALL => {
-                let local_jit_call =
-                    is_local_jit_call(program, is_local_func, table_dispatch_modes, inst.meta);
+                let local_jit_call = is_local_jit_call(
+                    program,
+                    is_local_func,
+                    table_dispatch_modes,
+                    inst.call_index(),
+                );
                 for (cell_index, lane) in layout.iter_mut().enumerate() {
                     if cell_meta.get(cell_index).map(|meta| meta.bank) != Some(bank) {
                         continue;
