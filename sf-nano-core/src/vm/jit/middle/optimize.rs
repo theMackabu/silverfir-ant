@@ -13,8 +13,10 @@
 //! immediates directly instead of materializing them as transient registers.
 
 use crate::collections;
+use tracked_alloc::collections::BTreeMap;
 
 use crate::{
+    error::WasmError,
     value_type::ValueType,
     vm::{
         jit::middle::ssa_ir::{
@@ -38,6 +40,42 @@ struct FoldScratch {
     known_const: collections::Vec<Option<u64>>,
     used_in_terminator: collections::Vec<bool>,
     still_used: collections::Vec<bool>,
+    /// Where the primitive pool holds each constant, by type and value. Filled
+    /// when the function's first op folds. Every fold may make a new constant,
+    /// so a search of the pool for each takes n * n steps.
+    constants: Option<BTreeMap<(u8, u64), u32>>,
+}
+
+/// Type and value of a constant, as a key for [`FoldScratch::constants`].
+fn constant_key(kind: &PrimitiveOpKind) -> Option<(u8, u64)> {
+    match *kind {
+        PrimitiveOpKind::I32Const { value } => Some((0, u64::from(value))),
+        PrimitiveOpKind::I64Const { value } => Some((1, value)),
+        PrimitiveOpKind::F32Const { value } => Some((2, u64::from(value))),
+        PrimitiveOpKind::F64Const { value } => Some((3, value)),
+        _ => None,
+    }
+}
+
+fn intern_constant(
+    program: &mut SsaProgram,
+    constants: &mut Option<BTreeMap<(u8, u64), u32>>,
+    constant: PrimitiveOpKind,
+) -> Result<u32, WasmError> {
+    let Some(key) = constant_key(&constant) else {
+        return program.intern_primitive(constant);
+    };
+    let constants = constants.get_or_insert_with(|| {
+        let pool = program.primitive_pool.iter().enumerate();
+        pool.filter_map(|(index, kind)| Some((constant_key(kind)?, index as u32)))
+            .collect()
+    });
+    if let Some(&index) = constants.get(&key) {
+        return Ok(index);
+    }
+    let index = program.push_primitive(constant)?;
+    constants.insert(key, index);
+    Ok(index)
 }
 
 /// Absorb single-use const producers into later leaf operands and fold fully
@@ -84,6 +122,7 @@ fn fold_constants_into_operands(
         known_const,
         used_in_terminator,
         still_used,
+        constants,
     } = scratch;
     known_const.clear();
     known_const.resize(value_count, None);
@@ -159,7 +198,7 @@ fn fold_constants_into_operands(
                     // Folding is best-effort: if the primitive pool is full
                     // (a u16-encoded SsaOp cannot address more entries), we
                     // leave the original op in place rather than miscompile.
-                    if let Ok(new_pool_idx) = program.intern_primitive(const_primitive) {
+                    if let Ok(new_pool_idx) = intern_constant(program, constants, const_primitive) {
                         let result = inst.result;
                         if result.is_some() {
                             if let Some(slot) = value_slot_mut(known_const, value_base, result) {

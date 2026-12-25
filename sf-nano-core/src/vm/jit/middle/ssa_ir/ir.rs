@@ -656,6 +656,11 @@ impl SsaProgram {
         if let Some(idx) = self.primitive_pool.iter().position(|k| k == &kind) {
             return Ok(idx as u32);
         }
+        self.push_primitive(kind)
+    }
+
+    /// The same for an op that the pool does not hold yet.
+    pub(crate) fn push_primitive(&mut self, kind: PrimitiveOpKind) -> Result<u32, WasmError> {
         if self.primitive_pool.len() >= SsaOp::MAX_PRIMITIVE_POOL {
             return Err(WasmError::internal(
                 "SSA-IR primitive op pool overflow: function has more distinct primitive ops than a u16 opcode can address",
