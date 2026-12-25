@@ -133,7 +133,7 @@ pub(crate) fn eliminate_unread_frame_stores(
                 }
             }
             // A store to part of a word leaves the rest readable.
-            if start % word_bytes == 0 && end % word_bytes == 0 {
+            if start.is_multiple_of(word_bytes) && end.is_multiple_of(word_bytes) {
                 read &= !accessed;
                 written |= accessed;
             }

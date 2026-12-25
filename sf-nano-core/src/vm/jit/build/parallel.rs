@@ -144,11 +144,7 @@ impl CompilePool {
         std::thread::scope(|scope| {
             // This thread works too, so one that fails to start is only slower.
             let others: collections::Vec<_> = (1..self.threads)
-                .filter_map(|_| {
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, &thread)
-                        .ok()
-                })
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, thread).ok())
                 .collect();
             let mut collect = |(thread_results, state)| {
                 results.extend::<collections::Vec<_>>(thread_results);

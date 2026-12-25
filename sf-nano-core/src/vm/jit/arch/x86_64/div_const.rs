@@ -164,7 +164,7 @@ impl X86_64Backend<'_> {
             }
             _ => {
                 return Err(WasmError::internal(
-                    "x86_64 constant division received another operation".into(),
+                    "x86_64 constant division received another operation",
                 ))
             }
         }
