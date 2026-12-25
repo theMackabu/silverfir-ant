@@ -1438,11 +1438,8 @@ fn f32_matches_nan_pattern(actual: f32, expected: &NanPattern<wast::token::F32>)
     match expected {
         NanPattern::Value(bits) => {
             let expected = f32::from_bits(bits.bits);
-            if actual.is_nan() && expected.is_nan() {
-                true
-            } else {
-                actual == expected
-            }
+            // By bits, because `==` takes a zero of either sign for the other.
+            (actual.is_nan() && expected.is_nan()) || actual.to_bits() == expected.to_bits()
         }
         NanPattern::CanonicalNan | NanPattern::ArithmeticNan => actual.is_nan(),
     }
@@ -1452,11 +1449,8 @@ fn f64_matches_nan_pattern(actual: f64, expected: &NanPattern<wast::token::F64>)
     match expected {
         NanPattern::Value(bits) => {
             let expected = f64::from_bits(bits.bits);
-            if actual.is_nan() && expected.is_nan() {
-                true
-            } else {
-                actual == expected
-            }
+            // By bits, because `==` takes a zero of either sign for the other.
+            (actual.is_nan() && expected.is_nan()) || actual.to_bits() == expected.to_bits()
         }
         NanPattern::CanonicalNan | NanPattern::ArithmeticNan => actual.is_nan(),
     }
