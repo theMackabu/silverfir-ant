@@ -17,7 +17,9 @@ use crate::vm::jit::machine::machine_ir::{
 };
 use crate::vm::jit::machine::ownership::DynamicOwnershipTracker;
 
-use super::helpers::{inst_uses_value, reg_live_after, terminator_uses_reg};
+use super::helpers::{
+    inst_uses_value, reg_live_after, terminator_uses_reg, written_memory, WrittenMemory,
+};
 
 /// One register that currently holds a copy: `(copy, source)`.
 ///
@@ -128,40 +130,9 @@ pub(super) fn copy_propagate(
     }
 }
 
-/// Helper calls after which no alias is carried forward.
+/// Whether no alias is carried past `kind`.
 fn is_alias_barrier(kind: &MachineInstKind) -> bool {
-    matches!(
-        kind,
-        MachineInstKind::CallRuntime(_)
-            | MachineInstKind::RefFunc { .. }
-            | MachineInstKind::RefAsNonNull { .. }
-            | MachineInstKind::RefAbsolutize { .. }
-            | MachineInstKind::RefEq { .. }
-            | MachineInstKind::RefI31 { .. }
-            | MachineInstKind::I31GetS { .. }
-            | MachineInstKind::I31GetU { .. }
-            | MachineInstKind::AnyConvertExtern { .. }
-            | MachineInstKind::ExternConvertAny { .. }
-            | MachineInstKind::RefTest { .. }
-            | MachineInstKind::RefCast { .. }
-            | MachineInstKind::StructNew { .. }
-            | MachineInstKind::StructNewDefault { .. }
-            | MachineInstKind::StructGet { .. }
-            | MachineInstKind::StructSet { .. }
-            | MachineInstKind::ArrayNew { .. }
-            | MachineInstKind::ArrayNewDefault { .. }
-            | MachineInstKind::ArrayNewFixed { .. }
-            | MachineInstKind::ArrayNewData { .. }
-            | MachineInstKind::ArrayNewElem { .. }
-            | MachineInstKind::ArrayGet { .. }
-            | MachineInstKind::ArraySet { .. }
-            | MachineInstKind::ArrayFill { .. }
-            | MachineInstKind::ArrayCopy { .. }
-            | MachineInstKind::ArrayInitData { .. }
-            | MachineInstKind::ArrayInitElem { .. }
-            | MachineInstKind::ArrayLen { .. }
-            | MachineInstKind::EhAllocExnRef { .. }
-    )
+    matches!(written_memory(kind), WrittenMemory::Anything)
 }
 
 /// Whether every read of `dst` in `later` and the terminator can read `src`.
