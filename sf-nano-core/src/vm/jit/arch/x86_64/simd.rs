@@ -5,21 +5,17 @@ use crate::{
         jit::arch::common::text_emitter::TextEmitter,
         jit::machine::machine_ir::{
             MachineAddr, MachineFloatWidth, MachineInst, MachineInstKind, MachineReg,
-            MachineStorageType, MachineValue, MACHINE_CTX_REG,
+            MachineStorageType, MachineValue,
         },
-        jit::runtime::preserved::{io as preserved_io, op as preserved_op, preserved_entry},
     },
 };
 
 use super::{
-    abi::{self, map_fixed_reg, C_ARG0, C_ARG1, C_ARG2, C_RET0},
     backend::X86_64Backend,
     cpu,
     enc::{self, Cc},
     reg::X86Reg,
 };
-
-const V128_PREFIX_BYTES: u32 = 16;
 
 fn unsupported_simd_opcode(kind: &str, opcode: u32) -> WasmError {
     debug_assert!(
@@ -665,8 +661,6 @@ impl<'a> X86_64Backend<'a> {
                 ..
             } => self.lower_move_v128(*dst, *src),
             MachineInstKind::V128Const { dst, bytes } => self.lower_v128_const_native(*dst, *bytes),
-            MachineInstKind::V128FromRaw { dst, raw, .. } => self.lower_v128_from_raw(*dst, *raw),
-            MachineInstKind::V128ToRaw { dst, src } => self.lower_v128_to_raw(*dst, *src),
             MachineInstKind::SimdUnary {
                 opcode,
                 dst_ty,
@@ -715,9 +709,9 @@ impl<'a> X86_64Backend<'a> {
                 rhs,
                 lanes,
             } => self.lower_simd_shuffle_native(*dst, *lhs, *rhs, *lanes),
-            MachineInstKind::SimdLoad { opcode, dst, addr } => {
-                self.lower_simd_load_native(*opcode, *dst, *addr)
-            }
+            MachineInstKind::SimdLoad {
+                opcode, dst, addr, ..
+            } => self.lower_simd_load_native(*opcode, *dst, *addr),
             MachineInstKind::SimdStore { opcode, addr, src } => {
                 self.lower_simd_store_native(*opcode, *addr, *src)
             }
@@ -2589,80 +2583,6 @@ impl<'a> X86_64Backend<'a> {
     ) -> Result<(), WasmError> {
         let dst_fp = self.map_fp_reg(dst)? as u8;
         self.materialize_v128_constant_into_fp(dst_fp, bytes);
-        Ok(())
-    }
-
-    fn emit_preserved_call_for_v128_from_raw(&mut self, dst_fp: u8) {
-        let call_target = X86Reg::R11;
-        let error_label = self.core.new_label();
-        let done_label = self.core.new_label();
-
-        enc::mov_rr_64(&mut self.core.text, C_ARG0, map_fixed_reg(MACHINE_CTX_REG));
-        self.materialize_u64(C_ARG1, preserved_op::V128_FROM_RAW as u64);
-        enc::mov_rr_64(&mut self.core.text, C_ARG2, X86Reg::RSP);
-        enc::add_ri_64(&mut self.core.text, C_ARG2, V128_PREFIX_BYTES as i32);
-        self.materialize_u64(call_target, preserved_entry as *const () as usize as u64);
-        enc::call_reg(&mut self.core.text, call_target);
-
-        test_rr_64(&mut self.core.text, C_RET0, C_RET0);
-        self.emit_jcc(Cc::NE, error_label);
-
-        for index in 0..abi::FP_MACHINE_REG_COUNT {
-            let xmm = abi::fp_machine_reg(index).expect("x86_64 FP dynamic reg") as u8;
-            let disp = V128_PREFIX_BYTES as i32
-                + (preserved_io::SLOT_COUNT as i32 * 8)
-                + (index as i32) * 16;
-            movdqu_load(&mut self.core.text, xmm, X86Reg::RSP, disp);
-        }
-        movdqu_load(&mut self.core.text, dst_fp, X86Reg::RSP, 0);
-        enc::add_rsp_imm32(
-            &mut self.core.text,
-            V128_PREFIX_BYTES + super::preserved::PRESERVED_FRAME_BYTES,
-        );
-        self.restore_caller_clobbered_gp_dynamic();
-        self.emit_jmp(done_label);
-
-        self.core.bind_label(error_label);
-        for index in 0..abi::FP_MACHINE_REG_COUNT {
-            let xmm = abi::fp_machine_reg(index).expect("x86_64 FP dynamic reg") as u8;
-            let disp = V128_PREFIX_BYTES as i32
-                + (preserved_io::SLOT_COUNT as i32 * 8)
-                + (index as i32) * 16;
-            movdqu_load(&mut self.core.text, xmm, X86Reg::RSP, disp);
-        }
-        enc::add_rsp_imm32(
-            &mut self.core.text,
-            V128_PREFIX_BYTES + super::preserved::PRESERVED_FRAME_BYTES,
-        );
-        self.restore_caller_clobbered_gp_dynamic();
-        let body_local_error_label = self.core.body_local_error_label;
-        self.emit_jmp(body_local_error_label);
-
-        self.core.bind_label(done_label);
-    }
-
-    fn lower_v128_from_raw(&mut self, dst: MachineReg, raw: MachineValue) -> Result<(), WasmError> {
-        self.emit_preserved_io_open_with_prefix(V128_PREFIX_BYTES);
-        self.emit_io_store_value_at(V128_PREFIX_BYTES, preserved_io::ARG0, raw)?;
-        let dst_fp = self.map_fp_reg(dst)? as u8;
-        self.emit_preserved_call_for_v128_from_raw(dst_fp);
-        Ok(())
-    }
-
-    fn lower_v128_to_raw(&mut self, dst: MachineReg, src: MachineValue) -> Result<(), WasmError> {
-        let src_fp = expect_v128_reg(
-            self,
-            src,
-            "x86_64 v128->raw conversion needs a vector source",
-        )?;
-        let dst_gp = self.map_gp_reg(dst)?;
-        self.emit_preserved_io_open_with_prefix(V128_PREFIX_BYTES);
-        movdqu_store(&mut self.core.text, X86Reg::RSP, 0, src_fp);
-        self.emit_preserved_call_and_close_with_prefix(
-            preserved_op::V128_TO_RAW,
-            Some(dst_gp),
-            V128_PREFIX_BYTES,
-        );
         Ok(())
     }
 

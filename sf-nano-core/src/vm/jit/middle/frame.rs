@@ -5,10 +5,10 @@
 //! - call scratch sits after locals
 //! - deep stack / call payloads live in operand slots after call scratch
 
-use crate::{value_type::ValueType, vm::jit::wasm::semantic_ir::SemanticProgram};
+use crate::{error::WasmError, value_type::ValueType, vm::jit::wasm::semantic_ir::SemanticProgram};
 
 /// Slots a vector takes in a frame. Every other value takes one.
-const VECTOR_SLOTS: u16 = 1;
+const VECTOR_SLOTS: u16 = 2;
 
 /// Slots one value takes in a frame.
 #[inline]
@@ -116,26 +116,32 @@ impl FrameLayoutPlan {
     }
 }
 
-/// The frame of a decoded function.
+/// The frame of a decoded function. Fails if the vectors need more slots than
+/// a slot number can name.
 pub(crate) fn plan_function_frame(
     semantic: &SemanticProgram,
     call_scratch_slots: u16,
-) -> FrameLayoutPlan {
+) -> Result<FrameLayoutPlan, WasmError> {
     if !semantic.has_vectors {
-        return plan_frame_layout(
+        return Ok(plan_frame_layout(
             semantic.local_count,
             semantic.max_stack_height,
             call_scratch_slots,
-        );
+        ));
     }
-    FrameLayoutPlan {
+    let locals = semantic.local_types.iter().map(|&ty| value_slots(ty));
+    let local_slots = locals.map(u32::from).sum::<u32>();
+    let operand_slots = u32::from(semantic.max_stack_height) * u32::from(VECTOR_SLOTS);
+    let total = local_slots + operand_slots + u32::from(call_scratch_slots);
+    if total > u32::from(u16::MAX) {
+        return Err(WasmError::exhaustion(
+            "function has too many vectors for one frame",
+        ));
+    }
+    Ok(FrameLayoutPlan {
         has_vectors: true,
-        ..plan_frame_layout(
-            slots_of(&semantic.local_types),
-            semantic.max_stack_height * VECTOR_SLOTS,
-            call_scratch_slots,
-        )
-    }
+        ..plan_frame_layout(local_slots as u16, operand_slots as u16, call_scratch_slots)
+    })
 }
 
 #[inline]

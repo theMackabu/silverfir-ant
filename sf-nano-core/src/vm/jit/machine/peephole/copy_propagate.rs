@@ -211,10 +211,9 @@ fn rewrite_sources(kind: &mut MachineInstKind, aliases: &[Alias]) {
         | MachineInstKind::ConvertFloatToI64Pair { src, .. }
         | MachineInstKind::ReinterpretF64ToI64Pair { src, .. } => rewrite_value(src, aliases),
         #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { raw: src, .. }
-        | MachineInstKind::V128ToRaw { src, .. }
-        | MachineInstKind::SimdUnary { src, .. }
-        | MachineInstKind::SimdExtractLane { src, .. } => rewrite_value(src, aliases),
+        MachineInstKind::SimdUnary { src, .. } | MachineInstKind::SimdExtractLane { src, .. } => {
+            rewrite_value(src, aliases)
+        }
         MachineInstKind::ConvertI64PairToFloat { src_lo, src_hi, .. }
         | MachineInstKind::ReinterpretI64PairToF64 { src_lo, src_hi, .. } => {
             rewrite_value(src_lo, aliases);

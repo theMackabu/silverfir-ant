@@ -887,8 +887,6 @@ impl JitInstanceLease {
             instance_backref,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         ));
         store.set_exports(exports);
 

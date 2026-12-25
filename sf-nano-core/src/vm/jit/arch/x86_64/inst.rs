@@ -34,8 +34,6 @@ impl<'a> X86_64Backend<'a> {
                 ..
             }
             | MachineInstKind::V128Const { .. }
-            | MachineInstKind::V128FromRaw { .. }
-            | MachineInstKind::V128ToRaw { .. }
             | MachineInstKind::SimdUnary { .. }
             | MachineInstKind::SimdBinary { .. }
             | MachineInstKind::SimdTernary { .. }

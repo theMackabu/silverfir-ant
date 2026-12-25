@@ -382,8 +382,6 @@ impl<'a> super::backend::Arm64Backend<'a> {
                 ..
             }
             | MachineInstKind::V128Const { .. }
-            | MachineInstKind::V128FromRaw { .. }
-            | MachineInstKind::V128ToRaw { .. }
             | MachineInstKind::SimdUnary { .. }
             | MachineInstKind::SimdBinary { .. }
             | MachineInstKind::SimdTernary { .. }

@@ -77,7 +77,7 @@ pub(crate) fn prepare_function(
     semantic.ensure_prepare_supported()?;
     order_fp_operands::order_fp_operands(&mut semantic);
 
-    let frame = plan_function_frame(&semantic, input.config.call_scratch_slots);
+    let frame = plan_function_frame(&semantic, input.config.call_scratch_slots)?;
 
     if semantic.ops.is_empty() {
         return Ok(PreparedFunction {

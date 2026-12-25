@@ -225,18 +225,6 @@ impl MachineProgram {
                 self.validate_reg(*dst, config)?;
                 self.validate_reg_storage_type(*dst, MachineStorageType::V128, config)?;
             }
-            #[cfg(sf_has_simd)]
-            MachineInstKind::V128FromRaw { dst, raw, .. } => {
-                self.validate_reg(*dst, config)?;
-                self.validate_reg_storage_type(*dst, MachineStorageType::V128, config)?;
-                self.validate_typed_value(*raw, MachineStorageType::GpWord, config)?;
-            }
-            #[cfg(sf_has_simd)]
-            MachineInstKind::V128ToRaw { dst, src } => {
-                self.validate_reg(*dst, config)?;
-                self.validate_reg_storage_type(*dst, MachineStorageType::GpWord, config)?;
-                self.validate_typed_value(*src, MachineStorageType::V128, config)?;
-            }
             MachineInstKind::Load { ty, dst, addr, .. } => {
                 self.validate_reg(*dst, config)?;
                 self.validate_addr(*addr, config)?;
@@ -1153,22 +1141,6 @@ impl MachineProgram {
                     ));
                 }
                 Ok(())
-            }
-            MachineValue::Imm64(_) => Ok(()),
-        }
-    }
-
-    #[cfg(all(any(debug_assertions, test), sf_has_simd))]
-    fn validate_typed_value(
-        &self,
-        value: MachineValue,
-        ty: MachineStorageType,
-        config: BackendConfig,
-    ) -> ValidateResult {
-        match value {
-            MachineValue::Reg(reg) | MachineValue::ReservedReg(reg) => {
-                self.validate_reg(reg, config)?;
-                self.validate_reg_storage_type(reg, ty, config)
             }
             MachineValue::Imm64(_) => Ok(()),
         }

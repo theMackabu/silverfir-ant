@@ -40,6 +40,11 @@ impl FrameValues {
     #[inline]
     pub(crate) fn read(&mut self, ty: ValueType, store: &JitInstance) -> Result<Value, WasmError> {
         let slot = self.advance(ty);
+        #[cfg(sf_has_simd)]
+        if ty == ValueType::V128 {
+            // Safety: see `new`. A vector takes two slots.
+            return Ok(Value::V128(unsafe { slot.cast::<[u8; 16]>().read() }));
+        }
         // Safety: see `new`.
         let raw = unsafe { *slot };
         try_machine_raw_to_value_in_store(raw, ty, self.gp_unit_bytes, store)
@@ -49,6 +54,12 @@ impl FrameValues {
     #[inline]
     pub(crate) fn write(&mut self, value: Value, ty: ValueType, store: &mut JitInstance) {
         let slot = self.advance(ty);
+        #[cfg(sf_has_simd)]
+        if let Value::V128(value) = value {
+            // Safety: see `new`. A vector takes two slots.
+            unsafe { slot.cast::<[u8; 16]>().write(value) };
+            return;
+        }
         let raw = value_to_machine_raw_in_store(value, self.gp_unit_bytes, store);
         // Safety: see `new`.
         unsafe { *slot = raw };

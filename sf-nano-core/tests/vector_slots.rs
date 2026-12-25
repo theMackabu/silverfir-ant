@@ -354,3 +354,29 @@ fn instances_share_vector_globals() {
     world.invoke(owner, "write", &[second.clone()]).unwrap();
     seen(&mut world, second);
 }
+
+/// Vectors in structs and arrays are not supported. Every access is refused
+/// before anything runs.
+#[test]
+fn vector_fields_are_refused() {
+    let new = [
+        "(struct.new_default $s)",
+        "(array.new_default $a (i32.const 2))",
+    ];
+    for access in [
+        format!("(drop (struct.get $s 0 {}))", new[0]),
+        format!("(struct.set $s 0 {} (local.get 0))", new[0]),
+        "(drop (struct.new $s (local.get 0)))".to_string(),
+        format!("(drop (array.get $a {} (i32.const 0)))", new[1]),
+        format!("(array.set $a {} (i32.const 0) (local.get 0))", new[1]),
+        "(drop (array.new $a (local.get 0) (i32.const 2)))".to_string(),
+        "(drop (array.new_fixed $a 1 (local.get 0)))".to_string(),
+    ] {
+        let wasm = wat::parse_str(format!(
+            "(module (type $s (struct (field (mut v128)))) (type $a (array (mut v128)))
+                (func (export \"run\") (local v128) {access}))"
+        ))
+        .unwrap();
+        assert!(Instance::new(&engine(), &wasm, &[]).is_err(), "{access}");
+    }
+}

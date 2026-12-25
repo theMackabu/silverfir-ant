@@ -682,14 +682,6 @@ fn render_machine_inst(kind: &MachineInstKind) -> String {
         MachineInstKind::V128Const { dst, bytes } => {
             format!("v128.const r{} <- {:02x?}", dst.0, bytes)
         }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { dst, raw, .. } => {
-            format!("v128.from_raw r{} <- {}", dst.0, mval(raw))
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128ToRaw { dst, src } => {
-            format!("v128.to_raw r{} <- {}", dst.0, mval(src))
-        }
         MachineInstKind::Load {
             owner,
             ty,
@@ -1103,7 +1095,9 @@ fn render_machine_inst(kind: &MachineInstKind) -> String {
             lanes
         ),
         #[cfg(sf_has_simd)]
-        MachineInstKind::SimdLoad { opcode, dst, addr } => {
+        MachineInstKind::SimdLoad {
+            opcode, dst, addr, ..
+        } => {
             format!("simd.load[0x{opcode:x}] r{} <- [{}]", dst.0, maddr(addr))
         }
         #[cfg(sf_has_simd)]

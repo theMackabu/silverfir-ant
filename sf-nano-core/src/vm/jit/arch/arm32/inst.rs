@@ -406,8 +406,6 @@ impl<'a> Arm32Backend<'a> {
             }
             #[cfg(sf_has_simd)]
             MachineInstKind::V128Const { .. }
-            | MachineInstKind::V128FromRaw { .. }
-            | MachineInstKind::V128ToRaw { .. }
             | MachineInstKind::SimdUnary { .. }
             | MachineInstKind::SimdBinary { .. }
             | MachineInstKind::SimdTernary { .. }

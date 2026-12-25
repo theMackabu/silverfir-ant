@@ -22,8 +22,6 @@ use crate::vm::jit::entities::{DataInst, ElementInst, ModuleInst};
 use crate::vm::jit::gc_heap::{GcHeap, GcRef};
 use crate::vm::jit::instantiate::ExportKind;
 use crate::vm::jit::runtime::dispatch_view::SelfAbsoluteFunctionRange;
-#[cfg(sf_has_simd)]
-use crate::vm::link::SharedSimdRegistry;
 use crate::vm::link::{
     alloc_exn_in, drop_caught_exn_in, keep_exn_in, FuncEntry, InstanceBackref, RefRegistryEntry,
     SharedFunctionRegistry, SharedRefRegistry,
@@ -44,8 +42,6 @@ pub(crate) struct JitInstance {
     /// Linked functions retain their foreign identity and never populate it.
     self_absolute_range: SelfAbsoluteFunctionRange,
     ref_registry: SharedRefRegistry,
-    #[cfg(sf_has_simd)]
-    simd_registry: SharedSimdRegistry,
     gc_heap: Rc<RefCell<GcHeap>>,
     module_revision: u64,
     native_context: Option<crate::vm::jit::runtime::context::NativeContextBox>,
@@ -58,7 +54,6 @@ impl JitInstance {
         instance_backref: InstanceBackref,
         function_registry: SharedFunctionRegistry,
         ref_registry: SharedRefRegistry,
-        #[cfg(sf_has_simd)] simd_registry: SharedSimdRegistry,
     ) -> Self {
         let function_count = module.functions.len();
         function_registry.observe_local_function_count(function_count);
@@ -70,8 +65,6 @@ impl JitInstance {
             local_funcaddrs: collections::vec![UNREGISTERED_FUNCADDR; function_count],
             self_absolute_range: SelfAbsoluteFunctionRange::default(),
             ref_registry,
-            #[cfg(sf_has_simd)]
-            simd_registry,
             gc_heap: Rc::new(RefCell::new(GcHeap::new())),
             module_revision: 0,
             native_context: None,
@@ -339,20 +332,6 @@ impl JitInstance {
         let idx = handle.pooled_index()?;
         self.ref_registry.borrow().get(idx).cloned()
     }
-
-    #[cfg(sf_has_simd)]
-    // JitInstance a v128 payload out-of-line and return the 64-bit raw handle used by
-    // the current frame/global storage ABI.
-    pub(crate) fn intern_v128(&self, value: [u8; 16]) -> u64 {
-        self.simd_registry.intern(value)
-    }
-
-    #[inline]
-    #[cfg(sf_has_simd)]
-    // Resolve a stored raw handle back into the concrete v128 payload.
-    pub(crate) fn get_v128(&self, raw: u64) -> Option<[u8; 16]> {
-        self.simd_registry.get(raw)
-    }
 }
 
 #[cfg(test)]
@@ -369,8 +348,6 @@ pub(crate) mod tests {
             instance_backref,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         ))
     }
 
@@ -385,8 +362,6 @@ pub(crate) mod tests {
                 instance_backref,
                 registry.function_registry_shared(),
                 registry.ref_registry_shared(),
-                #[cfg(sf_has_simd)]
-                registry.simd_registry_shared(),
             ))
         }
 

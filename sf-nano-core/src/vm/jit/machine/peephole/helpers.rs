@@ -80,10 +80,6 @@ pub(crate) fn visit_source_values(kind: &MachineInstKind, mut f: impl FnMut(&Mac
         MachineInstKind::FloatConst { .. } => {}
         #[cfg(sf_has_simd)]
         MachineInstKind::V128Const { .. } => {}
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { raw, .. } => f(raw),
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128ToRaw { src, .. } => f(src),
         MachineInstKind::Load { addr, .. } => {
             f(&MachineValue::Reg(addr.base));
         }
@@ -800,8 +796,6 @@ pub(super) fn written_memory(kind: &MachineInstKind) -> WrittenMemory {
         | MachineInstKind::TrapIf { .. } => WrittenMemory::Nothing,
         #[cfg(sf_has_simd)]
         MachineInstKind::V128Const { .. }
-        | MachineInstKind::V128FromRaw { .. }
-        | MachineInstKind::V128ToRaw { .. }
         | MachineInstKind::SimdUnary { .. }
         | MachineInstKind::SimdBinary { .. }
         | MachineInstKind::SimdTernary { .. }

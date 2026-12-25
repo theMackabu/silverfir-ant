@@ -134,7 +134,7 @@ pub(crate) fn retag_for_container(
 pub(crate) fn value_to_raw_in_store(val: Value, frame_owner: &mut JitInstance) -> RawValue {
     match val {
         #[cfg(sf_has_simd)]
-        Value::V128(value) => frame_owner.intern_v128(value),
+        Value::V128(_) => unreachable!("a vector does not fit in a raw word"),
         Value::I32(v) => from_i32(v),
         Value::I64(v) => from_i64(v),
         Value::F32(v) => from_f32(v),
@@ -191,19 +191,13 @@ pub(crate) fn value_to_machine_raw_in_store(
     match val {
         Value::Ref(r, _) => ref_to_machine_raw(localize(frame_owner, r), gp_unit_bytes),
         #[cfg(sf_has_simd)]
-        Value::V128(value) => frame_owner.intern_v128(value),
+        Value::V128(_) => unreachable!("a vector does not fit in a raw word"),
         Value::I32(v) => from_i32(v),
         Value::I64(v) => from_i64(v),
         Value::F32(v) => from_f32(v),
         Value::F64(v) => from_f64(v),
         Value::Unknown => 0,
     }
-}
-
-#[inline]
-#[cfg(sf_has_simd)]
-fn invalid_v128_raw_error() -> WasmError {
-    WasmError::internal("invalid v128 raw value")
 }
 
 #[inline]
@@ -222,14 +216,6 @@ pub(crate) fn try_machine_raw_to_value_in_store(
         ValueType::I64 => Value::I64(as_i64(raw)),
         ValueType::F32 => Value::F32(as_f32(raw)),
         ValueType::F64 => Value::F64(as_f64(raw)),
-        #[cfg(sf_has_simd)]
-        ValueType::V128 => Value::V128(
-            frame_owner
-                .get_v128(raw)
-                .ok_or_else(invalid_v128_raw_error)?,
-        ),
-        #[cfg(not(sf_has_simd))]
-        ValueType::V128 => Value::Unknown,
         _ => Value::Unknown,
     })
 }
@@ -244,14 +230,6 @@ pub(crate) fn try_raw_to_value_in_store(
         ValueType::I64 => Value::I64(as_i64(raw)),
         ValueType::F32 => Value::F32(as_f32(raw)),
         ValueType::F64 => Value::F64(as_f64(raw)),
-        #[cfg(sf_has_simd)]
-        ValueType::V128 => Value::V128(
-            frame_owner
-                .get_v128(raw)
-                .ok_or_else(invalid_v128_raw_error)?,
-        ),
-        #[cfg(not(sf_has_simd))]
-        ValueType::V128 => Value::Unknown,
         ValueType::Ref(ref_type) => Value::Ref(absolutize(frame_owner, as_ref(raw)), ref_type),
         _ => Value::Unknown,
     })

@@ -596,8 +596,6 @@ mod tests {
             instance,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         ));
         registry.instance_table().occupy_jit(id, store).unwrap();
         let token = registry.instance_table().checkout(id).unwrap();

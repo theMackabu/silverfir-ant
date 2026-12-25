@@ -434,7 +434,7 @@ impl CompileInputs<'_> {
     ) -> Result<(SemanticProgram, MachineFunctionAbi), WasmError> {
         let _phase = phase_span_with_function("sem_scan", Some(func_idx as u32));
         let semantic = self.decode(func_idx)?;
-        let frame = plan_function_frame(&semantic, self.backend.call_scratch_slots);
+        let frame = plan_function_frame(&semantic, self.backend.call_scratch_slots)?;
         let (params, results) = (
             &semantic.local_types[..usize::from(semantic.params)],
             &semantic.result_types,

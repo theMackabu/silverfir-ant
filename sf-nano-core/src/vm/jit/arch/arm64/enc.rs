@@ -846,6 +846,24 @@ pub(crate) fn str_q(rt: Arm64FpReg, rn: Arm64Reg, imm12: u32) -> u32 {
     0x3d80_0000 | (imm12 << 10) | (rn.index() << 5) | rt.index()
 }
 
+pub(crate) fn ldur_q(rt: Arm64FpReg, rn: Arm64Reg, imm9: u32) -> u32 {
+    debug_assert!(imm9 < 0x200);
+    0x3cc0_0000 | (imm9 << 12) | (rn.index() << 5) | rt.index()
+}
+
+pub(crate) fn stur_q(rt: Arm64FpReg, rn: Arm64Reg, imm9: u32) -> u32 {
+    debug_assert!(imm9 < 0x200);
+    0x3c80_0000 | (imm9 << 12) | (rn.index() << 5) | rt.index()
+}
+
+pub(crate) fn ldr_q_reg(rt: Arm64FpReg, rn: Arm64Reg, rm: Arm64Reg) -> u32 {
+    fp_ldst_register_offset(0x3ce0_6800, rt, rn, rm, false)
+}
+
+pub(crate) fn str_q_reg(rt: Arm64FpReg, rn: Arm64Reg, rm: Arm64Reg) -> u32 {
+    fp_ldst_register_offset(0x3ca0_6800, rt, rn, rm, false)
+}
+
 pub(crate) fn ldr_s_reg(rt: Arm64FpReg, rn: Arm64Reg, rm: Arm64Reg, scaled: bool) -> u32 {
     fp_ldst_register_offset(0xbc60_6800, rt, rn, rm, scaled)
 }

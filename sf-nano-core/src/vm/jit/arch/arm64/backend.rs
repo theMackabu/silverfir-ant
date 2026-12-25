@@ -729,8 +729,6 @@ fn arm64_inst_lowers_to_inline_native_call(kind: &MachineInstKind) -> bool {
         | MachineInstKind::ArrayInitData { .. }
         | MachineInstKind::ArrayInitElem { .. }
         | MachineInstKind::ArrayLen { .. } => true,
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { .. } | MachineInstKind::V128ToRaw { .. } => true,
         _ => false,
     }
 }

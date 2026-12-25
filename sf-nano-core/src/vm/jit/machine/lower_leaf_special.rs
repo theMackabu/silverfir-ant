@@ -607,6 +607,7 @@ impl<'a> BlockLowerContext<'a> {
         });
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::SimdLoad {
+                owner: MachineRegOwner::LinearValue,
                 opcode: OpcodeFD::V128_LOAD as u32,
                 dst,
                 addr: MachineAddr { base, offset: 0 },
@@ -1416,6 +1417,7 @@ impl<'a> BlockLowerContext<'a> {
             });
             self.emit_machine_inst(MachineInst {
                 kind: MachineInstKind::SimdLoad {
+                    owner: MachineRegOwner::LinearValue,
                     opcode,
                     dst,
                     addr: MachineAddr {
@@ -1468,6 +1470,7 @@ impl<'a> BlockLowerContext<'a> {
             });
             self.emit_machine_inst(MachineInst {
                 kind: MachineInstKind::SimdLoad {
+                    owner: MachineRegOwner::LinearValue,
                     opcode,
                     dst,
                     addr: MachineAddr { base, offset: 0 },

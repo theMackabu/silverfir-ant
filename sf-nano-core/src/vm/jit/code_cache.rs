@@ -21,7 +21,7 @@ use crate::vm::jit::entities::ModuleInst;
 use crate::vm::jit::instance::JitInstance;
 
 const MAGIC: u32 = 0x4343_4653;
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const HEADER_BYTES: usize = 88;
 const FUNCTION_BYTES: usize = 40;
 const RELOC_BYTES: usize = 24;

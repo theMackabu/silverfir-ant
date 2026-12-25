@@ -6,8 +6,6 @@ use crate::{
     },
 };
 
-#[cfg(sf_has_simd)]
-use super::ops::{do_v128_from_raw, do_v128_to_raw};
 use super::{
     abi::{io, op},
     ops::{
@@ -565,32 +563,6 @@ unsafe fn dispatch_preserved(
         // itself.
         //
         // The preserved-helper I/O area only has 8-byte ARG/RET slots, so the
-        // arm64 backend uses the 16-byte prefix area as an out-of-band payload
-        // channel: `v128.to_raw` reads the bytes from that prefix, interns
-        // them, and writes the resulting raw handle to RET0; `v128.from_raw`
-        // does the inverse by resolving the handle and writing the 16-byte
-        // payload back to the prefix area for the caller to reload into a Q
-        // register.
-        #[cfg(sf_has_simd)]
-        op::V128_TO_RAW => {
-            let prefix_ptr = unsafe { (io_ptr as *const u8).sub(16) };
-            let mut bytes = [0u8; 16];
-            unsafe {
-                core::ptr::copy_nonoverlapping(prefix_ptr, bytes.as_mut_ptr(), 16);
-                *io_ptr.add(io::RET0) = do_v128_to_raw(ctx, bytes)?;
-            }
-            Ok(())
-        }
-        #[cfg(sf_has_simd)]
-        op::V128_FROM_RAW => {
-            let prefix_ptr = unsafe { (io_ptr as *mut u8).sub(16) };
-            let raw = unsafe { *io_ptr.add(io::ARG0) };
-            let bytes = do_v128_from_raw(ctx, raw)?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), prefix_ptr, 16);
-            }
-            Ok(())
-        }
         _ => Err(internal_error("unknown preserved-helper op code")),
     }
 }
