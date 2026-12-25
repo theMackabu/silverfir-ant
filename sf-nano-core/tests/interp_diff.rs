@@ -185,6 +185,25 @@ fn diff_select_of_a_float_local_set_by_an_indexed_load() {
 }
 
 #[test]
+fn diff_signed_remainder_by_minus_one_of_a_computed_value() {
+    // The dividend and the result both travel in the accumulator.
+    let src = r#"(module
+        (func (export "r32") (param i32) (result i32)
+            (if (result i32)
+                (i32.rem_s (i32.xor (local.get 0) (i32.const 1)) (i32.const -1))
+                (then (i32.const 1)) (else (i32.const 0))))
+        (func (export "r64") (param i64) (result i64)
+            (i64.add (i64.const 5)
+                (i64.rem_s (i64.xor (local.get 0) (i64.const 1)) (i64.const -1)))))"#;
+    for x in [i32::MIN + 1, i32::MIN, 7] {
+        diff_wat(src, "r32", &[Value::I32(x)]);
+    }
+    for x in [i64::MIN + 1, i64::MIN, 7] {
+        diff_wat(src, "r64", &[Value::I64(x)]);
+    }
+}
+
+#[test]
 fn diff_multivalue_block() {
     let src = r#"(module (func (export "mv") (param i32) (result i32)
         (local i32 i32)

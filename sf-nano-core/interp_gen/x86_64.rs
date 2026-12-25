@@ -1501,9 +1501,9 @@ impl X86_64 {
 
     /// `idiv` traps in hardware on both wasm-defined edges, so both are
     /// detected first and bail to the slow path, where the shared executor
-    /// raises the proper wasm trap. `rem_s` still needs the MIN/-1 edge
-    /// here (unlike arm64's `sdiv`+`msub`, which wraps to the right
-    /// answer) because the hardware would fault.
+    /// raises the proper wasm trap. The hardware also faults on `rem_s` of
+    /// MIN by -1, which succeeds in wasm, so it must not bail: any remainder
+    /// by -1 is 0.
     fn emit_div(&mut self, a: &mut Asm, st: &Stubs, v: &Variant) {
         use Op::*;
         let (w32, signed, rem) = match v.op {
@@ -1524,17 +1524,23 @@ impl X86_64 {
         a.ins(&format!("mov {}, {}", q(RSI), q(rb)));
         a.ins(&format!("test {0}, {0}", r(w32, RSI)));
         a.ins(&format!("jz {}", st.slow));
+        let done = a.fresh("div_done");
         if signed {
             let go = a.fresh("div");
             a.ins(&format!("cmp {}, -1", r(w32, RSI)));
             a.ins(&format!("jne {go}"));
-            if w32 {
-                a.ins("mov r8d, 0x80000000");
+            if rem {
+                a.ins("xor edx, edx");
+                a.ins(&format!("jmp {done}"));
             } else {
-                a.ins("mov r8, 0x8000000000000000");
+                if w32 {
+                    a.ins("mov r8d, 0x80000000");
+                } else {
+                    a.ins("mov r8, 0x8000000000000000");
+                }
+                a.ins(&format!("cmp {}, {}", r(w32, ra), r(w32, R8)));
+                a.ins(&format!("je {}", st.slow));
             }
-            a.ins(&format!("cmp {}, {}", r(w32, ra), r(w32, R8)));
-            a.ins(&format!("je {}", st.slow));
             a.label(&go);
         }
         a.ins(&format!("mov {}, {}", q(RAX), q(ra)));
@@ -1545,6 +1551,7 @@ impl X86_64 {
             a.ins("xor edx, edx");
             a.ins(&format!("div {}", r(w32, RSI)));
         }
+        a.label(&done);
         let rd = self.dst_target(v.d);
         let res = if rem { RDX } else { RAX };
         // A 32-bit divide writes eax/edx, which zero-extends into the full
