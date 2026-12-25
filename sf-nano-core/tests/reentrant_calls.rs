@@ -246,3 +246,79 @@ fn recursion_without_any_operands_ends_too() {
         }
     });
 }
+
+/// Two instances with stacks of their own size call each other through the
+/// host. Every level keeps values across the call, and some levels catch what
+/// a deeper one throws.
+#[test]
+fn nested_calls_and_exceptions_leave_waiting_frames_alone() {
+    const STEP: usize = 1;
+    let wasm = wat::parse_str(
+        r#"(module
+        (import "h" "next" (func $next (param i32 i32) (result i32)))
+        (tag $odd (param i32))
+        (func (export "step") (param $depth i32) (param $seed i32) (result i32)
+            (local $a i32) (local $b i64)
+            (local.set $a (i32.mul (local.get $seed) (i32.const 7)))
+            (local.set $b (i64.extend_i32_s (i32.add (local.get $seed) (local.get $depth))))
+            (if (i32.eqz (local.get $depth)) (then (return (local.get $a))))
+            (i32.add
+                (i32.add (local.get $a) (i32.wrap_i64 (local.get $b)))
+                (call $guarded (i32.sub (local.get $depth) (i32.const 1)) (local.get $a))))
+        (func $guarded (param $depth i32) (param $seed i32) (result i32)
+            (local $kept i32)
+            (local.set $kept (i32.xor (local.get $seed) (i32.const 0x5a5a)))
+            (i32.add
+                (local.get $kept)
+                (block $caught (result i32)
+                    (try_table (result i32) (catch $odd $caught)
+                        (call $next (local.get $depth) (i32.add (local.get $seed) (i32.const 1)))
+                        (if (i32.eqz (i32.rem_u (local.get $depth) (i32.const 3)))
+                            (then (throw $odd (local.get $depth))))))))
+    )"#,
+    )
+    .unwrap();
+    fn step(depth: i32, seed: i32) -> i32 {
+        let a = seed.wrapping_mul(7);
+        if depth == 0 {
+            return a;
+        }
+        let depth = depth - 1;
+        let next = step(depth, a.wrapping_add(1));
+        let inner = if depth % 3 == 0 { depth } else { next };
+        a.wrapping_add(seed.wrapping_add(depth + 1))
+            .wrapping_add((a ^ 0x5a5a).wrapping_add(inner))
+    }
+    on_deep_stack(move || {
+        for &tier in Tier::ALL {
+            let mut world = RuntimeWorld::new();
+            let ids = Rc::new(RefCell::new(Vec::<InstanceId>::new()));
+            for (this, stack) in [64 * 1024, 1024 * 1024].into_iter().enumerate() {
+                let engine = Engine::new(Config::new().tier(tier).wasm_stack_bytes(stack)).unwrap();
+                let (handle, peers) = (world.handle(), Rc::clone(&ids));
+                let host = Import::func("h", "next", move |_, args, results| {
+                    let next = peers.borrow()[1 - this];
+                    results[0] = handle.invoke(next, STEP, args)?[0].clone();
+                    Ok(())
+                });
+                let module = Module::new("step", &wasm).unwrap();
+                let id = world.instantiate(&engine, module, &[host]).unwrap();
+                ids.borrow_mut().push(id);
+            }
+            let first = ids.borrow()[0];
+            for depth in [0, 1, 2, 3, 4, 9, 50, 200] {
+                let args = [Value::I32(depth), Value::I32(3)];
+                let result = world.handle().invoke(first, STEP, &args).unwrap();
+                assert_eq!(result[0], Value::I32(step(depth, 3)), "{tier:?} {depth}");
+            }
+            // The smaller stack ends this, and both work afterwards.
+            let endless = [Value::I32(1_000_000), Value::I32(3)];
+            assert!(world.handle().invoke(first, STEP, &endless).is_err());
+            for id in ids.borrow().iter() {
+                let args = [Value::I32(20), Value::I32(5)];
+                let result = world.handle().invoke(*id, STEP, &args).unwrap();
+                assert_eq!(result[0], Value::I32(step(20, 5)), "{tier:?} afterwards");
+            }
+        }
+    });
+}
