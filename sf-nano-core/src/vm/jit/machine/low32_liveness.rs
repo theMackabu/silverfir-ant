@@ -307,147 +307,15 @@ impl Low32DeadHiDefs {
                     }
                 }
             }
+            // Whether the outputs are needed or not: an op may also trap or
+            // have an effect, and only the ops above say how each of their
+            // outputs depends on each input.
             _ => {
-                let output_needed = Self::kill_defs_and_report_need(kind, demand);
-                if output_needed || !Self::has_register_defs(kind) {
-                    mir_helpers::visit_source_values(kind, |value| {
-                        Self::demand_value(demand, value);
-                    });
-                }
+                kind.for_each_defined_reg(|reg| {
+                    Self::take_reg_demand(demand, reg);
+                });
+                mir_helpers::visit_source_values(kind, |value| Self::demand_value(demand, value));
             }
-        }
-    }
-
-    fn kill_defs_and_report_need(kind: &MachineInstKind, demand: &mut [bool]) -> bool {
-        let mut needed = false;
-        match kind {
-            MachineInstKind::FloatConst { dst, .. }
-            | MachineInstKind::Load { dst, .. }
-            | MachineInstKind::IntUnary { dst, .. }
-            | MachineInstKind::IntBinary { dst, .. }
-            | MachineInstKind::IntCompare { dst, .. }
-            | MachineInstKind::FloatUnary { dst, .. }
-            | MachineInstKind::FloatBinary { dst, .. }
-            | MachineInstKind::FloatCompare { dst, .. }
-            | MachineInstKind::Convert { dst, .. }
-            | MachineInstKind::Select { dst, .. }
-            | MachineInstKind::IndexedLoad { dst, .. }
-            | MachineInstKind::BitfieldExtractU { dst, .. }
-            | MachineInstKind::IntBinaryShifted { dst, .. }
-            | MachineInstKind::TestBits { dst, .. }
-            | MachineInstKind::MemoryGrow { dst, .. }
-            | MachineInstKind::TableGrow { dst, .. }
-            | MachineInstKind::EhAllocExnRef { dst, .. }
-            | MachineInstKind::RefFunc { dst, .. }
-            | MachineInstKind::RefAsNonNull { dst, .. }
-            | MachineInstKind::RefAbsolutize { dst, .. }
-            | MachineInstKind::RefEq { dst, .. }
-            | MachineInstKind::RefI31 { dst, .. }
-            | MachineInstKind::I31GetS { dst, .. }
-            | MachineInstKind::I31GetU { dst, .. }
-            | MachineInstKind::AnyConvertExtern { dst, .. }
-            | MachineInstKind::ExternConvertAny { dst, .. }
-            | MachineInstKind::RefTest { dst, .. }
-            | MachineInstKind::RefCast { dst, .. }
-            | MachineInstKind::StructNew { dst, .. }
-            | MachineInstKind::StructNewDefault { dst, .. }
-            | MachineInstKind::ArrayNew { dst, .. }
-            | MachineInstKind::ArrayNewDefault { dst, .. }
-            | MachineInstKind::ArrayNewFixed { dst, .. }
-            | MachineInstKind::ArrayNewData { dst, .. }
-            | MachineInstKind::ArrayNewElem { dst, .. }
-            | MachineInstKind::ArrayLen { dst, .. } => {
-                needed |= Self::take_reg_demand(demand, *dst);
-            }
-            #[cfg(sf_has_simd)]
-            MachineInstKind::V128Const { dst, .. }
-            | MachineInstKind::V128FromRaw { dst, .. }
-            | MachineInstKind::V128ToRaw { dst, .. }
-            | MachineInstKind::SimdUnary { dst, .. }
-            | MachineInstKind::SimdBinary { dst, .. }
-            | MachineInstKind::SimdTernary { dst, .. }
-            | MachineInstKind::SimdShift { dst, .. }
-            | MachineInstKind::SimdExtractLane { dst, .. }
-            | MachineInstKind::SimdReplaceLane { dst, .. }
-            | MachineInstKind::SimdShuffle { dst, .. }
-            | MachineInstKind::SimdLoad { dst, .. }
-            | MachineInstKind::SimdLoadLane { dst, .. } => {
-                needed |= Self::take_reg_demand(demand, *dst);
-            }
-            MachineInstKind::StructGet { dst, dst_hi, .. }
-            | MachineInstKind::ArrayGet { dst, dst_hi, .. } => {
-                needed |= Self::take_reg_demand(demand, *dst);
-                if let Some(dst_hi) = dst_hi {
-                    needed |= Self::take_reg_demand(demand, *dst_hi);
-                }
-            }
-            MachineInstKind::Int64PairDivRem { dst_lo, dst_hi, .. }
-            | MachineInstKind::ConvertFloatToI64Pair { dst_lo, dst_hi, .. }
-            | MachineInstKind::ReinterpretF64ToI64Pair { dst_lo, dst_hi, .. } => {
-                needed |= Self::take_reg_demand(demand, *dst_lo);
-                needed |= Self::take_reg_demand(demand, *dst_hi);
-            }
-            MachineInstKind::Int64PairCompare { dst, .. }
-            | MachineInstKind::ConvertI64PairToFloat { dst, .. }
-            | MachineInstKind::ReinterpretI64PairToF64 { dst, .. } => {
-                needed |= Self::take_reg_demand(demand, *dst);
-            }
-            MachineInstKind::Store { .. }
-            | MachineInstKind::IndexedStore { .. }
-            | MachineInstKind::TrapIf { .. }
-            | MachineInstKind::CallRuntime(_)
-            | MachineInstKind::MemoryFill { .. }
-            | MachineInstKind::MemoryCopy { .. }
-            | MachineInstKind::MemoryInit { .. }
-            | MachineInstKind::DataDrop { .. }
-            | MachineInstKind::TableFill { .. }
-            | MachineInstKind::TableCopy { .. }
-            | MachineInstKind::TableInit { .. }
-            | MachineInstKind::ElemDrop { .. }
-            | MachineInstKind::EhThrow { .. }
-            | MachineInstKind::EhThrowRef { .. }
-            | MachineInstKind::StructSet { .. }
-            | MachineInstKind::ArraySet { .. }
-            | MachineInstKind::ArrayFill { .. }
-            | MachineInstKind::ArrayCopy { .. }
-            | MachineInstKind::ArrayInitData { .. }
-            | MachineInstKind::ArrayInitElem { .. } => {}
-            #[cfg(sf_has_simd)]
-            MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => {}
-            MachineInstKind::Move { .. }
-            | MachineInstKind::Int64PairBinary { .. }
-            | MachineInstKind::Int64PairUnary { .. }
-            | MachineInstKind::Int64PairShift { .. }
-            | MachineInstKind::Int64MulFromSignExt32 { .. } => {}
-        }
-        needed
-    }
-
-    fn has_register_defs(kind: &MachineInstKind) -> bool {
-        match kind {
-            MachineInstKind::Store { .. }
-            | MachineInstKind::IndexedStore { .. }
-            | MachineInstKind::TrapIf { .. }
-            | MachineInstKind::CallRuntime(_)
-            | MachineInstKind::MemoryFill { .. }
-            | MachineInstKind::MemoryCopy { .. }
-            | MachineInstKind::MemoryInit { .. }
-            | MachineInstKind::DataDrop { .. }
-            | MachineInstKind::TableFill { .. }
-            | MachineInstKind::TableCopy { .. }
-            | MachineInstKind::TableInit { .. }
-            | MachineInstKind::ElemDrop { .. }
-            | MachineInstKind::EhThrow { .. }
-            | MachineInstKind::EhThrowRef { .. }
-            | MachineInstKind::StructSet { .. }
-            | MachineInstKind::ArraySet { .. }
-            | MachineInstKind::ArrayFill { .. }
-            | MachineInstKind::ArrayCopy { .. }
-            | MachineInstKind::ArrayInitData { .. }
-            | MachineInstKind::ArrayInitElem { .. } => false,
-            #[cfg(sf_has_simd)]
-            MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => false,
-            _ => true,
         }
     }
 
