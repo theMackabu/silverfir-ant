@@ -1628,18 +1628,11 @@ impl<'a> FunctionValidator<'a> {
                     return Err(WasmError::invalid("Cannot set immutable array element"));
                 }
                 let elem_type = array_type.element.storage.to_valtype();
-                let value = self.context.pop_val(None)?;
-                let index = self.context.pop_val(None)?;
-                let arrayref = self.context.pop_val(None)?;
-                if !value.is_subtype_of(&elem_type, &self.context.types) {
-                    return Err(WasmError::invalid("array.set value type mismatch"));
-                }
-                if index != I32 && index != ValueType::Unknown {
-                    return Err(WasmError::invalid("array.set index must be i32"));
-                }
-                if !arrayref.is_ref() && arrayref != ValueType::Unknown {
-                    return Err(WasmError::invalid("array.set requires arrayref"));
-                }
+                self.context.pop_val(Some(elem_type))?;
+                self.context.pop_val(Some(I32))?;
+                let array_ref =
+                    ValueType::Ref(RefType::new(true, HeapType::Concrete(typeidx as u32)));
+                self.context.pop_val(Some(array_ref))?;
                 Ok(())
             }
             ARRAY_LEN => {

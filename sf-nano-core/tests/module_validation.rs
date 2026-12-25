@@ -46,6 +46,50 @@ fn safe_loading_rejects_invalid_code_before_instantiation() {
     }
 }
 
+/// Whether the function body `body` is valid in a module with a few types,
+/// `$a` and `$b` being arrays that differ in their elements, and `$sub` a
+/// subtype of `$a`.
+fn accepts(body: &str) -> bool {
+    let wat = format!(
+        "(module
+          (type $a (sub (array (mut i32)))) (type $b (array (mut i64)))
+          (type $sub (sub $a (array (mut i32))))
+          (type $s (struct (field (mut i32)))) (type $f (func))
+          (func (param $a (ref null $a)) (param $b (ref null $b)) (param $sub (ref null $sub))
+            (param $s (ref null $s)) (param $f (ref null $f)) (param $any anyref)
+            {body}))"
+    );
+    let bytes = wat::parse_str(wat).expect("encodable fixture");
+    Module::new("operands", &bytes).is_ok()
+}
+
+#[test]
+fn array_set_checks_all_its_operands() {
+    for body in [
+        "(array.set $a (local.get $a) (i32.const 0) (i32.const 1))",
+        "(array.set $a (local.get $sub) (i32.const 0) (i32.const 1))",
+        "(array.set $a (ref.null none) (i32.const 0) (i32.const 1))",
+        "unreachable array.set $a",
+        "unreachable (i32.const 1) array.set $a",
+    ] {
+        assert!(accepts(body), "{body}");
+    }
+    for body in [
+        "(array.set $a (local.get $b) (i32.const 0) (i32.const 1))",
+        "(array.set $b (local.get $a) (i32.const 0) (i64.const 1))",
+        "(array.set $sub (local.get $a) (i32.const 0) (i32.const 1))",
+        "(array.set $a (local.get $s) (i32.const 0) (i32.const 1))",
+        "(array.set $a (local.get $f) (i32.const 0) (i32.const 1))",
+        "(array.set $a (local.get $any) (i32.const 0) (i32.const 1))",
+        "(array.set $a (i32.const 0) (i32.const 0) (i32.const 1))",
+        "(array.set $a (local.get $a) (i64.const 0) (i32.const 1))",
+        "(array.set $a (local.get $a) (i32.const 0) (i64.const 1))",
+        "unreachable (local.get $b) (i32.const 0) (i32.const 1) array.set $a",
+    ] {
+        assert!(!accepts(body), "{body}");
+    }
+}
+
 #[test]
 fn reference_equality_accepts_gc_types_and_polymorphic_stack() {
     for wat in [
