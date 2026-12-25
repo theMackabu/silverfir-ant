@@ -622,7 +622,7 @@ fn lower_function(
                     {
                         let live_result = inst.result.is_some().then_some(inst.result);
                         let continuation = extra_block_ids.alloc();
-                        let (terminator, continuation_params) = lower.lower_call_internal(
+                        let call = lower.lower_call_internal(
                             *callee,
                             args,
                             *results,
@@ -635,14 +635,15 @@ fn lower_function(
                             &mut extra_blocks,
                             current_params,
                             lower.take_ops(),
-                            terminator,
+                            call.terminator,
                         )?;
                         current_block = continuation;
-                        current_params = continuation_params;
+                        current_params = call.continuation_params;
                         // `lower_call_internal` has already split cached-local
                         // state: volatile caches were saved/dropped, while
                         // non-ref caches resident in preserved regs are carried
                         // as identity edge params into this continuation.
+                        lower.reload_cached_cells(&call.reload)?;
                     }
                     // Runtime-dispatch targets stay in the current block as
                     // inline runtime-call instructions. They cross the runtime
