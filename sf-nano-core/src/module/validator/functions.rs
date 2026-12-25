@@ -1669,9 +1669,9 @@ impl<'a> FunctionValidator<'a> {
                     return Err(WasmError::invalid("Cannot fill immutable array"));
                 }
                 let elem_type = array_type.element.storage.to_valtype();
+                self.context.pop_val(Some(I32))?; // count
                 self.context.pop_val(Some(elem_type))?;
-                self.context.pop_val(Some(I32))?;
-                self.context.pop_val(Some(I32))?;
+                self.context.pop_val(Some(I32))?; // index
                 let array_ref = ValueType::Ref(RefType::new(true, HeapType::Concrete(typeidx)));
                 self.context.pop_val(Some(array_ref))?;
                 Ok(())
