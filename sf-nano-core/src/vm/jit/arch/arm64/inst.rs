@@ -3316,7 +3316,8 @@ impl<'a> super::backend::Arm64Backend<'a> {
 
     /// Copysign: magnitude of `lhs`, sign of `rhs`. Unlike the other float
     /// binaries, `rhs` is consumed as an integer (sign-bit test), so we do
-    /// not prepare it as FP. Peak FP scratch usage with a 2-slot pool:
+    /// not prepare it as FP. It is tested first: `dst` may be its register.
+    /// Peak FP scratch usage with a 2-slot pool:
     ///
     ///   lhs Scratch → result reuses lhs slot,  neg_fp = +1 slot  → 2 slots
     ///   lhs Mapped  → result = +1 slot,        neg_fp = +1 slot  → 2 slots
@@ -3327,6 +3328,18 @@ impl<'a> super::backend::Arm64Backend<'a> {
         lhs: MachineValue,
         rhs: MachineValue,
     ) -> Result<(), WasmError> {
+        // Nothing below but the final select reads or writes the flags.
+        let rhs_gp = *prepare_gp(
+            self.core.compiled.backend(),
+            &self.core.fp_reg_widths,
+            &mut self.core.text,
+            &self.gp_scratch,
+            rhs,
+        )?;
+        self.core.text.emit_u32(match width {
+            MachineFloatWidth::F32 => enc::cmp_imm_32(rhs_gp, 0),
+            MachineFloatWidth::F64 => enc::cmp_imm_64(rhs_gp, 0),
+        });
         let lhs_fp = prepare_fp(
             self.core.compiled.backend(),
             &self.core.fp_reg_widths,
@@ -3360,28 +3373,9 @@ impl<'a> super::backend::Arm64Backend<'a> {
             MachineFloatWidth::F32 => enc::fneg_s(neg_fp, result_fp),
             MachineFloatWidth::F64 => enc::fneg_d(neg_fp, result_fp),
         });
-        // Test rhs sign bit via GP scratch.
-        let rhs_gp = prepare_gp(
-            self.core.compiled.backend(),
-            &self.core.fp_reg_widths,
-            &mut self.core.text,
-            &self.gp_scratch,
-            rhs,
-        )?
-        .detach();
-        let shift_reg = *self.gp_scratch.scoped_alloc();
-        let sign_shift: u64 = match width {
-            MachineFloatWidth::F32 => 31,
-            MachineFloatWidth::F64 => 63,
-        };
-        self.materialize_u64(shift_reg, sign_shift);
-        self.core
-            .text
-            .emit_u32(enc::lsrv_64(shift_reg, *rhs_gp, shift_reg));
-        self.core.text.emit_u32(enc::cmp_imm_64(shift_reg, 0));
         self.core.text.emit_u32(match width {
-            MachineFloatWidth::F32 => enc::fcsel_s(result_fp, neg_fp, result_fp, enc::Cond::Ne),
-            MachineFloatWidth::F64 => enc::fcsel_d(result_fp, neg_fp, result_fp, enc::Cond::Ne),
+            MachineFloatWidth::F32 => enc::fcsel_s(result_fp, neg_fp, result_fp, enc::Cond::Mi),
+            MachineFloatWidth::F64 => enc::fcsel_d(result_fp, neg_fp, result_fp, enc::Cond::Mi),
         });
         if !self.core.is_fp_reg(dst) {
             let dst_gp = self.map_gp_reg(dst)?;
