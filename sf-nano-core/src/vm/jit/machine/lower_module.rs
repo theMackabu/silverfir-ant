@@ -424,7 +424,11 @@ fn lower_function(
     let mut original_blocks = OriginalBlocks::new(original_block_count);
     let mut extra_blocks = collections::Vec::new();
     let mut extra_block_ids = ExtraBlockAllocator::new(original_block_count as u32);
-    let i64_ops: &'static dyn I64Lowering = if gp_reg_width == 4 {
+    // Only the tests compile for 32-bit registers on a 64-bit host. The constant
+    // condition leaves the pair lowering out of a 64-bit build.
+    let may_need_pairs = cfg!(any(test, target_pointer_width = "32"));
+    debug_assert!(may_need_pairs || gp_reg_width == 8);
+    let i64_ops: &'static dyn I64Lowering = if may_need_pairs && gp_reg_width == 4 {
         &Gp32Lowering
     } else {
         &Gp64Lowering
