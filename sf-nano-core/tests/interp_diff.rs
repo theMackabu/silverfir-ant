@@ -168,6 +168,23 @@ fn diff_call_indirect() {
 }
 
 #[test]
+fn diff_select_of_a_float_local_set_by_an_indexed_load() {
+    // The load writes the local as a float; `select` reads it as raw bits.
+    for ty in ["f32", "f64"] {
+        let src = format!(
+            r#"(module (memory 1)
+                (data (i32.const 24) "\01\02\03\04\05\06\07\08")
+                (func (export "f") (param i32 i32) (result {ty}) (local {ty})
+                    (select
+                        ({ty}.const 9)
+                        (local.tee 2 ({ty}.load (i32.add (local.get 0) (local.get 1))))
+                        ({ty}.ne (local.get 2) (local.get 2)))))"#
+        );
+        diff_wat(&src, "f", &[Value::I32(8), Value::I32(16)]);
+    }
+}
+
+#[test]
 fn diff_multivalue_block() {
     let src = r#"(module (func (export "mv") (param i32) (result i32)
         (local i32 i32)

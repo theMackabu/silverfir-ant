@@ -1175,7 +1175,8 @@ fn update_pin_census(locals: &mut [LocalState], ins: Instr, add: bool) {
             add,
         );
     }
-    if c_d && ins.c < n {
+    let fused = ins.flags & FLAG_FUSED != 0;
+    if c_d && !fused && ins.c < n {
         census_write(
             locals,
             ins.c,
@@ -1197,10 +1198,17 @@ fn update_pin_census(locals: &mut [LocalState], ins: Instr, add: bool) {
             add,
         );
     }
-    if ins.op == Op::Select {
+    if ins.op == Op::Select || (c_d && fused) {
         let dst = ins.c & 0xffff_ffff;
         if dst < n {
-            census_write(locals, dst, false, false, false, add);
+            census_write(
+                locals,
+                dst,
+                result_is_float(ins.op),
+                result_is_f32(ins.op),
+                false,
+                add,
+            );
         }
     }
     if ins.op == Op::MovPair {
