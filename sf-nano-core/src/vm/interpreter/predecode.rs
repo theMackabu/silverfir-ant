@@ -55,6 +55,9 @@ use super::SLOT_GP_UNIT_BYTES;
 const NO_DEF: u32 = u32::MAX;
 /// Branch-target placeholder while the target's `end` is still ahead.
 const FIXUP: u64 = u64::MAX;
+/// Where `c` holds the slot of an instruction's result, for every instruction
+/// that has one.
+const DST_MASK: u64 = 0xffff_ffff;
 /// Internal placeholder for a handler targeting the implicit function label.
 /// Finalization replaces it with a dedicated `Return` landing cell.
 const EH_FUNCTION_TARGET_FIXUP: u32 = u32::MAX;
@@ -1569,6 +1572,11 @@ impl<'m, 'code> Predecoder<'m, 'code> {
     // reader/writer path goes through `temp_slot_used`.
     fn push_result_temp(&mut self, def: u32) {
         let height = self.height();
+        debug_assert_eq!(
+            self.code[def as usize].c & DST_MASK,
+            self.temp_slot(height),
+            "a result has its slot in the lower half of `c`"
+        );
         self.stack.push(Desc::Temp {
             height,
             def,
@@ -1883,15 +1891,11 @@ impl<'m, 'code> Predecoder<'m, 'code> {
         Ok(())
     }
 
-    /// Retro-patch the destination field of a producer instruction.
+    /// Send the result of a producer instruction to another slot. The upper
+    /// half of the field belongs to the instruction: `table.grow` keeps its
+    /// table there and `select` its condition.
     fn patch_dst(&mut self, def: u32, slot: u64) {
-        self.edit_instr(def, |instr| {
-            if instr.op == Op::Select || instr.flags & FLAG_FUSED != 0 {
-                instr.c = (instr.c & !0xffff_ffff) | slot;
-            } else {
-                instr.c = slot;
-            }
-        });
+        self.edit_instr(def, |instr| instr.c = (instr.c & !DST_MASK) | slot);
     }
 
     fn local_set(&mut self, idx: u32, is_tee: bool) -> Result<(), WasmError> {
