@@ -30,6 +30,7 @@
 
 use crate::collections;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Once;
 
 use super::os::signal::install_platform_handler;
 
@@ -50,7 +51,7 @@ struct JitCodeRange {
 /// a read-only view; registration happens during compilation (rare).
 static mut TRAP_TABLE: Option<collections::Vec<JitCodeRange>> = None;
 static TRAP_TABLE_LOCK: AtomicBool = AtomicBool::new(false);
-static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+static INSTALL_HANDLER: Once = Once::new();
 
 /// Offset of the `trap_kind` field within `NativeContext`, set once at init.
 static TRAP_KIND_OFFSET: AtomicUsize = AtomicUsize::new(0);
@@ -211,19 +212,12 @@ pub(crate) fn install_signal_handler(
     stack_end_offset: usize,
     stack_guard_end_offset: usize,
 ) {
-    if HANDLER_INSTALLED.load(Ordering::Relaxed) {
-        return;
-    }
-    set_context_offsets(trap_kind_offset, stack_end_offset, stack_guard_end_offset);
-    if HANDLER_INSTALLED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    unsafe {
-        install_platform_handler();
-    }
+    // Returning means the handler exists: a thread that finds another one
+    // installing it waits, since the code it runs next may fault.
+    INSTALL_HANDLER.call_once(|| {
+        set_context_offsets(trap_kind_offset, stack_end_offset, stack_guard_end_offset);
+        unsafe { install_platform_handler() };
+    });
 }
 
 /// Reset debug state tracked by the signal handler.
