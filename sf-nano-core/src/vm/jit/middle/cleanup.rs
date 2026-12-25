@@ -16,8 +16,8 @@ use crate::collections;
 
 use super::ssa_ir::{
     ir::{
-        SsaBinding, SsaBlock, SsaEdge, SsaInst, SsaOp, SsaOperand, SsaProgram, SsaScalarResultLoc,
-        SsaTerminator, SsaValue,
+        SsaBinding, SsaBlock, SsaCallArgs, SsaCallOp, SsaCallOperandLoc, SsaEdge, SsaInst, SsaOp,
+        SsaOperand, SsaProgram, SsaScalarResultLoc, SsaTerminator, SsaValue,
     },
     target::SsaTarget,
 };
@@ -611,6 +611,19 @@ fn merge_goto_successor(
         *operand = substitute_operand(*operand, &subst);
     }
 
+    // The operands of a call are not in its op, but in a table of the program.
+    for inst in succ.ops.iter().filter(|inst| inst.op == SsaOp::CALL) {
+        match &mut program.call_ops[usize::from(inst.meta)] {
+            SsaCallOp::CallDirect { args, .. } => substitute_call(args, None, &subst),
+            SsaCallOp::CallIndirect { args, index, .. } => {
+                substitute_call(args, Some(index), &subst);
+            }
+            SsaCallOp::CallRef {
+                args, callee_ref, ..
+            } => substitute_call(args, Some(callee_ref), &subst),
+        }
+    }
+
     let pred = &mut program.blocks[pred_index];
     let extra_args_base = pred.extra_args.len() as u16;
     pred.extra_args.extend(succ_extra);
@@ -808,6 +821,20 @@ fn substitute_inst(
     inst
 }
 
+/// The arguments of a call, and what names its callee, if that is a value.
+fn substitute_call(
+    args: &mut SsaCallArgs,
+    callee: Option<&mut SsaCallOperandLoc>,
+    subst: &[ValueSubstitution],
+) {
+    for arg in &mut args.live_suffix {
+        arg.value = substitute_value(arg.value, subst);
+    }
+    if let Some(SsaCallOperandLoc::Live { value, .. }) = callee {
+        *value = substitute_value(*value, subst);
+    }
+}
+
 fn substitute_terminator(terminator: SsaTerminator, subst: &[ValueSubstitution]) -> SsaTerminator {
     match terminator {
         SsaTerminator::Goto(edge) => SsaTerminator::Goto(substitute_edge(edge, subst)),
@@ -832,41 +859,21 @@ fn substitute_terminator(terminator: SsaTerminator, subst: &[ValueSubstitution])
             result: substitute_scalar_result(result, subst),
             results,
         },
-        SsaTerminator::TailCallDirect {
-            callee,
-            args,
-            return_results,
-        } => SsaTerminator::TailCallDirect {
-            callee,
-            args,
-            return_results,
-        },
-        SsaTerminator::TailCallIndirect {
-            type_idx,
-            table_idx,
-            index,
-            index64,
-            args,
-            return_results,
-        } => SsaTerminator::TailCallIndirect {
-            type_idx,
-            table_idx,
-            index,
-            index64,
-            args,
-            return_results,
-        },
-        SsaTerminator::TailCallRef {
-            type_idx,
-            callee_ref,
-            args,
-            return_results,
-        } => SsaTerminator::TailCallRef {
-            type_idx,
-            callee_ref,
-            args,
-            return_results,
-        },
+        mut tail_call @ (SsaTerminator::TailCallDirect { .. }
+        | SsaTerminator::TailCallIndirect { .. }
+        | SsaTerminator::TailCallRef { .. }) => {
+            match &mut tail_call {
+                SsaTerminator::TailCallIndirect { args, index, .. } => {
+                    substitute_call(args, Some(index), subst);
+                }
+                SsaTerminator::TailCallRef {
+                    args, callee_ref, ..
+                } => substitute_call(args, Some(callee_ref), subst),
+                SsaTerminator::TailCallDirect { args, .. } => substitute_call(args, None, subst),
+                _ => {}
+            }
+            tail_call
+        }
         SsaTerminator::TrapUnreachable => SsaTerminator::TrapUnreachable,
         SsaTerminator::EhThrow { tag_idx, args } => SsaTerminator::EhThrow { tag_idx, args },
         SsaTerminator::EhThrowRef { exnref_slot } => SsaTerminator::EhThrowRef { exnref_slot },
