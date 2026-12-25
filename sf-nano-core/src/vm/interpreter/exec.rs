@@ -2879,7 +2879,6 @@ impl InterpInstance {
         let Some(handler) = act
             .func
             .exception_handlers_at(site as u32)
-            .iter()
             .copied()
             .find(|handler| handler.tag.is_none_or(|tag| tag == pending.tag))
         else {
