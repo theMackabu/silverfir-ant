@@ -49,3 +49,5 @@ if import('fs').exists('.git/HEAD')
   silverfir_inputs += files('.git/HEAD')
 endif
 silverfir_version = meson.project_version()
+# The crate builds with its interpreter alone.
+silverfir_interpreter = true
