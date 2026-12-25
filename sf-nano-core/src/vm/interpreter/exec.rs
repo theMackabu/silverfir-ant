@@ -1753,16 +1753,12 @@ impl InterpInstance {
             // Imports execute at the Rust host boundary and have no dispatch
             // cells. Publish their index-preserving `None` slots without
             // constructing an engine whose handlers can never be entered.
-            self.funcs = Some(unlinked.publish(None));
+            self.funcs = Some(unlinked.publish());
             return Ok(());
         }
 
         let engine = NativeEngine::new();
         let mut scratch = LinkScratch::default();
-        #[cfg(test)]
-        let test_code = Some(unlinked.clone_code_for_oracle());
-        #[cfg(not(test))]
-        let test_code = None;
         let br_entry_count = unlinked.br_entry_count();
         let instrs = unlinked.take_code();
         let mut plan = LinkPlan::from_instr_arena(instrs, function_count, br_entry_count);
@@ -1926,7 +1922,7 @@ impl InterpInstance {
             }
         }
 
-        self.funcs = Some(unlinked.publish(test_code));
+        self.funcs = Some(unlinked.publish());
 
         self.native = Some(NativeState {
             engine,
@@ -4676,6 +4672,7 @@ fn wasm_max_f64(a: f64, b: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::module::Module;
+    use crate::vm::interpreter::predecode::tests::{predecode_module, TestFunction};
     use core::cell::Cell;
     use std::format;
     use std::vec::Vec as StdVec;
@@ -4748,14 +4745,18 @@ mod tests {
         (bin, ())
     }
 
+    /// The functions of an instance with the instructions they were linked from.
+    fn predecoded(instance: &InterpInstance) -> Vec<Option<TestFunction>> {
+        predecode_module(&instance.module, &instance.tags).expect("predecoded before")
+    }
+
     fn linked_cell_for_op(
         instance: &InterpInstance,
         func_index: usize,
         op: Op,
     ) -> (&DCell, Instr, usize) {
-        let function = instance.functions()[func_index]
-            .as_ref()
-            .expect("defined function");
+        let functions = predecoded(instance);
+        let function = functions[func_index].as_ref().expect("defined function");
         let pc = function
             .code
             .iter()
@@ -5361,6 +5362,7 @@ mod tests {
         .expect("instantiate");
 
         {
+            let functions = predecoded(&inst);
             let native = inst.native.as_ref().expect("native state");
             assert!(native.plan.call_fixups_are_drained());
 
@@ -5379,7 +5381,7 @@ mod tests {
                     cells.as_ptr() as u64,
                     "cached function base must address its arena slice"
                 );
-                let predecoded = inst.functions()[func_index].as_ref().expect("defined body");
+                let predecoded = functions[func_index].as_ref().expect("defined body");
                 assert_eq!(cells.len(), predecoded.code.len() + 1);
                 next_cell_base = Some(base + (cells.len() * core::mem::size_of::<DCell>()) as u64);
 
@@ -5615,7 +5617,8 @@ mod tests {
         )
         .expect("instantiate");
         let run = inst.find_export("run").expect("run");
-        let pair = inst.functions()[run]
+        let functions = predecoded(&inst);
+        let pair = functions[run]
             .as_ref()
             .expect("predecoded body")
             .code
@@ -5665,10 +5668,8 @@ mod tests {
         )
         .expect("instantiate");
         let run = inst.find_export("run").expect("run");
-        let code = &inst.functions()[run]
-            .as_ref()
-            .expect("predecoded body")
-            .code;
+        let functions = predecoded(&inst);
+        let code = &functions[run].as_ref().expect("predecoded body").code;
         let pair = code
             .iter()
             .find(|ins| ins.op == Op::MovPair && ins.c == 1u64 << 32)
