@@ -268,9 +268,12 @@ mod tests {
 
     #[test]
     fn memory_is_enclosed_by_inaccessible_ranges_as_it_grows() {
-        // Neighbours on either side must not end up inside a guard.
+        // Neighbours on either side must not end up inside a guard. Linux tends
+        // to place the next mapping right below the last one, and a plain
+        // allocation there is writable, unlike the end of another memory.
         let _before = GuardPageMemory::new(1).unwrap();
         let mut memory = GuardPageMemory::new(0).unwrap();
+        let _writable = std::vec::Vec::<u8>::with_capacity(1 << 30);
         let _after = GuardPageMemory::new(1).unwrap();
         for grow in [0, 1, 3] {
             memory.grow(grow).unwrap();
