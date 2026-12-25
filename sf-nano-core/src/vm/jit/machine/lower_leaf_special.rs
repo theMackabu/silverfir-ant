@@ -4,8 +4,6 @@ use crate::collections;
 #[cfg(sf_has_simd)]
 use crate::opcodes::OpcodeFD;
 
-#[cfg(sf_has_simd)]
-use crate::vm::jit::middle::ssa_ir::ir::DecodedOperand;
 use crate::{
     error::WasmError,
     vm::{
@@ -18,7 +16,7 @@ use crate::{
         },
         jit::middle::{
             frame::FrameSpan,
-            ssa_ir::ir::{SsaOperand, SsaValue},
+            ssa_ir::ir::{DecodedOperand, SsaOperand, SsaValue},
         },
         jit::runtime::layout::native_runtime_abi_layout,
         jit::wasm::primitive_op::PrimitiveOpKind,
@@ -47,16 +45,25 @@ impl<'a> BlockLowerContext<'a> {
         Ok((self.use_value(value)?, None))
     }
 
-    /// A table index in one GP word. A 64-bit table's index takes the shape
-    /// of a 64-bit memory address: a pair on a 32-bit host, where a nonzero
-    /// high word is past the end of any table the host can hold, so it
-    /// traps here and the low word goes on to the bounds check.
+    /// A table index in one GP word.
     fn use_table_index_word(&mut self, value: SsaValue) -> Result<MachineReg, WasmError> {
+        self.use_index_word(value, MachineTrapKind::TableOutOfBounds)
+    }
+
+    /// An index or length in one GP word. For a 64-bit memory or table it is a
+    /// pair on a 32-bit host, where a nonzero high word is past the end of
+    /// anything the host can hold: it traps here, and the low word goes on to
+    /// the bounds check.
+    fn use_index_word(
+        &mut self,
+        value: SsaValue,
+        trap: MachineTrapKind,
+    ) -> Result<MachineReg, WasmError> {
         let (index, hi) = self.use_memory_index_word(value)?;
         if let Some(hi) = hi {
             self.emit_machine_inst(MachineInst {
                 kind: MachineInstKind::TrapIf {
-                    kind: MachineTrapKind::TableOutOfBounds,
+                    kind: trap,
                     cond: MachineBranchCond::IntCompare {
                         width: self.gp_word_int_width(),
                         kind: MachineCompareKind::Ne,
@@ -68,6 +75,25 @@ impl<'a> BlockLowerContext<'a> {
             });
         }
         Ok(index)
+    }
+
+    /// Like [`Self::use_index_word`], for the operands of bulk ops, which may
+    /// be constants. A constant that needs two words becomes the largest one
+    /// word can hold, which is out of bounds as an offset and as a length.
+    fn lower_index_operand(
+        &mut self,
+        operand: SsaOperand,
+        trap: MachineTrapKind,
+    ) -> Result<MachineValue, WasmError> {
+        if let DecodedOperand::Value(value) = operand.decode() {
+            return Ok(MachineValue::Reg(self.use_index_word(value, trap)?));
+        }
+        Ok(match self.lower_operand(operand)? {
+            MachineValue::Imm64(value) if self.gp_reg_width() == 4 => {
+                MachineValue::Imm64(value.min(u64::from(u32::MAX)))
+            }
+            value => value,
+        })
     }
 
     fn memory_index_is_64(&self, value: SsaValue) -> bool {
@@ -262,10 +288,11 @@ impl<'a> BlockLowerContext<'a> {
         mem_idx: u32,
         args: &[SsaOperand],
     ) -> Result<(), WasmError> {
+        let trap = MachineTrapKind::MemoryOutOfBounds;
         let (dest, val, len) = three_args(args)?;
-        let dest = self.lower_operand(dest)?;
+        let dest = self.lower_index_operand(dest, trap)?;
         let val = self.lower_operand(val)?;
-        let len = self.lower_operand(len)?;
+        let len = self.lower_index_operand(len, trap)?;
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::MemoryFill {
                 mem_idx,
@@ -283,10 +310,11 @@ impl<'a> BlockLowerContext<'a> {
         src_mem: u32,
         args: &[SsaOperand],
     ) -> Result<(), WasmError> {
+        let trap = MachineTrapKind::MemoryOutOfBounds;
         let (dest, src, len) = three_args(args)?;
-        let dest = self.lower_operand(dest)?;
-        let src = self.lower_operand(src)?;
-        let len = self.lower_operand(len)?;
+        let dest = self.lower_index_operand(dest, trap)?;
+        let src = self.lower_index_operand(src, trap)?;
+        let len = self.lower_index_operand(len, trap)?;
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::MemoryCopy {
                 dst_mem,
@@ -305,10 +333,11 @@ impl<'a> BlockLowerContext<'a> {
         data_idx: u32,
         args: &[SsaOperand],
     ) -> Result<(), WasmError> {
+        let trap = MachineTrapKind::MemoryOutOfBounds;
         let (dest, src, len) = three_args(args)?;
-        let dest = self.lower_operand(dest)?;
-        let src = self.lower_operand(src)?;
-        let len = self.lower_operand(len)?;
+        let dest = self.lower_index_operand(dest, trap)?;
+        let src = self.lower_index_operand(src, trap)?;
+        let len = self.lower_index_operand(len, trap)?;
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::MemoryInit {
                 mem_idx,
@@ -419,10 +448,11 @@ impl<'a> BlockLowerContext<'a> {
         table_idx: u32,
         args: &[SsaOperand],
     ) -> Result<(), WasmError> {
+        let trap = MachineTrapKind::TableOutOfBounds;
         let (start, val, len) = three_args(args)?;
-        let start = self.lower_operand(start)?;
+        let start = self.lower_index_operand(start, trap)?;
         let val = self.lower_operand(val)?;
-        let len = self.lower_operand(len)?;
+        let len = self.lower_index_operand(len, trap)?;
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::TableFill {
                 table_idx,
@@ -440,10 +470,11 @@ impl<'a> BlockLowerContext<'a> {
         src_tbl: u32,
         args: &[SsaOperand],
     ) -> Result<(), WasmError> {
+        let trap = MachineTrapKind::TableOutOfBounds;
         let (dest, src, len) = three_args(args)?;
-        let dest = self.lower_operand(dest)?;
-        let src = self.lower_operand(src)?;
-        let len = self.lower_operand(len)?;
+        let dest = self.lower_index_operand(dest, trap)?;
+        let src = self.lower_index_operand(src, trap)?;
+        let len = self.lower_index_operand(len, trap)?;
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::TableCopy {
                 dst_tbl,
@@ -462,10 +493,11 @@ impl<'a> BlockLowerContext<'a> {
         elem_idx: u32,
         args: &[SsaOperand],
     ) -> Result<(), WasmError> {
+        let trap = MachineTrapKind::TableOutOfBounds;
         let (dest, src, len) = three_args(args)?;
-        let dest = self.lower_operand(dest)?;
-        let src = self.lower_operand(src)?;
-        let len = self.lower_operand(len)?;
+        let dest = self.lower_index_operand(dest, trap)?;
+        let src = self.lower_index_operand(src, trap)?;
+        let len = self.lower_index_operand(len, trap)?;
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::TableInit {
                 table_idx,

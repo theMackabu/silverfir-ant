@@ -150,3 +150,33 @@ fn bulk_table_indices_keep_their_declared_widths() {
         check_bulk_indices(true, budget);
     }
 }
+
+/// Offsets and lengths written as constants that need more than 32 bits.
+#[test]
+fn constant_bulk_indices_keep_their_upper_half() {
+    let over = "(i64.const 0x100000000)";
+    let zero = "(i64.const 0)";
+    for op in ["memory.fill", "memory.copy", "table.fill", "table.copy"] {
+        let value = match op {
+            "memory.fill" => Some("(i32.const 7)"),
+            "table.fill" => Some("(ref.null func)"),
+            _ => None,
+        };
+        let mut cases = vec![(zero, zero, false), (over, zero, true), (zero, over, true)];
+        cases.push((over, over, true));
+        for (offset, len, traps) in cases {
+            let wasm = wat::parse_str(format!(
+                "(module (memory i64 1) (table i64 2 funcref)
+                    (func (export \"run\") ({op} {offset} {} {len})))",
+                value.unwrap_or(zero)
+            ))
+            .unwrap();
+            for &tier in Tier::ALL {
+                let engine = Engine::new(Config::new().tier(tier)).unwrap();
+                let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+                let result = instance.invoke("run", &[]);
+                assert_eq!(result.is_err(), traps, "{tier:?} {op} {offset} {len}");
+            }
+        }
+    }
+}
