@@ -337,7 +337,11 @@ fn parse_valtype(payload: &mut Payload) -> Result<ValueType, WasmError> {
 }
 
 fn parse_resulttype(payload: &mut Payload) -> Result<collections::Vec<ValueType>, WasmError> {
-    parse_vec(payload, parse_valtype)
+    let types = parse_vec(payload, parse_valtype)?;
+    if types.len() > constants::MAX_FUNCTION_VALUES {
+        return Err(WasmError::invalid("too many parameters or results"));
+    }
+    Ok(types)
 }
 
 fn narrow_memory_limit_u32(value: u32) -> Result<usize, WasmError> {

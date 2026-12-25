@@ -278,3 +278,27 @@ fn large_tables() {
     assert_accepted("growing to the limit", &table(1, LIMIT - 1, [1, 0]));
     assert_accepted("growing beyond it", &table(1, LIMIT, [minus_one, 0]));
 }
+
+/// More than 65535 values do not fit the slot numbers of the compiler.
+#[test]
+fn functions_with_many_parameters_and_results() {
+    let function = |params: usize, results: usize| {
+        let types = [
+            vec![1, FUNC],
+            leb(params),
+            vec![I32; params],
+            leb(results),
+            vec![I32; results],
+        ];
+        let body = [vec![0], [0x20, 0].repeat(results), vec![0x0b]].concat();
+        module(&[
+            (1, types.concat()),
+            (3, vec![1, 0]),
+            (10, [vec![1], leb(body.len()), body].concat()),
+        ])
+    };
+    assert_accepted("1000 of each", &function(1000, 1000));
+    assert_refused("1001 parameters", &function(1001, 1));
+    assert_refused("1001 results", &function(1, 1001));
+    assert_refused("70000 parameters", &function(70_000, 1));
+}

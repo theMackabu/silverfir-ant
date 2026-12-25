@@ -35,6 +35,10 @@ pub(crate) const MAX_TABLE_SIZE_64: usize = usize::MAX;
 /// WebAssembly JavaScript API. A module may still declare a larger maximum.
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 10_000_000;
 
+/// How many parameters a function or block may have, and how many results, from
+/// the limits of the WebAssembly JavaScript API.
+pub(crate) const MAX_FUNCTION_VALUES: usize = 1000;
+
 /// How deep a chain of subtypes may be, from the limits of the WebAssembly
 /// JavaScript API. A type without a supertype has depth 0.
 pub(crate) const MAX_SUBTYPE_DEPTH: usize = 63;
