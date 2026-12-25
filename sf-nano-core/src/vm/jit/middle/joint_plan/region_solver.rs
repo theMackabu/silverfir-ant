@@ -769,17 +769,27 @@ fn solve_bank(
         );
     }
 
-    let parent_selection = collections::vec![false; cell_meta.len()];
-    extract_feasible_states(
-        0,
-        &parent_selection,
-        &slots,
-        regions,
-        cell_meta,
-        &capacities,
-        &slot_dps,
-        selected,
-    );
+    // Regions are numbered before the ones inside them, so a region's parent is
+    // done when its turn comes. This does not recurse: a guest decides how deep
+    // its loops nest, and would overflow the native stack.
+    let mut parents = collections::vec![0; regions.nodes.len()];
+    for (region_id, region) in regions.nodes.iter().enumerate() {
+        for &child in &region.children {
+            parents[child] = region_id;
+        }
+    }
+    for region_id in 0..regions.nodes.len() {
+        let (done, rest) = selected.split_at_mut(region_id);
+        extract_feasible_states(
+            region_id,
+            done.get(parents[region_id]).map(|parent| parent.as_slice()),
+            &slots,
+            cell_meta,
+            capacities[region_id],
+            &slot_dps,
+            &mut rest[0],
+        );
+    }
 }
 
 fn compute_slot_dp(
@@ -813,17 +823,17 @@ fn compute_slot_dp(
     }
 }
 
+/// Chooses the residents of one region, given those of its parent, which the
+/// root does not have.
 fn extract_feasible_states(
     region_id: usize,
-    parent_selection: &[bool],
+    parent_selection: Option<&[bool]>,
     bank_slots: &[usize],
-    regions: &RegionTree,
     cell_meta: &[CellMeta],
-    capacities: &[usize],
+    cap: usize,
     slot_dps: &[SlotDp],
-    selected: &mut [collections::Vec<bool>],
+    selected: &mut [bool],
 ) {
-    let cap = capacities[region_id];
     let neg_inf = f64::NEG_INFINITY;
     let row_len = cap + 1;
     // Backtracking needs every take/not-take decision, but the value DP reads
@@ -841,13 +851,8 @@ fn extract_feasible_states(
     // appears in both branches). Order items by descending resident-subtree
     // potential so a tie commits continuity to the slot with the most to lose
     // downstream, then by slot index for determinism.
-    let parent_state_for = |slot_index: usize| {
-        if region_id == 0 {
-            0
-        } else {
-            usize::from(parent_selection[slot_index])
-        }
-    };
+    let parent_state_for =
+        |slot_index: usize| parent_selection.map_or(0, |parent| usize::from(parent[slot_index]));
     let mut order = (0..bank_slots.len()).collect::<collections::Vec<_>>();
     order.sort_unstable_by(|&a, &b| {
         let pot_a = slot_dps[a].force_value[region_id][parent_state_for(bank_slots[a])][1];
@@ -891,24 +896,10 @@ fn extract_feasible_states(
     for row in (0..order.len()).rev() {
         let slot_index = bank_slots[order[row]];
         let chose_resident = take[(row + 1) * row_len + used];
-        selected[region_id][slot_index] = chose_resident;
+        selected[slot_index] = chose_resident;
         if chose_resident {
             used = used.saturating_sub(cell_meta[slot_index].units);
         }
-    }
-
-    for &child in &regions.nodes[region_id].children {
-        let parent_snapshot = selected[region_id].clone();
-        extract_feasible_states(
-            child,
-            &parent_snapshot,
-            bank_slots,
-            regions,
-            cell_meta,
-            capacities,
-            slot_dps,
-            selected,
-        );
     }
 }
 
