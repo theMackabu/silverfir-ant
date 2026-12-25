@@ -484,6 +484,8 @@ struct DecodeContext<'a> {
     type_stack: collections::Vec<ValueType>,
     exn_tag_stack: collections::Vec<Option<u32>>,
     local_exn_tags: collections::Vec<Option<u32>>,
+    /// Types of locals added behind the function's own, for `fold_wide_offset`.
+    scratch_locals: collections::Vec<ValueType>,
     last_static_exn_tag: Option<u32>,
     /// Per-op result types for calls and typed blocks.
     op_result_types: BTreeMap<usize, collections::Vec<ValueType>>,
@@ -512,6 +514,7 @@ impl<'a> DecodeContext<'a> {
             type_stack: collections::Vec::new(),
             exn_tag_stack: collections::Vec::new(),
             local_exn_tags: collections::vec![None; compile.local_count as usize],
+            scratch_locals: collections::Vec::new(),
             last_static_exn_tag: None,
             op_result_types: BTreeMap::new(),
         }
@@ -1188,12 +1191,14 @@ impl<'a> DecodeContext<'a> {
     }
 
     fn finish(self) -> SemanticProgram {
+        let mut local_types: collections::Vec<_> = self.compile.local_types.to_vec().into();
+        local_types.extend_from_slice(&self.scratch_locals);
         self.builder.finish(
             self.compile.params,
             self.compile.results,
-            self.compile.local_count,
+            self.compile.local_count + self.scratch_locals.len() as u16,
             self.max_height as u16,
-            self.compile.local_types.to_vec().into(),
+            local_types,
             self.compile.result_types.to_vec().into(),
             self.op_result_types,
         )
@@ -1432,87 +1437,77 @@ impl<'a> DecodeContext<'a> {
             OP(I32_LOAD) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::I32Load {
                 offset,
                 memidx,
-            }),
+            })?,
             OP(I64_LOAD) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::I64Load {
                 offset,
                 memidx,
-            }),
+            })?,
             OP(F32_LOAD) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::F32Load {
                 offset,
                 memidx,
-            }),
+            })?,
             OP(F64_LOAD) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::F64Load {
                 offset,
                 memidx,
-            }),
-            OP(I32_LOAD8_S) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::I32Load8S {
-                offset,
-                memidx,
-            }),
-            OP(I32_LOAD8_U) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::I32Load8U {
-                offset,
-                memidx,
-            }),
+            })?,
+            OP(I32_LOAD8_S) => self.handle_load(imm, |offset, memidx| {
+                PrimitiveOpKind::I32Load8S { offset, memidx }
+            })?,
+            OP(I32_LOAD8_U) => self.handle_load(imm, |offset, memidx| {
+                PrimitiveOpKind::I32Load8U { offset, memidx }
+            })?,
             OP(I32_LOAD16_S) => self.handle_load(imm, |offset, memidx| {
                 PrimitiveOpKind::I32Load16S { offset, memidx }
-            }),
+            })?,
             OP(I32_LOAD16_U) => self.handle_load(imm, |offset, memidx| {
                 PrimitiveOpKind::I32Load16U { offset, memidx }
-            }),
-            OP(I64_LOAD8_S) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::I64Load8S {
-                offset,
-                memidx,
-            }),
-            OP(I64_LOAD8_U) => self.handle_load(imm, |offset, memidx| PrimitiveOpKind::I64Load8U {
-                offset,
-                memidx,
-            }),
+            })?,
+            OP(I64_LOAD8_S) => self.handle_load(imm, |offset, memidx| {
+                PrimitiveOpKind::I64Load8S { offset, memidx }
+            })?,
+            OP(I64_LOAD8_U) => self.handle_load(imm, |offset, memidx| {
+                PrimitiveOpKind::I64Load8U { offset, memidx }
+            })?,
             OP(I64_LOAD16_S) => self.handle_load(imm, |offset, memidx| {
                 PrimitiveOpKind::I64Load16S { offset, memidx }
-            }),
+            })?,
             OP(I64_LOAD16_U) => self.handle_load(imm, |offset, memidx| {
                 PrimitiveOpKind::I64Load16U { offset, memidx }
-            }),
+            })?,
             OP(I64_LOAD32_S) => self.handle_load(imm, |offset, memidx| {
                 PrimitiveOpKind::I64Load32S { offset, memidx }
-            }),
+            })?,
             OP(I64_LOAD32_U) => self.handle_load(imm, |offset, memidx| {
                 PrimitiveOpKind::I64Load32U { offset, memidx }
-            }),
+            })?,
 
-            OP(I32_STORE) => self.handle_store(imm, |offset, memidx| PrimitiveOpKind::I32Store {
-                offset,
-                memidx,
-            }),
-            OP(I64_STORE) => self.handle_store(imm, |offset, memidx| PrimitiveOpKind::I64Store {
-                offset,
-                memidx,
-            }),
-            OP(F32_STORE) => self.handle_store(imm, |offset, memidx| PrimitiveOpKind::F32Store {
-                offset,
-                memidx,
-            }),
-            OP(F64_STORE) => self.handle_store(imm, |offset, memidx| PrimitiveOpKind::F64Store {
-                offset,
-                memidx,
-            }),
-            OP(I32_STORE8) => self.handle_store(imm, |offset, memidx| PrimitiveOpKind::I32Store8 {
-                offset,
-                memidx,
-            }),
+            OP(I32_STORE) => self.handle_store(imm, |offset, memidx| {
+                PrimitiveOpKind::I32Store { offset, memidx }
+            })?,
+            OP(I64_STORE) => self.handle_store(imm, |offset, memidx| {
+                PrimitiveOpKind::I64Store { offset, memidx }
+            })?,
+            OP(F32_STORE) => self.handle_store(imm, |offset, memidx| {
+                PrimitiveOpKind::F32Store { offset, memidx }
+            })?,
+            OP(F64_STORE) => self.handle_store(imm, |offset, memidx| {
+                PrimitiveOpKind::F64Store { offset, memidx }
+            })?,
+            OP(I32_STORE8) => self.handle_store(imm, |offset, memidx| {
+                PrimitiveOpKind::I32Store8 { offset, memidx }
+            })?,
             OP(I32_STORE16) => self.handle_store(imm, |offset, memidx| {
                 PrimitiveOpKind::I32Store16 { offset, memidx }
-            }),
-            OP(I64_STORE8) => self.handle_store(imm, |offset, memidx| PrimitiveOpKind::I64Store8 {
-                offset,
-                memidx,
-            }),
+            })?,
+            OP(I64_STORE8) => self.handle_store(imm, |offset, memidx| {
+                PrimitiveOpKind::I64Store8 { offset, memidx }
+            })?,
             OP(I64_STORE16) => self.handle_store(imm, |offset, memidx| {
                 PrimitiveOpKind::I64Store16 { offset, memidx }
-            }),
+            })?,
             OP(I64_STORE32) => self.handle_store(imm, |offset, memidx| {
                 PrimitiveOpKind::I64Store32 { offset, memidx }
-            }),
+            })?,
 
             OP(MEMORY_SIZE) => {
                 if let Immediate::MemoryIndex(mem_idx) = imm {
@@ -2543,20 +2538,90 @@ impl<'a> DecodeContext<'a> {
         &mut self,
         imm: &Immediate,
         make_kind: impl FnOnce(u32, u32) -> PrimitiveOpKind,
-    ) {
+    ) -> Result<(), WasmError> {
         if let Immediate::MemArg { memidx, offset, .. } = imm {
-            self.handle_primitive(make_kind(*offset as u32, *memidx));
+            let offset = self.fold_wide_offset(*offset, false)?;
+            self.handle_primitive(make_kind(offset, *memidx));
         }
+        Ok(())
     }
 
     fn handle_store(
         &mut self,
         imm: &Immediate,
         make_kind: impl FnOnce(u32, u32) -> PrimitiveOpKind,
-    ) {
+    ) -> Result<(), WasmError> {
         if let Immediate::MemArg { memidx, offset, .. } = imm {
-            self.handle_primitive(make_kind(*offset as u32, *memidx));
+            let offset = self.fold_wide_offset(*offset, true)?;
+            self.handle_primitive(make_kind(offset, *memidx));
         }
+        Ok(())
+    }
+
+    /// The offset to encode in a memory access. The IR holds 32 bits, but an
+    /// access to a 64-bit memory may name more. Such an offset is added to the
+    /// address on the stack instead. A sum past 64 bits becomes the highest
+    /// address, which no memory contains.
+    fn fold_wide_offset(&mut self, offset: u64, value_above: bool) -> Result<u32, WasmError> {
+        if let Ok(offset) = u32::try_from(offset) {
+            return Ok(offset);
+        }
+        if self.unreachable {
+            return Ok(0);
+        }
+        let value_type = self.type_stack.last().copied().filter(|_| value_above);
+        let value = match value_type {
+            Some(ty) => Some(self.scratch_local(ty, 0)?),
+            None => None,
+        };
+        // A stored i64 has the same type as the address and must not share.
+        let first = usize::from(value_type == Some(ValueType::I64));
+        let address = self.scratch_local(ValueType::I64, first)?;
+        let sum = self.scratch_local(ValueType::I64, first + 1)?;
+
+        if let Some(value) = value {
+            self.set_scratch(value);
+        }
+        self.set_scratch(address);
+        self.get_scratch(address, ValueType::I64);
+        self.handle_primitive(PrimitiveOpKind::I64Const { value: offset });
+        self.handle_primitive(PrimitiveOpKind::I64Add);
+        self.set_scratch(sum);
+        self.handle_primitive(PrimitiveOpKind::I64Const { value: u64::MAX });
+        self.get_scratch(sum, ValueType::I64);
+        self.get_scratch(sum, ValueType::I64);
+        self.get_scratch(address, ValueType::I64);
+        self.handle_primitive(PrimitiveOpKind::I64LtU);
+        self.handle_primitive(PrimitiveOpKind::Select);
+        if let (Some(value), Some(ty)) = (value, value_type) {
+            self.get_scratch(value, ty);
+        }
+        Ok(0)
+    }
+
+    /// The `nth` added local of type `ty`.
+    fn scratch_local(&mut self, ty: ValueType, nth: usize) -> Result<u16, WasmError> {
+        let mut same_type =
+            (0..self.scratch_locals.len()).filter(|&i| self.scratch_locals[i] == ty);
+        let index = match same_type.nth(nth) {
+            Some(index) => index,
+            None => {
+                self.scratch_locals.push(ty);
+                self.scratch_locals.len() - 1
+            }
+        };
+        u16::try_from(usize::from(self.compile.local_count) + index)
+            .map_err(|_| WasmError::exhaustion("function has too many locals"))
+    }
+
+    fn set_scratch(&mut self, idx: u16) {
+        self.pop_typed_values(1);
+        self.push_op(SemanticOpKind::LocalSet { idx });
+    }
+
+    fn get_scratch(&mut self, idx: u16, ty: ValueType) {
+        self.push_op(SemanticOpKind::LocalGet { idx });
+        self.push_typed_value(ty);
     }
 }
 
