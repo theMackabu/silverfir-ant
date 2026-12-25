@@ -66,10 +66,10 @@ const REG_PLAN: RegPlan = RegPlan {
         X86Reg::R9,
         X86Reg::R10,
         X86Reg::RCX,
+        X86Reg::R11,
         X86Reg::R14,
         X86Reg::R15,
         X86Reg::R13,
-        X86Reg::R11,
     ],
     // x86_64 ordinary lowering sometimes requires these exact registers.
     // They are backend-owned and tracked locally, not handed out by regalloc.
@@ -128,9 +128,9 @@ pub(super) const FP_MERGE_SOURCE: u32 = REG_PLAN.fp_scratch[1];
 const SCALAR_CALL_SCRATCH_SLOTS: u16 = 3;
 
 // Lane-class widths over `REG_PLAN.gp_dynamic`, in positional order.
-const GP_VOLATILE_DYNAMIC: u8 = 6;
+const GP_VOLATILE_DYNAMIC: u8 = 7;
 const GP_PRESERVED_DYNAMIC: u8 = 3;
-const GP_INTERNAL_SCRATCH: u8 = 1;
+const GP_INTERNAL_SCRATCH: u8 = 0;
 const GP_ARG_LANES: u8 = 4;
 const FP_ARG_LANES: u8 = 4;
 
