@@ -18,7 +18,7 @@ use crate::{
             cell::{CellId, CellSet},
             cfg::{CfgBlockId, SemanticCfg},
             discipline,
-            frame::{FrameLayoutPlan, FrameSlot, FrameSpan},
+            frame::{span_slots, value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
             joint_plan::{
                 init_locals::locals_reads_before_write, CellAccessDecision, CellAccessQuery,
                 JointPlanner,
@@ -203,9 +203,7 @@ pub(crate) fn rewrite_function(
         let cell_types = core::mem::take(&mut semantic.local_types);
         let result_types = core::mem::take(&mut semantic.result_types);
         drop(semantic);
-        let cell_homes = (0..cell_types.len() as u16)
-            .map(|i| frame.local_slot(i))
-            .collect();
+        let cell_homes = frame.local_homes(&cell_types).collect();
         return Ok(SsaProgram {
             entry: SsaTarget(0),
             blocks: collections::Vec::new(),
@@ -361,9 +359,7 @@ pub(crate) fn rewrite_function(
     let result_types = core::mem::take(&mut semantic.result_types);
     drop(semantic);
 
-    let cell_homes = (0..cell_types.len() as u16)
-        .map(|i| frame.local_slot(i))
-        .collect();
+    let cell_homes = frame.local_homes(&cell_types).collect();
     let mut program = SsaProgram {
         entry: SsaTarget(cfg.entry.0),
         cell_types,
@@ -1007,13 +1003,13 @@ fn lower_call_direct(
     config: BackendConfig,
 ) -> Result<(), WasmError> {
     let stack_base = state.height().saturating_sub(params);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let live_result = live_scalar_call_result(config, results, result_types, values);
     let call_idx = builder.push_call_op(SsaCallOp::CallDirect {
         callee,
         args,
-        results: FrameSpan::new(call_base, results),
+        results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
     })?;
     match live_result {
@@ -1056,12 +1052,12 @@ fn lower_call_indirect(
 ) -> Result<(), WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let index = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     let call_idx = builder.push_call_op(SsaCallOp::CallIndirect {
         type_idx,
@@ -1069,7 +1065,7 @@ fn lower_call_indirect(
         index,
         index64,
         args,
-        results: FrameSpan::new(call_base, results),
+        results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
     })?;
     let live_result = live_scalar_call_result(config, results, result_types, values);
@@ -1103,18 +1099,18 @@ fn lower_call_ref(
 ) -> Result<(), WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let callee_ref = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     let call_idx = builder.push_call_op(SsaCallOp::CallRef {
         type_idx,
         callee_ref,
         args,
-        results: FrameSpan::new(call_base, results),
+        results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
     })?;
     let live_result = live_scalar_call_result(config, results, result_types, values);
@@ -1160,7 +1156,7 @@ fn lower_alloc_exn_ref(
     builder: &mut ProgramBuilder,
 ) -> Result<(), WasmError> {
     // The discipline has spilled the payload to its operand slots.
-    let payload = frame.operand_slot(state.height().saturating_sub(arity));
+    let payload = call_base_slot(frame, state, arity);
     lower_primitive(
         semantic,
         &PrimitiveOpKind::EhAllocExnRef {
@@ -1182,16 +1178,17 @@ fn lower_tail_call_direct(
     callee: u32,
     params: u16,
     results: u16,
+    result_types: &[ValueType],
     frame: FrameLayoutPlan,
     state: &BlockState,
 ) -> Result<SsaTerminator, WasmError> {
     let stack_base = state.height().saturating_sub(params);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     Ok(SsaTerminator::TailCallDirect {
         callee,
         args,
-        return_results: return_results(frame, results),
+        return_results: return_results(results, result_types),
     })
 }
 
@@ -1201,17 +1198,18 @@ fn lower_tail_call_indirect(
     index64: bool,
     params: u16,
     results: u16,
+    result_types: &[ValueType],
     frame: FrameLayoutPlan,
     state: &BlockState,
 ) -> Result<SsaTerminator, WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let index = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     Ok(SsaTerminator::TailCallIndirect {
         type_idx,
@@ -1219,7 +1217,7 @@ fn lower_tail_call_indirect(
         index,
         index64,
         args,
-        return_results: return_results(frame, results),
+        return_results: return_results(results, result_types),
     })
 }
 
@@ -1227,28 +1225,30 @@ fn lower_tail_call_ref(
     type_idx: u32,
     params: u16,
     results: u16,
+    result_types: &[ValueType],
     frame: FrameLayoutPlan,
     state: &BlockState,
 ) -> Result<SsaTerminator, WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let callee_ref = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     Ok(SsaTerminator::TailCallRef {
         type_idx,
         callee_ref,
         args,
-        return_results: return_results(frame, results),
+        return_results: return_results(results, result_types),
     })
 }
 
-fn call_base_slot(frame: FrameLayoutPlan, stack_height: u16, consumed: u16) -> FrameSlot {
-    frame.operand_slot(stack_height.saturating_sub(consumed))
+/// The slot of the lowest of the top `consumed` operands.
+fn call_base_slot(frame: FrameLayoutPlan, state: &BlockState, consumed: u16) -> FrameSlot {
+    state.operand_slot(frame, state.height().saturating_sub(consumed))
 }
 
 fn capture_call_args(
@@ -1260,12 +1260,14 @@ fn capture_call_args(
     let mut live_suffix = collections::Vec::new();
     let mut param_types = collections::Vec::with_capacity(params as usize);
     let mut stack_prefix_count = params;
+    let mut next_slot = frame_base;
     for param_index in 0..params {
-        let slot = frame_base.advance(param_index);
+        let slot = next_slot;
         let stack_index = stack_base.saturating_add(param_index);
         let ty = state
             .type_at_stack_index(stack_index)
             .unwrap_or(ValueType::I64);
+        next_slot = slot.advance(value_slots(ty));
         param_types.push(ty);
         if let Some(value) = state.value_at_stack_index(stack_index) {
             if stack_prefix_count == params {
@@ -1383,25 +1385,26 @@ fn split_ref_value_for_cast_test(
     (cond_ref, source_ref, cast_ref)
 }
 
+/// Where the target of a branch expects the top `arity` values of `state`,
+/// after dropping the `stack_drop` values below them.
 fn branch_payload(
     frame: FrameLayoutPlan,
-    current_height: u16,
+    state: &BlockState,
     stack_drop: u32,
     arity: u16,
 ) -> Option<FrameSpan> {
     if arity == 0 {
         None
     } else {
-        let base = current_height
-            .saturating_sub(stack_drop as u16)
-            .saturating_sub(arity);
-        Some(FrameSpan::new(frame.operand_slot(base), arity))
+        let top = state.height().saturating_sub(arity);
+        let base = top.saturating_sub(stack_drop as u16);
+        let slots = state.operand_span(frame, top, arity).count;
+        Some(FrameSpan::new(state.operand_slot(frame, base), slots))
     }
 }
 
-fn return_results(frame: FrameLayoutPlan, results: u16) -> Option<FrameSpan> {
-    let _ = frame;
-    (results != 0).then(|| FrameSpan::new(FrameSlot(0), results))
+fn return_results(results: u16, types: &[ValueType]) -> Option<FrameSpan> {
+    (results != 0).then(|| FrameSpan::new(FrameSlot(0), span_slots(results, types)))
 }
 
 struct LoweredTerminator {
@@ -1633,7 +1636,7 @@ fn lower_block_terminator(
         }
         SemanticOpKind::Throw { tag_idx, arity } => {
             publish_payload_prefix(0, *arity, *arity, state, frame, values)?;
-            let args = FrameSpan::new(call_base_slot(frame, state.height(), *arity), *arity);
+            let args = state.operand_span(frame, state.height().saturating_sub(*arity), *arity);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrow {
                 tag_idx: *tag_idx,
                 args,
@@ -1641,7 +1644,7 @@ fn lower_block_terminator(
         }
         SemanticOpKind::ThrowRef => {
             publish_payload_prefix(0, 1, 1, state, frame, values)?;
-            let exnref_slot = call_base_slot(frame, state.height(), 1);
+            let exnref_slot = call_base_slot(frame, state, 1);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrowRef {
                 exnref_slot,
             }))
@@ -1728,7 +1731,7 @@ fn lower_block_terminator(
                 state,
                 EdgeMapping::TakenBranch {
                     stack_drop: *stack_drop,
-                    payload: branch_payload(frame, state.height(), *stack_drop, *arity),
+                    payload: branch_payload(frame, state, *stack_drop, *arity),
                 },
                 frame,
                 values,
@@ -1772,7 +1775,7 @@ fn lower_block_terminator(
             ref_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, refined) = split_ref_value_for_null_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -1812,7 +1815,7 @@ fn lower_block_terminator(
             ref_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, refined) = split_ref_value_for_null_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -1853,7 +1856,7 @@ fn lower_block_terminator(
             cast_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, source_ref, cast_ref) = split_ref_value_for_cast_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -1897,7 +1900,7 @@ fn lower_block_terminator(
             cast_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, source_ref, cast_ref) = split_ref_value_for_cast_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -2084,7 +2087,7 @@ fn lower_block_terminator(
         SemanticOpKind::Return { arity } => Ok(LoweredTerminator::new(SsaTerminator::Return {
             results: {
                 canonicalize_return_results(state, frame, values, *arity, &semantic.result_types);
-                return_results(frame, *arity)
+                return_results(*arity, &semantic.result_types)
             },
         })),
         SemanticOpKind::ReturnCallDirect {
@@ -2092,7 +2095,12 @@ fn lower_block_terminator(
             params,
             results,
         } => Ok(LoweredTerminator::new(lower_tail_call_direct(
-            *callee, *params, *results, frame, state,
+            *callee,
+            *params,
+            *results,
+            &semantic.result_types,
+            frame,
+            state,
         )?)),
         SemanticOpKind::ReturnCallIndirect {
             type_idx,
@@ -2101,14 +2109,26 @@ fn lower_block_terminator(
             params,
             results,
         } => Ok(LoweredTerminator::new(lower_tail_call_indirect(
-            *type_idx, *table_idx, *index64, *params, *results, frame, state,
+            *type_idx,
+            *table_idx,
+            *index64,
+            *params,
+            *results,
+            &semantic.result_types,
+            frame,
+            state,
         )?)),
         SemanticOpKind::ReturnCallRef {
             type_idx,
             params,
             results,
         } => Ok(LoweredTerminator::new(lower_tail_call_ref(
-            *type_idx, *params, *results, frame, state,
+            *type_idx,
+            *params,
+            *results,
+            &semantic.result_types,
+            frame,
+            state,
         )?)),
     }
 }
@@ -2148,12 +2168,10 @@ fn maybe_publish_live_window_for_targets(
         return;
     }
     let publish_count = max_target_spill_depth.saturating_sub(state.spill_depth()) as usize;
-    let base_slot = frame.operand_slot(state.spill_depth());
-    let prefix_values = state.live()[..publish_count].to_vec();
-    for (offset, value) in prefix_values.into_iter().enumerate() {
-        state
-            .ops
-            .push(SsaInst::spill(base_slot.advance(offset as u16), value));
+    for offset in 0..publish_count {
+        let slot = state.operand_slot(frame, state.spill_depth() + offset as u16);
+        let value = state.live()[offset];
+        state.ops.push(SsaInst::spill(slot, value));
     }
 }
 
@@ -2339,7 +2357,7 @@ fn edge_binding_values(
 
         match (param_ty, value_ty) {
             (ValueType::Ref(_), ValueType::Ref(_)) => {
-                let slot = frame.operand_slot(live_base.saturating_add(offset as u16));
+                let slot = state.operand_slot(frame, live_base.saturating_add(offset as u16));
                 state.ops.push(SsaInst::spill(slot, *value));
                 let rebound_value = values.fresh_typed(param_ty);
                 state.ops.push(SsaInst::fill(slot, rebound_value));
@@ -2401,28 +2419,27 @@ fn publish_payload_prefix(
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
 ) -> Result<(), WasmError> {
-    let Some(span) = branch_payload(frame, state.height(), stack_drop, arity) else {
+    let Some(span) = branch_payload(frame, state, stack_drop, arity) else {
         return Ok(());
     };
     let live = (state.live().len() as u16).min(arity);
     let first_live = arity - live;
     let payload = state.top_values(live as usize)?;
+    let first = state.height() - arity;
     for index in 0..count {
         let value = if index >= first_live {
             payload[(index - first_live) as usize]
         } else if stack_drop == 0 {
             continue;
         } else {
-            let from = state.height() - arity + index;
+            let from = first + index;
             let value = values.fresh_typed(state.stack_type(from)?);
-            state
-                .ops
-                .push(SsaInst::fill(frame.operand_slot(from), value));
+            let slot = state.operand_slot(frame, from);
+            state.ops.push(SsaInst::fill(slot, value));
             value
         };
-        state
-            .ops
-            .push(SsaInst::spill(span.start.advance(index), value));
+        let slot = state.moved_slot(frame, first, index, span.start);
+        state.ops.push(SsaInst::spill(slot, value));
     }
     Ok(())
 }
@@ -2451,7 +2468,7 @@ impl TakenEdges<'_> {
         values: &mut ValueAlloc,
     ) -> Result<SsaEdge, WasmError> {
         let in_frame = payload_values_in_frame(target, arity, self.cfg, self.planner)?;
-        let span = branch_payload(self.frame, state.height(), stack_drop, arity);
+        let span = branch_payload(self.frame, state, stack_drop, arity);
         let live = (state.live().len() as u16).min(arity);
         // Values that are in the right slots already need no block of their own.
         let in_place = in_frame == 0 || stack_drop == 0 && in_frame <= arity - live;
@@ -2480,8 +2497,9 @@ impl TakenEdges<'_> {
         let index = match known {
             Some(index) => index,
             None => {
-                let block =
-                    self.bridge(target, stack_drop, span, in_frame, &payload, state, values)?;
+                let block = self.bridge(
+                    target, stack_drop, span.start, arity, in_frame, &payload, state, values,
+                )?;
                 self.bridges.push((target, stack_drop, block));
                 self.bridges.len() - 1
             }
@@ -2499,7 +2517,8 @@ impl TakenEdges<'_> {
         &self,
         target: SemanticTarget,
         stack_drop: u32,
-        span: FrameSpan,
+        start: FrameSlot,
+        arity: u16,
         in_frame: u16,
         payload: &[SsaValue],
         state: &BlockState,
@@ -2520,20 +2539,21 @@ impl TakenEdges<'_> {
             .map(|value| values.value_type(*value))
             .collect::<collections::Vec<_>>();
         let params = values.many_typed(&types);
-        let slot = |index: usize| span.start.advance(index as u16);
+        let first = state.height() - arity;
+        let slot = |index: usize| state.moved_slot(self.frame, first, index as u16, start);
         let mut ops = collections::Vec::with_capacity(in_frame as usize);
-        let first_live = span.count as usize - params.len();
+        let first_live = arity as usize - params.len();
         let mut arguments = collections::Vec::new();
-        for index in 0..span.count as usize {
+        for index in 0..arity as usize {
             let stored = index < in_frame as usize;
             let value = if index >= first_live {
                 params[index - first_live]
             } else if stored && stack_drop == 0 {
                 continue;
             } else {
-                let from = state.height() - span.count + index as u16;
+                let from = first + index as u16;
                 let value = values.fresh_typed(state.stack_type(from)?);
-                ops.push(SsaInst::fill(self.frame.operand_slot(from), value));
+                ops.push(SsaInst::fill(state.operand_slot(self.frame, from), value));
                 value
             };
             if stored {
@@ -2593,7 +2613,7 @@ fn return_scalar_or_frame(
     values: &mut ValueAlloc,
     result_types: &[ValueType],
 ) -> Result<SsaTerminator, WasmError> {
-    let Some(results) = return_results(frame, 1) else {
+    let Some(results) = return_results(1, result_types) else {
         return Ok(SsaTerminator::Return { results: None });
     };
     let ty = result_types.first().copied().unwrap_or(ValueType::I64);
@@ -2604,7 +2624,7 @@ fn return_scalar_or_frame(
         });
     }
     let stack_index = state.height().saturating_sub(1);
-    let slot = frame.operand_slot(stack_index);
+    let slot = state.operand_slot(frame, stack_index);
     let result = if let Some(value) = state.value_at_stack_index(stack_index) {
         SsaScalarResultLoc::Live { value, ty, slot }
     } else {
@@ -2630,7 +2650,7 @@ fn canonicalize_scalar_return_result(
         return;
     }
 
-    let src = frame.operand_slot(stack_index);
+    let src = state.operand_slot(frame, stack_index);
     if src == FrameSlot(0) {
         return;
     }
@@ -2649,19 +2669,18 @@ fn canonicalize_return_results(
     if arity == 0 {
         return;
     }
-    let src = frame.operand_slot(state.height().saturating_sub(arity));
-    let dst = FrameSlot(0);
+    let mut src = call_base_slot(frame, state, arity);
+    let mut dst = FrameSlot(0);
     if src == dst {
         return;
     }
     for offset in 0..arity as usize {
-        let value = values.fresh_typed(result_types.get(offset).copied().unwrap_or(ValueType::I64));
-        state
-            .ops
-            .push(SsaInst::fill(src.advance(offset as u16), value));
-        state
-            .ops
-            .push(SsaInst::spill(dst.advance(offset as u16), value));
+        let ty = result_types.get(offset).copied().unwrap_or(ValueType::I64);
+        let value = values.fresh_typed(ty);
+        state.ops.push(SsaInst::fill(src, value));
+        state.ops.push(SsaInst::spill(dst, value));
+        src = src.advance(value_slots(ty));
+        dst = dst.advance(value_slots(ty));
     }
 }
 

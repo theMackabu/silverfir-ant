@@ -17,7 +17,7 @@ use crate::{
             budget::gp_value_budget_units,
             cell::{CellId, CellSet},
             discipline::{self, BankBudget, DisciplineDriver, Window},
-            frame::{FrameLayoutPlan, FrameSlot},
+            frame::{value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
             joint_plan::TransientContract,
             ssa_ir::ir::{SsaInst, SsaOperand, SsaValue},
         },
@@ -73,19 +73,20 @@ struct EmitDriver<'a> {
 
 impl DisciplineDriver for EmitDriver<'_> {
     fn on_spill(&mut self, base_slot: FrameSlot, count: usize) {
-        let spilled = self.live.drain(..count).collect::<collections::Vec<_>>();
-        for (offset, src) in spilled.into_iter().enumerate() {
-            self.ops
-                .push(SsaInst::spill(base_slot.advance(offset as u16), src));
+        let mut slot = base_slot;
+        for src in self.live.drain(..count) {
+            self.ops.push(SsaInst::spill(slot, src));
+            slot = slot.advance(value_slots(self.values.value_type(src)));
         }
     }
 
     fn on_fill(&mut self, base_slot: FrameSlot, types: &[ValueType]) {
         let mut reloaded = collections::Vec::with_capacity(types.len());
-        for (offset, ty) in types.iter().copied().enumerate() {
+        let mut slot = base_slot;
+        for ty in types.iter().copied() {
             let dst = self.values.fresh_typed(ty);
-            self.ops
-                .push(SsaInst::fill(base_slot.advance(offset as u16), dst));
+            self.ops.push(SsaInst::fill(slot, dst));
+            slot = slot.advance(value_slots(ty));
             reloaded.push(dst);
         }
         let mut new_live = reloaded;
@@ -309,6 +310,37 @@ impl BlockState {
     pub(super) fn stack_type(&self, stack_index: u16) -> Result<ValueType, WasmError> {
         self.type_at_stack_index(stack_index)
             .ok_or_else(|| WasmError::internal("carried value has no type"))
+    }
+
+    /// Where the operand at `first + index` lands when the operands from
+    /// `first` on move down to `start`, as a taken branch moves its payload.
+    pub(super) fn moved_slot(
+        &self,
+        frame: FrameLayoutPlan,
+        first: u16,
+        index: u16,
+        start: FrameSlot,
+    ) -> FrameSlot {
+        let from = self.operand_slot(frame, first);
+        start.advance(self.operand_slot(frame, first + index).0 - from.0)
+    }
+
+    /// The frame slot of the operand at `stack_index`, or of the next one to be
+    /// pushed if that is the height.
+    pub(super) fn operand_slot(&self, frame: FrameLayoutPlan, stack_index: u16) -> FrameSlot {
+        self.window.operand_slot(frame, stack_index)
+    }
+
+    /// The slots of the `count` operands from `stack_index` on.
+    pub(super) fn operand_span(
+        &self,
+        frame: FrameLayoutPlan,
+        stack_index: u16,
+        count: u16,
+    ) -> FrameSpan {
+        let start = self.operand_slot(frame, stack_index);
+        let end = self.operand_slot(frame, stack_index.saturating_add(count));
+        FrameSpan::new(start, end.0 - start.0)
     }
 
     pub(super) fn type_at_stack_index(&self, stack_index: u16) -> Option<ValueType> {

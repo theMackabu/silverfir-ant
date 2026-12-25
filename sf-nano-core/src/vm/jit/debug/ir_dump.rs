@@ -279,6 +279,7 @@ fn render_param_locs(out: &mut String, locs: &[MachineParamLoc]) {
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
                 let _ = write!(out, "p{param_index}=gp{lane}:{ty:?}");
             }
@@ -286,6 +287,7 @@ fn render_param_locs(out: &mut String, locs: &[MachineParamLoc]) {
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => {
                 let _ = write!(out, "p{param_index}=gp{lo_lane}/gp{hi_lane}:i64");
             }
@@ -293,6 +295,7 @@ fn render_param_locs(out: &mut String, locs: &[MachineParamLoc]) {
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
                 let _ = write!(out, "p{param_index}=fpreg{lane}:{ty:?}");
             }

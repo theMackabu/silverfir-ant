@@ -23,7 +23,7 @@ use crate::{
             MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue,
         },
         jit::middle::{
-            frame::{FrameLayoutPlan, FrameSlot, FrameSpan},
+            frame::{span_slots, value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
             scratch_lanes::{borrowed_gp_lanes, Operands},
             ssa_ir::{
                 ir::{
@@ -244,7 +244,8 @@ fn lower_function_runtime(
     // use the declared result count from the type signature so that callers
     // see the correct contract.
     if return_results.is_none() && input.result_count > 0 {
-        let result_span = input.frame.return_results(input.result_count);
+        let slots = span_slots(input.result_count, &input.ssa.result_types);
+        let result_span = input.frame.return_results(slots);
         return_results = Some(frame_span_region(result_span));
     }
     let return_abi = derive_return_abi(&input.ssa.result_types, return_results, config);
@@ -261,7 +262,7 @@ fn lower_function_runtime(
         .filter(|(_, (info, ty))| {
             !info.is_param && (info.reads_before_write || **ty == ValueType::V128)
         })
-        .map(|(i, _)| i as u16)
+        .map(|(i, _)| input.ssa.cell_homes[i].0)
         .collect();
 
     Ok(MachineFunctionAbi {
@@ -303,10 +304,13 @@ pub(crate) fn derive_param_locs_from_types(
     config: BackendConfig,
 ) -> collections::Vec<MachineParamLoc> {
     let param_count = param_types.len().min(u16::MAX as usize) as u16;
+    let mut next = FrameSlot(0);
     let mut locs = (0..param_count)
-        .map(|param_index| MachineParamLoc::Frame {
-            param_index,
-            slot: FrameSlot(param_index),
+        .zip(param_types)
+        .map(|(param_index, &ty)| {
+            let slot = next;
+            next = slot.advance(value_slots(ty));
+            MachineParamLoc::Frame { param_index, slot }
         })
         .collect::<collections::Vec<_>>();
     let budget = internal_call_arg_budget(config);
@@ -345,11 +349,16 @@ pub(crate) fn derive_param_locs_from_types(
     let mut gp_lane = 0u8;
     let mut fp_lane = 0u8;
     for (param_index, storage) in selected {
-        let loc = if storage.is_fp() {
+        let Some(param) = locs.get_mut(param_index as usize) else {
+            continue;
+        };
+        let slot = param.slot();
+        *param = if storage.is_fp() {
             let lane = fp_lane;
             fp_lane = fp_lane.saturating_add(1);
             MachineParamLoc::FpArg {
                 param_index,
+                slot,
                 lane,
                 ty: storage,
             }
@@ -359,6 +368,7 @@ pub(crate) fn derive_param_locs_from_types(
             gp_lane = gp_lane.saturating_add(2);
             MachineParamLoc::GpArgPair {
                 param_index,
+                slot,
                 lo_lane,
                 hi_lane,
             }
@@ -367,13 +377,11 @@ pub(crate) fn derive_param_locs_from_types(
             gp_lane = gp_lane.saturating_add(1);
             MachineParamLoc::GpArg {
                 param_index,
+                slot,
                 lane,
                 ty: storage,
             }
         };
-        if let Some(slot) = locs.get_mut(param_index as usize) {
-            *slot = loc;
-        }
     }
     locs
 }
@@ -1148,6 +1156,7 @@ fn derive_self_tail_entry_params(
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => (
                 param_index,
                 ValueRegs {
@@ -1603,8 +1612,9 @@ fn capture_indirect_carried_args(
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
-                let slot = args.frame_base.advance(param_index);
+                let slot = args.frame_base.advance(loc.slot().0);
                 let src = if let Some(arg) = call_live_arg(args, param_index) {
                     if let Some(reg) = lower.try_value_reg(arg.value) {
                         if !control_regs.contains(&reg) {
@@ -1638,8 +1648,9 @@ fn capture_indirect_carried_args(
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => {
-                let slot = args.frame_base.advance(param_index);
+                let slot = args.frame_base.advance(loc.slot().0);
                 let src = if let Some(arg) = call_live_arg(args, param_index) {
                     if let Some((lo, Some(hi))) = lower.try_value_regs(arg.value) {
                         if !control_regs.contains(&lo) && !control_regs.contains(&hi) {
@@ -1679,8 +1690,9 @@ fn capture_indirect_carried_args(
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
-                let slot = args.frame_base.advance(param_index);
+                let slot = args.frame_base.advance(loc.slot().0);
                 let src = if let Some(arg) = call_live_arg(args, param_index) {
                     if let Some(reg) = lower.try_value_reg(arg.value) {
                         let reg = ensure_carried_reg(&mut carried, reg, ty);
@@ -1828,18 +1840,18 @@ fn ensure_carried_reg(
     reg
 }
 
+/// The slots of the parameters before the first one passed in a register.
+pub(super) fn leading_frame_params(args: FrameSpan, param_locs: &[MachineParamLoc]) -> FrameSpan {
+    let slots = param_locs
+        .iter()
+        .find(|loc| !matches!(loc, MachineParamLoc::Frame { .. }))
+        .map_or(args.count, |loc| loc.slot().0.min(args.count));
+    FrameSpan::new(args.start, slots)
+}
+
 fn empty_call_args_for_span(args: FrameSpan, param_locs: &[MachineParamLoc]) -> MachineCallArgs {
-    let mut frame_count = 0u16;
-    while frame_count < args.count {
-        match param_locs.get(frame_count as usize) {
-            Some(MachineParamLoc::Frame { .. }) | None => {
-                frame_count = frame_count.saturating_add(1);
-            }
-            Some(_) => break,
-        }
-    }
     MachineCallArgs {
-        frame_params: frame_span_region(FrameSpan::new(args.start, frame_count)),
+        frame_params: frame_span_region(leading_frame_params(args, param_locs)),
         lane_args: collections::Vec::new(),
     }
 }

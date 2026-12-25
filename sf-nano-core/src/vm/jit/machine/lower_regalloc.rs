@@ -14,6 +14,7 @@ use crate::{
             MachineTerminator, MachineValue, MACHINE_CTX_REG, MACHINE_FIXED_REG_COUNT,
             MACHINE_FP_REG, MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
         },
+        jit::middle::frame::FrameSlot,
         jit::middle::ssa_ir::ir::{DecodedOperand, SsaOperand, SsaProgram, SsaValue},
     },
 };
@@ -29,6 +30,7 @@ use super::peephole::helpers::{visit_inst_source_regs, visit_terminator_source_r
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParamRegisters {
     pub param_index: u16,
+    pub slot: FrameSlot,
     pub lo: MachineReg,
     pub hi: Option<MachineReg>,
     pub ty: MachineStorageType,
@@ -121,11 +123,13 @@ impl MachineRegFile {
                 param_index,
                 lane,
                 ty,
+                ..
             } => (param_index, gp(lane)?, None, ty),
             MachineParamLoc::GpArgPair {
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => (
                 param_index,
                 gp(lo_lane)?,
@@ -136,6 +140,7 @@ impl MachineRegFile {
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
                 let reg = self.fp_dynamic(usize::from(lane)).ok_or_else(|| {
                     WasmError::internal("internal FP argument lane exceeds dynamic register budget")
@@ -145,6 +150,7 @@ impl MachineRegFile {
         };
         Ok(Some(ParamRegisters {
             param_index,
+            slot: loc.slot(),
             lo,
             hi,
             ty,

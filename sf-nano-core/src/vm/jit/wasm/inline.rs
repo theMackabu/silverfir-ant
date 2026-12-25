@@ -116,6 +116,7 @@ pub(crate) fn inline_small_calls(
         expansions.push((index, body_id, caller.local_count));
         caller.local_count = local_count;
         caller.max_stack_height = stack_height;
+        caller.has_vectors |= body.has_vectors;
         caller.local_types.extend_from_slice(&body.local_types);
         added_ops += extra_ops;
         region_count = next_regions;
@@ -523,6 +524,7 @@ mod tests {
             results: 1,
             local_count: 1,
             max_stack_height: 2,
+            has_vectors: false,
             local_types: collections::vec![ValueType::I64],
             result_types: collections::vec![ValueType::I64],
             ops: [

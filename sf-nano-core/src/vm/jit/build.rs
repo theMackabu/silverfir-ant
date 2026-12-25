@@ -33,7 +33,7 @@ use crate::{
             optimize_function, ConstPoolBuilder, LowerFunctionInput,
         },
         jit::middle::{
-            frame::{plan_frame_layout, FrameLayoutPlan, FrameSpan},
+            frame::{plan_frame_layout, plan_function_frame, slots_of, FrameLayoutPlan, FrameSpan},
             prepare_function, ModuleFacts, PrepareInput,
         },
         jit::runtime::{
@@ -185,13 +185,13 @@ struct FunctionStaticSummary {
     id: MachineFuncId,
     frame: FrameLayoutPlan,
     param_locs: collections::Vec<MachineParamLoc>,
-    result_count: u16,
+    result_slots: u16,
     return_abi: MachineReturnAbi,
 }
 
 impl FunctionStaticSummary {
     fn abi(self) -> MachineFunctionAbi {
-        let return_results = frame_return_results(self.frame, self.result_count);
+        let return_results = frame_return_results(self.frame, self.result_slots);
         MachineFunctionAbi {
             id: self.id,
             param_locs: self.param_locs,
@@ -205,8 +205,8 @@ impl FunctionStaticSummary {
     }
 }
 
-fn frame_return_results(frame: FrameLayoutPlan, result_count: u16) -> Option<MachineFrameRegion> {
-    (result_count > 0).then(|| frame_span_region(frame.return_results(result_count)))
+fn frame_return_results(frame: FrameLayoutPlan, slots: u16) -> Option<MachineFrameRegion> {
+    (slots > 0).then(|| frame_span_region(frame.return_results(slots)))
 }
 
 #[derive(Debug)]
@@ -320,7 +320,7 @@ fn template_static_abi(
         // Indirect calls know only the type of their callee, so the ABI must
         // follow from the type whichever way a function is compiled.
         param_locs: derive_param_locs_from_types(spec.func_type().params(), backend),
-        result_count: scan.result_count,
+        result_slots: scan.result_count,
         return_abi: derive_return_abi(spec.func_type().results(), return_results, backend),
     }
     .abi())
@@ -434,21 +434,18 @@ impl CompileInputs<'_> {
     ) -> Result<(SemanticProgram, MachineFunctionAbi), WasmError> {
         let _phase = phase_span_with_function("sem_scan", Some(func_idx as u32));
         let semantic = self.decode(func_idx)?;
-        let frame = plan_frame_layout(
-            semantic.local_count,
-            semantic.max_stack_height,
-            self.backend.call_scratch_slots,
-        );
-        let return_results = frame_return_results(frame, semantic.results);
+        let frame = plan_function_frame(&semantic, self.backend.call_scratch_slots);
         let (params, results) = (
             &semantic.local_types[..usize::from(semantic.params)],
             &semantic.result_types,
         );
+        let result_slots = slots_of(results);
+        let return_results = frame_return_results(frame, result_slots);
         let abi = FunctionStaticSummary {
             id: MachineFuncId(func_idx as u32),
             frame,
             param_locs: derive_param_locs_from_types(params, self.backend),
-            result_count: semantic.results,
+            result_slots,
             return_abi: derive_return_abi(results, return_results, self.backend),
         }
         .abi();

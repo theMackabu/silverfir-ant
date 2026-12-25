@@ -1421,6 +1421,7 @@ mod tests {
     fn undeclared_argument_is_cleaned_by_its_type() {
         // r4 and r5 are the first two argument registers.
         let arg = |lane, ty| MachineParamLoc::GpArg {
+            slot: crate::vm::jit::middle::frame::FrameSlot(u16::from(lane)),
             param_index: u16::from(lane),
             lane,
             ty,

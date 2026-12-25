@@ -193,6 +193,7 @@ fn initial_param_slot_state(
             lo,
             hi,
             ty,
+            ..
         } = arrival;
         if let Some(state) = states.get_mut(param_index as usize) {
             *state = ParamSlotState::RegisterOnly { lo, hi, ty };

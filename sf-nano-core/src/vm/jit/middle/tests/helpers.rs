@@ -89,6 +89,7 @@ pub(super) fn typed_program(
         results: result_types.len() as u16,
         local_count: local_types.len() as u16,
         max_stack_height,
+        has_vectors: false,
         ops,
         local_types,
         result_types,

@@ -5,6 +5,33 @@
 //! - call scratch sits after locals
 //! - deep stack / call payloads live in operand slots after call scratch
 
+use crate::{value_type::ValueType, vm::jit::wasm::semantic_ir::SemanticProgram};
+
+/// Slots a vector takes in a frame. Every other value takes one.
+const VECTOR_SLOTS: u16 = 1;
+
+/// Slots one value takes in a frame.
+#[inline]
+pub(crate) const fn value_slots(ty: ValueType) -> u16 {
+    if matches!(ty, ValueType::V128) {
+        VECTOR_SLOTS
+    } else {
+        1
+    }
+}
+
+/// Slots that values of `types` take next to each other.
+pub(crate) fn slots_of(types: &[ValueType]) -> u16 {
+    types.iter().map(|&ty| value_slots(ty)).sum()
+}
+
+/// Slots that `count` values take next to each other. `types` names the types
+/// of the first ones; where it ends early, the rest are no vectors.
+pub(crate) fn span_slots(count: u16, types: &[ValueType]) -> u16 {
+    let known = types.len().min(usize::from(count));
+    count - known as u16 + slots_of(&types[..known])
+}
+
 /// Explicit `fp[...]` frame-relative slot selected during preparation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FrameSlot(pub u16);
@@ -43,17 +70,38 @@ pub(crate) struct FrameLayoutPlan {
     pub operands: FrameSpan,
     /// Size of the callee-local frame prefix before native call scratch.
     pub frame_prefix_size: u16,
+    /// Whether values may differ in size, so that the position of one depends
+    /// on the types before it.
+    pub has_vectors: bool,
 }
 
 impl FrameLayoutPlan {
-    #[inline]
-    pub(crate) const fn local_slot(self, idx: u16) -> FrameSlot {
-        self.locals.start.advance(idx)
+    /// The homes of locals of `types`, in order.
+    pub(crate) fn local_homes(
+        self,
+        types: &[ValueType],
+    ) -> impl Iterator<Item = FrameSlot> + use<'_> {
+        types.iter().scan(self.locals.start, |next, &ty| {
+            let home = *next;
+            *next = home.advance(value_slots(ty));
+            Some(home)
+        })
     }
 
+    /// The operand slot `offset` slots above the lowest one.
     #[inline]
-    pub(crate) const fn operand_slot(self, idx: u16) -> FrameSlot {
-        self.operands.start.advance(idx)
+    pub(crate) const fn operand_slot(self, offset: u16) -> FrameSlot {
+        self.operands.start.advance(offset)
+    }
+
+    /// The slot of the operand that lies on top of values of `types`.
+    #[inline]
+    pub(crate) fn operand_slot_above(self, types: &[ValueType]) -> FrameSlot {
+        self.operand_slot(if self.has_vectors {
+            slots_of(types)
+        } else {
+            types.len() as u16
+        })
     }
 
     #[inline]
@@ -61,21 +109,44 @@ impl FrameLayoutPlan {
         self.operands.end().0
     }
 
+    /// The first `slots` slots, where a function leaves its results.
     #[inline]
-    pub(crate) const fn return_results(self, count: u16) -> FrameSpan {
+    pub(crate) const fn return_results(self, slots: u16) -> FrameSpan {
         let _ = self;
-        FrameSpan::new(FrameSlot(0), count)
+        FrameSpan::new(FrameSlot(0), slots)
+    }
+}
+
+/// The frame of a decoded function.
+pub(crate) fn plan_function_frame(
+    semantic: &SemanticProgram,
+    call_scratch_slots: u16,
+) -> FrameLayoutPlan {
+    if !semantic.has_vectors {
+        return plan_frame_layout(
+            semantic.local_count,
+            semantic.max_stack_height,
+            call_scratch_slots,
+        );
+    }
+    FrameLayoutPlan {
+        has_vectors: true,
+        ..plan_frame_layout(
+            slots_of(&semantic.local_types),
+            semantic.max_stack_height * VECTOR_SLOTS,
+            call_scratch_slots,
+        )
     }
 }
 
 #[inline]
 pub(crate) const fn plan_frame_layout(
-    local_count: u16,
-    max_stack_height: u16,
+    local_slots: u16,
+    max_operand_slots: u16,
     call_scratch_slots: u16,
 ) -> FrameLayoutPlan {
-    let locals = FrameSpan::new(FrameSlot(0), local_count);
-    let frame_prefix_size = local_count;
+    let locals = FrameSpan::new(FrameSlot(0), local_slots);
+    let frame_prefix_size = local_slots;
     let call_scratch = if call_scratch_slots == 0 {
         None
     } else {
@@ -88,7 +159,8 @@ pub(crate) const fn plan_frame_layout(
     FrameLayoutPlan {
         locals,
         call_scratch,
-        operands: FrameSpan::new(FrameSlot(operand_base), max_stack_height),
+        operands: FrameSpan::new(FrameSlot(operand_base), max_operand_slots),
         frame_prefix_size,
+        has_vectors: false,
     }
 }

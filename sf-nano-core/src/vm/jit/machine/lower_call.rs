@@ -27,7 +27,7 @@ use crate::collections;
 use super::{
     lower_const_pool::ConstPoolBuilder,
     lower_context::{BlockLowerContext, ValueRegs},
-    lower_module::slot_offset_bytes,
+    lower_module::{leading_frame_params, slot_offset_bytes},
     lower_regalloc::machine_block_params_for_value,
     lower_regalloc::{canonical_value_mem_width_for_value, lir_value_storage_type},
 };
@@ -72,7 +72,7 @@ impl<'a> BlockLowerContext<'a> {
                 callee_runtime.param_locs.clone(),
             )
         };
-        if args.total_params > callee_frame_prefix_slots {
+        if arg_span.count > callee_frame_prefix_slots {
             return Err(WasmError::internal(
                 "direct local call passes more arguments than fit in the callee local prefix"
                     .into(),
@@ -182,7 +182,7 @@ impl<'a> BlockLowerContext<'a> {
                 results_count,
             )
         };
-        if args.total_params > callee_frame_prefix_slots {
+        if arg_span.count > callee_frame_prefix_slots {
             return Err(WasmError::internal(
                 "direct local tail call passes more arguments than fit in the callee local prefix"
                     .into(),
@@ -609,7 +609,7 @@ impl<'a> BlockLowerContext<'a> {
         frame_base: FrameSlot,
     ) -> Result<MachineCallArgs, WasmError> {
         self.prepare_internal_call_args_from_frame_span(
-            FrameSpan::new(frame_base, args.total_params),
+            FrameSpan::new(frame_base, args.frame_span().count),
             param_locs,
         )
     }
@@ -627,8 +627,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.start.advance(param_index);
+                    let slot = args.start.advance(loc.slot().0);
                     call_args.lane_args.push(MachineCallLaneArg::Gp {
                         param_index,
                         lane,
@@ -640,8 +641,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lo_lane,
                     hi_lane,
+                    ..
                 } => {
-                    let slot = args.start.advance(param_index);
+                    let slot = args.start.advance(loc.slot().0);
                     call_args.lane_args.push(MachineCallLaneArg::GpPair {
                         param_index,
                         lo_lane,
@@ -659,8 +661,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.start.advance(param_index);
+                    let slot = args.start.advance(loc.slot().0);
                     call_args.lane_args.push(MachineCallLaneArg::Fp {
                         param_index,
                         lane,
@@ -693,8 +696,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.frame_base.advance(param_index);
+                    let slot = args.frame_base.advance(loc.slot().0);
                     let src = if let Some(arg) = call_live_arg(args, param_index) {
                         let src = self.try_value_reg(arg.value).ok_or_else(|| {
                             WasmError::internal("live call argument is missing a machine register")
@@ -715,8 +719,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lo_lane,
                     hi_lane,
+                    ..
                 } => {
-                    let slot = args.frame_base.advance(param_index);
+                    let slot = args.frame_base.advance(loc.slot().0);
                     let src = if let Some(arg) = call_live_arg(args, param_index) {
                         let (src_lo, src_hi) = self
                             .try_value_regs(arg.value)
@@ -751,8 +756,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.frame_base.advance(param_index);
+                    let slot = args.frame_base.advance(loc.slot().0);
                     let src = if let Some(arg) = call_live_arg(args, param_index) {
                         let src = self.try_value_reg(arg.value).ok_or_else(|| {
                             WasmError::internal(
@@ -783,7 +789,10 @@ impl<'a> BlockLowerContext<'a> {
         param_locs: &[MachineParamLoc],
         frame_base: FrameSlot,
     ) -> MachineCallArgs {
-        self.empty_call_args_from_span(FrameSpan::new(frame_base, args.total_params), param_locs)
+        self.empty_call_args_from_span(
+            FrameSpan::new(frame_base, args.frame_span().count),
+            param_locs,
+        )
     }
 
     fn empty_call_args_from_span(
@@ -791,17 +800,8 @@ impl<'a> BlockLowerContext<'a> {
         args: FrameSpan,
         param_locs: &[MachineParamLoc],
     ) -> MachineCallArgs {
-        let mut frame_count = 0u16;
-        while frame_count < args.count {
-            match param_locs.get(frame_count as usize) {
-                Some(MachineParamLoc::Frame { .. }) | None => {
-                    frame_count = frame_count.saturating_add(1);
-                }
-                Some(_) => break,
-            }
-        }
         MachineCallArgs {
-            frame_params: frame_region(FrameSpan::new(args.start, frame_count)),
+            frame_params: frame_region(leading_frame_params(args, param_locs)),
             lane_args: collections::Vec::new(),
         }
     }

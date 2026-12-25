@@ -177,6 +177,8 @@ pub(crate) struct SemanticProgram {
     pub(crate) results: u16,
     pub(crate) local_count: u16,
     pub(crate) max_stack_height: u16,
+    /// Whether a local or an operand is ever a v128.
+    pub(crate) has_vectors: bool,
     pub(crate) ops: collections::Vec<SemanticOp>,
     /// Per-local value types (params ++ non-param locals).
     ///
@@ -389,6 +391,7 @@ mod tests {
             results: 0,
             local_count: 1,
             max_stack_height: 0,
+            has_vectors: false,
             ops: collections::vec![SemanticOp {
                 kind: SemanticOpKind::LocalGet { idx: 1 },
             }],
@@ -410,6 +413,7 @@ mod tests {
             results: 0,
             local_count: 0,
             max_stack_height: 0,
+            has_vectors: false,
             ops: collections::vec![SemanticOp {
                 kind: SemanticOpKind::Br {
                     stack_drop: 0,
@@ -435,6 +439,7 @@ mod tests {
             results: 1,
             local_count: 0,
             max_stack_height: 1,
+            has_vectors: false,
             ops: collections::vec![SemanticOp {
                 kind: SemanticOpKind::ReturnVoid,
             }],
@@ -458,6 +463,7 @@ mod tests {
             results: 1,
             local_count: 1,
             max_stack_height: 1,
+            has_vectors: false,
             ops: collections::vec![
                 SemanticOp {
                     kind: SemanticOpKind::LocalGet { idx: 0 },

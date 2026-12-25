@@ -58,7 +58,7 @@ pub(crate) fn build_plan(
     let mut lightweight = lightweight_plan(config);
     // Moving a vector to or from the frame borrows a lane, and that can happen
     // at any point of a function that has one.
-    let config = if lightweight.has_vectors && config.gp_internal_scratch == 0 {
+    let config = if semantic.has_vectors && config.gp_internal_scratch == 0 {
         let config = config.with_reserved_gp_lane();
         // One lane less can change how many values a branch carries in lanes.
         if lightweight.widest_carry_gp >= config.allocatable_gp_dynamic_budget() as usize {
@@ -101,7 +101,6 @@ pub(crate) fn build_plan(
         policy,
     );
     let LightweightPlanOutput {
-        has_vectors: _,
         widest_carry_gp: _,
         peak_gp: _,
         peak_fp: _,
@@ -601,8 +600,6 @@ impl Operands for CountedOperands {
 /// Computes peak transient pressure per block and compact per-op entry points
 /// in a single pass, without storing full `EntryState` snapshots per op.
 pub(crate) struct LightweightPlanOutput {
-    /// Whether the function ever holds a v128.
-    pub has_vectors: bool,
     /// GP units of the widest set of values a branch, loop or `if` carries.
     pub widest_carry_gp: usize,
     /// Per-block peak GP transient pressure in budget units, with the lanes ops
@@ -682,7 +679,6 @@ pub(crate) fn compute_lightweight_plan(
     );
 
     let mut widest_carry_gp = 0usize;
-    let mut has_vectors = semantic.local_types.contains(&ValueType::V128);
     let mut peak_gp = collections::vec![0usize; cfg.blocks.len()];
     let mut peak_fp = collections::vec![0usize; cfg.blocks.len()];
     let mut block_entries = collections::vec![EntryState::default(); cfg.blocks.len()];
@@ -763,9 +759,6 @@ pub(crate) fn compute_lightweight_plan(
         peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
         peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
 
-        // A vector is on top of the stack before anything uses it up.
-        has_vectors |= state.type_stack.last() == Some(&ValueType::V128);
-
         // Lanes the op borrows add to the pressure while it runs.
         let gp_live = gp_before.max(live_units.0);
         if let SemanticOpKind::Primitive(kind) = &semantic_op.kind {
@@ -778,7 +771,6 @@ pub(crate) fn compute_lightweight_plan(
     }
 
     LightweightPlanOutput {
-        has_vectors,
         widest_carry_gp,
         peak_gp,
         peak_fp,

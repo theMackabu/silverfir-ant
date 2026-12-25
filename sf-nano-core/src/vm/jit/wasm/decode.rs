@@ -104,6 +104,7 @@ impl SemanticBuilder {
         results: u16,
         local_count: u16,
         max_stack_height: u16,
+        has_vectors: bool,
         local_types: collections::Vec<ValueType>,
         result_types: collections::Vec<ValueType>,
         op_result_types: BTreeMap<usize, collections::Vec<ValueType>>,
@@ -115,6 +116,7 @@ impl SemanticBuilder {
             results,
             local_count,
             max_stack_height,
+            has_vectors,
             ops,
             local_types,
             result_types,
@@ -257,6 +259,7 @@ struct DecodeContext<'a> {
     height: usize,
     max_height: usize,
     unreachable: bool,
+    has_vectors: bool,
     type_stack: collections::Vec<ValueType>,
     exn_tag_stack: collections::Vec<Option<u32>>,
     local_exn_tags: collections::Vec<Option<u32>>,
@@ -287,6 +290,7 @@ impl<'a> DecodeContext<'a> {
             height: 0,
             max_height: 0,
             unreachable: false,
+            has_vectors: compile.local_types.contains(&ValueType::V128),
             type_stack: collections::Vec::new(),
             exn_tag_stack: collections::Vec::new(),
             local_exn_tags: collections::vec![None; compile.local_count as usize],
@@ -356,6 +360,7 @@ impl<'a> DecodeContext<'a> {
     #[inline]
     fn push_typed_value_with_exn_tag(&mut self, ty: ValueType, exn_tag: Option<u32>) {
         if !self.unreachable {
+            self.has_vectors |= ty == ValueType::V128;
             self.type_stack.push(ty);
         }
         self.push_value();
@@ -961,6 +966,7 @@ impl<'a> DecodeContext<'a> {
             self.compile.results,
             self.compile.local_count + self.scratch_locals.len() as u16,
             self.max_height as u16,
+            self.has_vectors,
             local_types,
             self.compile.result_types.to_vec().into(),
             self.op_result_types,

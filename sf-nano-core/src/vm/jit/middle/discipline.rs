@@ -371,6 +371,12 @@ impl Window {
         self.type_stack.get(stack_index as usize).copied()
     }
 
+    /// The frame slot of the value at absolute stack position `stack_index`,
+    /// which may be the position above the top.
+    pub(crate) fn operand_slot(&self, frame: FrameLayoutPlan, stack_index: u16) -> FrameSlot {
+        frame.operand_slot_above(&self.type_stack[..usize::from(stack_index)])
+    }
+
     /// Position of `stack_index` within the live-value window, or `None` when it
     /// falls in the spilled prefix or above the top. The driver resolves the
     /// position to an actual SSA value.
@@ -449,7 +455,7 @@ impl Window {
         let start = new_spill_depth as usize;
         let end = (self.spill_depth as usize).min(self.type_stack.len());
         let fill_types = &self.type_stack[start..end];
-        let base_slot = frame.operand_slot(new_spill_depth);
+        let base_slot = self.operand_slot(frame, new_spill_depth);
         driver.on_fill(base_slot, fill_types);
         let fill_len = fill_types.len();
         self.live_types.extend_from_slice(fill_types);
@@ -471,7 +477,7 @@ impl Window {
         if count == 0 {
             return;
         }
-        let base_slot = frame.operand_slot(self.spill_depth);
+        let base_slot = self.operand_slot(frame, self.spill_depth);
         driver.on_spill(base_slot, count);
         self.live_types.drain(..count);
         self.live_aliases.drain(..count);

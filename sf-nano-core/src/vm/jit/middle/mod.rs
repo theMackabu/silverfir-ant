@@ -33,7 +33,7 @@ use crate::{
 };
 
 use self::{
-    frame::{plan_frame_layout, FrameLayoutPlan},
+    frame::{plan_function_frame, FrameLayoutPlan},
     joint_plan::JointPlanner,
     ssa_ir::{ir::SsaProgram, target::SsaTarget, validate::validate_program},
 };
@@ -77,11 +77,7 @@ pub(crate) fn prepare_function(
     semantic.ensure_prepare_supported()?;
     order_fp_operands::order_fp_operands(&mut semantic);
 
-    let frame = plan_frame_layout(
-        semantic.local_count,
-        semantic.max_stack_height,
-        input.config.call_scratch_slots,
-    );
+    let frame = plan_function_frame(&semantic, input.config.call_scratch_slots);
 
     if semantic.ops.is_empty() {
         return Ok(PreparedFunction {
@@ -179,9 +175,7 @@ fn empty_program(semantic: &SemanticProgram, frame: FrameLayoutPlan) -> SsaProgr
         block_entry_cached_cells: collections::Vec::new(),
         block_entry_cache_requirements: collections::Vec::new(),
         preferred_preserved: collections::Vec::new(),
-        cell_homes: (0..semantic.local_count)
-            .map(|i| frame.local_slot(i))
-            .collect(),
+        cell_homes: frame.local_homes(&semantic.local_types).collect(),
         value_types: collections::Vec::new(),
         value_sink_cell: collections::Vec::new(),
         const_pool: collections::Vec::new(),

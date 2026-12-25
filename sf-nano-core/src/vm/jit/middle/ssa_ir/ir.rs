@@ -37,7 +37,7 @@ use crate::value_type::ValueType;
 
 use super::target::SsaTarget;
 use crate::vm::jit::middle::cell::CellId;
-use crate::vm::jit::middle::frame::{FrameSlot, FrameSpan};
+use crate::vm::jit::middle::frame::{slots_of, FrameSlot, FrameSpan};
 use crate::vm::jit::wasm::primitive_op::{self, PrimitiveOpKind};
 
 /// One SSA value in prepared SSA-IR. `SsaValue::NONE` is a sentinel.
@@ -891,7 +891,7 @@ pub(crate) struct SsaCallArgs {
 impl SsaCallArgs {
     #[inline]
     pub(crate) fn frame_span(&self) -> FrameSpan {
-        FrameSpan::new(self.frame_base, self.total_params)
+        FrameSpan::new(self.frame_base, slots_of(&self.param_types))
     }
 }
 

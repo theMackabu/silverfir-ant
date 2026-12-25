@@ -7,6 +7,7 @@ use crate::{
         MachineReg, MachineRegOwner, MachineStorageType, MachineTerminator, MachineTrapKind,
         MACHINE_FP_REG,
     },
+    vm::jit::middle::frame::FrameSlot,
 };
 
 use super::core::CompilerCore;
@@ -250,45 +251,38 @@ fn root_param_lane_loads(
 ) -> collections::Vec<MachineInst> {
     match loc {
         MachineParamLoc::Frame { .. } => collections::Vec::new(),
-        MachineParamLoc::GpArg {
-            param_index,
-            lane,
-            ty,
-        } => collections::vec![root_param_load(
+        MachineParamLoc::GpArg { slot, lane, ty, .. } => collections::vec![root_param_load(
             core.gp_arg_lane_reg(lane),
             ty,
-            param_index,
+            slot,
             0,
             root_gp_lane_width(core),
         )],
         MachineParamLoc::GpArgPair {
-            param_index,
+            slot,
             lo_lane,
             hi_lane,
+            ..
         } => collections::vec![
             root_param_load(
                 core.gp_arg_lane_reg(lo_lane),
                 MachineStorageType::GpWord,
-                param_index,
+                slot,
                 0,
                 MachineMemWidth::U32,
             ),
             root_param_load(
                 core.gp_arg_lane_reg(hi_lane),
                 MachineStorageType::GpWord,
-                param_index,
+                slot,
                 4,
                 MachineMemWidth::U32,
             ),
         ],
-        MachineParamLoc::FpArg {
-            param_index,
-            lane,
-            ty,
-        } => collections::vec![root_param_load(
+        MachineParamLoc::FpArg { slot, lane, ty, .. } => collections::vec![root_param_load(
             core.fp_arg_lane_reg(lane),
             ty,
-            param_index,
+            slot,
             0,
             match ty {
                 MachineStorageType::Fp32 => MachineMemWidth::U32,
@@ -302,7 +296,7 @@ fn root_param_lane_loads(
 fn root_param_load(
     dst: MachineReg,
     ty: MachineStorageType,
-    param_index: u16,
+    slot: FrameSlot,
     extra_offset: i32,
     width: MachineMemWidth,
 ) -> MachineInst {
@@ -313,7 +307,7 @@ fn root_param_load(
             dst,
             addr: MachineAddr {
                 base: MACHINE_FP_REG,
-                offset: i32::from(param_index) * 8 + extra_offset,
+                offset: i32::from(slot.0) * 8 + extra_offset,
             },
             width,
             extension: MachineLoadExtension::None,
