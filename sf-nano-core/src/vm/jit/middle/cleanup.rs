@@ -121,8 +121,8 @@ fn fold_block_params_sourced_from_cached_cells(program: &mut SsaProgram) -> bool
         if block_index == program.entry.as_usize() {
             continue;
         }
-        let incoming = &incoming_by_block[block_index];
-        if incoming.is_empty() {
+        let incoming_count = incoming_by_block.of(block_index).count();
+        if incoming_count == 0 {
             continue;
         }
         let params = &program.blocks[block_index].params;
@@ -132,7 +132,7 @@ fn fold_block_params_sourced_from_cached_cells(program: &mut SsaProgram) -> bool
         seen_count.resize(params.len(), 0usize);
         valid.clear();
         valid.resize(params.len(), true);
-        for &location in incoming {
+        for location in incoming_by_block.of(block_index) {
             for binding in &edge_at(program, location).bindings {
                 let Some((target_block, param_index)) = param_location
                     .get(binding.param.0 as usize)
@@ -169,7 +169,7 @@ fn fold_block_params_sourced_from_cached_cells(program: &mut SsaProgram) -> bool
             if param_ty.is_ref() {
                 continue;
             }
-            if !valid[param_index] || seen_count[param_index] != incoming.len() {
+            if !valid[param_index] || seen_count[param_index] != incoming_count {
                 continue;
             }
             let Some(cell) = common_cells[param_index] else {
@@ -208,7 +208,7 @@ fn fold_block_params_sourced_from_cached_cells(program: &mut SsaProgram) -> bool
         program.blocks[block_index]
             .params
             .retain(|param| !folded_param.get(param.0 as usize).copied().unwrap_or(false));
-        for &location in &incoming_by_block[block_index] {
+        for location in incoming_by_block.of(block_index) {
             edge_at_mut(program, location).bindings.retain(|binding| {
                 !folded_param
                     .get(binding.param.0 as usize)
@@ -415,18 +415,18 @@ fn thread_empty_goto_blocks(program: &mut SsaProgram) -> bool {
             {
                 continue;
             }
-            if incoming_by_block[block_index]
-                .iter()
-                .any(|location| !removed[edge_location_block(*location)])
+            if incoming_by_block
+                .of(block_index)
+                .any(|location| !removed[edge_location_block(location)])
             {
                 continue;
             }
             // Lowering puts the function's one-time setup in the entry block,
             // so a block that is also reached another way, such as a loop
             // header, cannot become the entry.
-            if incoming_by_block[target.as_usize()]
-                .iter()
-                .map(|location| edge_location_block(*location))
+            if incoming_by_block
+                .of(target.as_usize())
+                .map(edge_location_block)
                 .any(|source| source != block_index && !removed[source])
             {
                 continue;
@@ -438,8 +438,8 @@ fn thread_empty_goto_blocks(program: &mut SsaProgram) -> bool {
             continue;
         }
 
-        let incoming = core::mem::take(&mut incoming_by_block[block_index])
-            .into_iter()
+        let incoming = incoming_by_block
+            .of(block_index)
             .filter(|location| !removed[edge_location_block(*location)])
             .collect::<collections::Vec<_>>();
         if incoming.is_empty() {
@@ -463,13 +463,12 @@ fn thread_empty_goto_blocks(program: &mut SsaProgram) -> bool {
             }
         }
         if composed.is_empty() {
-            incoming_by_block[block_index] = incoming;
             continue;
         }
 
         for (loc, new_edge) in incoming.into_iter().zip(composed.into_iter()) {
             *edge_at_mut(program, loc) = new_edge;
-            incoming_by_block[target.as_usize()].push(loc);
+            incoming_by_block.push(target.as_usize(), loc);
             queue_cleanup_block(
                 edge_location_block(loc),
                 &removed,
@@ -675,16 +674,40 @@ fn predecessor_counts(program: &SsaProgram) -> collections::Vec<usize> {
     counts
 }
 
-fn all_incoming_edge_locations(
-    program: &SsaProgram,
-) -> collections::Vec<collections::Vec<EdgeLocation>> {
-    let mut incoming = collections::vec![collections::Vec::new(); program.blocks.len()];
+/// The edges into each block, in one list for all of them.
+struct IncomingEdges {
+    /// The last edge into each block, as an index plus one into `edges`.
+    last: collections::Vec<u32>,
+    /// Each edge with the one before it into the same block, likewise.
+    edges: collections::Vec<(EdgeLocation, u32)>,
+}
+
+impl IncomingEdges {
+    fn push(&mut self, target: usize, location: EdgeLocation) {
+        if let Some(last) = self.last.get_mut(target) {
+            self.edges.push((location, *last));
+            *last = self.edges.len() as u32;
+        }
+    }
+
+    /// The edges into `block`, the last one first.
+    fn of(&self, block: usize) -> impl Iterator<Item = EdgeLocation> + '_ {
+        let mut next = self.last[block];
+        core::iter::from_fn(move || {
+            let (location, before) = *self.edges.get(next.checked_sub(1)? as usize)?;
+            next = before;
+            Some(location)
+        })
+    }
+}
+
+fn all_incoming_edge_locations(program: &SsaProgram) -> IncomingEdges {
+    let mut incoming = IncomingEdges {
+        last: collections::vec![0; program.blocks.len()],
+        edges: collections::Vec::with_capacity(program.blocks.len() * 2),
+    };
     for (block_index, block) in program.blocks.iter().enumerate() {
-        let mut push = |target: SsaTarget, location| {
-            if let Some(edges) = incoming.get_mut(target.as_usize()) {
-                edges.push(location);
-            }
-        };
+        let mut push = |target: SsaTarget, location| incoming.push(target.as_usize(), location);
         match &block.terminator {
             SsaTerminator::Goto(edge) => {
                 push(edge.target, EdgeLocation::Goto { block: block_index });
