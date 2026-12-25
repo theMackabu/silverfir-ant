@@ -70,7 +70,8 @@ fn references_in_imported_tables_are_reported() {
         (func (export "store") (param externref)
             (table.set (i32.const 1) (local.get 0))))"#;
     for &tier in Tier::ALL {
-        let table = Import::host_table(Limits::new(2, None).unwrap(), ValueType::externref());
+        let table =
+            Import::host_table(Limits::new(2, None).unwrap(), ValueType::externref()).unwrap();
         let (_world, mut instance) = instantiate(tier, wat, &[table.clone()]);
         instance.invoke("store", &[host(5)]).unwrap();
         assert_eq!(labels(&instance), [5], "{tier:?}");
@@ -89,5 +90,13 @@ fn references_carried_by_an_exception_are_reported() {
         let (_world, mut instance) = instantiate(tier, wat, &[]);
         assert!(instance.invoke("throw", &[host(9)]).is_err(), "{tier:?}");
         assert_eq!(labels(&instance), [9], "{tier:?}");
+    }
+}
+
+#[test]
+fn a_table_that_is_too_large_is_an_error() {
+    for size in [10_000_001, u32::MAX as usize] {
+        let limits = Limits::new(size, None).unwrap();
+        assert!(Import::host_table(limits, ValueType::funcref()).is_err());
     }
 }
