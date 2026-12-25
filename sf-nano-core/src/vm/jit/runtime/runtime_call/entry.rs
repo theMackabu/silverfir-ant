@@ -11,7 +11,10 @@ use crate::{
         jit::middle::frame::slots_of,
         jit::runtime::{
             self,
-            common::{internal_error, run_frame_call_with_status, trap_error, NativeCallStatus},
+            common::{
+                decode_metadata, internal_error, run_frame_call_with_status, trap_error,
+                NativeCallStatus,
+            },
             context::{NativeContext, PendingEscape},
             frame_values::FrameValues,
             preserved::{raise_exception_ref, take_exception},
@@ -29,6 +32,7 @@ use crate::vm::entities::Caller;
 
 use super::abi::{
     RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCallTargetKind, RuntimeCallTypeCheckKind,
+    RuntimeCatchClause,
 };
 
 /// Uniform entrypoint used by MachineIR runtime calls.
@@ -50,7 +54,9 @@ unsafe extern "C" fn runtime_call_entry(
     frame: *mut u64,
     metadata: *const u8,
 ) -> u32 {
-    run_frame_call_with_status(ctx, frame, metadata, invoke_runtime_call)
+    run_frame_call_with_status(ctx, frame, metadata, |ctx, frame, meta| {
+        invoke_runtime_call(ctx, frame, meta, metadata)
+    })
 }
 
 #[inline]
@@ -120,52 +126,30 @@ unsafe fn region_write(
     Ok(())
 }
 
+/// `metadata` is where `meta` has been read from.
 fn invoke_runtime_call(
     ctx: *mut NativeContext,
     frame: *mut u64,
     meta: &RuntimeCallMeta,
-) -> Result<NativeCallStatus, WasmError> {
-    let status = dispatch_runtime_call(ctx, frame, meta)?;
-    if meta.catches == 0 {
-        return Ok(status);
-    }
-    unsafe {
-        (*ctx).exception_in_flight = u32::from(status == NativeCallStatus::Thrown);
-    }
-    Ok(NativeCallStatus::Ok)
-}
-
-fn dispatch_runtime_call(
-    ctx: *mut NativeContext,
-    frame: *mut u64,
-    meta: &RuntimeCallMeta,
+    metadata: *const u8,
 ) -> Result<NativeCallStatus, WasmError> {
     let frame_end = frame.wrapping_add(meta.frame_slots as usize);
-    match meta.target_kind()? {
+    let status = match meta.target_kind()? {
         RuntimeCallTargetKind::RaiseException => {
             let raw = unsafe { frame_read(frame, meta.func_idx_source as u16) };
             raise_exception_ref(
                 unsafe { &mut *ctx },
                 machine_raw_to_ref(raw, active_gp_unit_bytes()),
             )?;
-            Ok(NativeCallStatus::Thrown)
+            NativeCallStatus::Thrown
         }
         RuntimeCallTargetKind::TakeException => {
-            let tag_idx = (meta.func_idx_source != u32::MAX).then_some(meta.func_idx_source);
-            let taken = take_exception(
-                unsafe { &mut *ctx },
-                frame,
-                tag_idx,
-                meta.args,
-                meta.results,
-            )?;
-            Ok(if taken {
-                NativeCallStatus::Ok
-            } else {
-                NativeCallStatus::Thrown
-            })
+            let first = metadata.wrapping_add(size_of::<RuntimeCallMeta>());
+            return take_exception(unsafe { &mut *ctx }, frame, meta, |index| {
+                let clause = first.wrapping_add(index * size_of::<RuntimeCatchClause>());
+                unsafe { decode_metadata(clause) }.copied()
+            });
         }
-        RuntimeCallTargetKind::Rethrow => Ok(NativeCallStatus::Thrown),
         RuntimeCallTargetKind::Immediate => call_runtime_by_local_index(
             ctx,
             frame,
@@ -173,7 +157,7 @@ fn dispatch_runtime_call(
             meta.func_idx_source,
             meta.args,
             meta.results,
-        ),
+        )?,
         RuntimeCallTargetKind::FrameSlot => {
             let func_idx_slot = u16::try_from(meta.func_idx_source)
                 .map_err(|_| internal_error("runtime-call func_idx source slot exceeds u16"))?;
@@ -189,9 +173,16 @@ fn dispatch_runtime_call(
                 meta.type_check_kind()?,
                 meta.args,
                 meta.results,
-            )
+            )?
         }
+    };
+    if meta.catches == 0 {
+        return Ok(status);
     }
+    unsafe {
+        (*ctx).exception_answer = u32::from(status == NativeCallStatus::Thrown);
+    }
+    Ok(NativeCallStatus::Ok)
 }
 
 fn call_runtime_by_local_index(

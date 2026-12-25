@@ -158,9 +158,9 @@ pub(crate) struct NativeContext {
     synced_module_revision: Option<u64>,
     synced_epoch: Option<usize>,
     dispatch_gp_unit_bytes: u8,
-    /// Whether the last runtime call that catches left `pending_escape` set.
-    /// JIT code reads it.
-    pub(crate) exception_in_flight: u32,
+    /// For JIT code to read: whether the last runtime call that catches left
+    /// `pending_escape` set, or the number of the clause that has caught.
+    pub(crate) exception_answer: u32,
     stack: Option<NativeStack>,
     stack_top: *mut u64,
     /// Host stack with which guests may use all of the wasm stack, once known.
@@ -859,7 +859,7 @@ impl NativeContextBox {
                 synced_module_revision: None,
                 synced_epoch: None,
                 dispatch_gp_unit_bytes: core::mem::size_of::<usize>() as u8,
-                exception_in_flight: 0,
+                exception_answer: 0,
                 stack: None,
                 stack_top: core::ptr::null_mut(),
                 ample_host_stack: usize::MAX,

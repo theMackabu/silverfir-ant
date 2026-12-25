@@ -1000,8 +1000,7 @@ fn build_region_tree(
             | SemanticOpKind::RaiseRef
             | SemanticOpKind::OnThrow { .. }
             | SemanticOpKind::StackInFrame { .. }
-            | SemanticOpKind::TakeException { .. }
-            | SemanticOpKind::Rethrow => {}
+            | SemanticOpKind::Catch { .. } => {}
         }
         if anchor == Some(index) {
             nodes[current].owned_blocks.push(owner_by_block.len());
@@ -1163,8 +1162,7 @@ fn compute_block_call_counts(
                 | SemanticOpKind::RaiseRef
                 | SemanticOpKind::OnThrow { .. }
                 | SemanticOpKind::StackInFrame { .. }
-                | SemanticOpKind::TakeException { .. }
-                | SemanticOpKind::Rethrow => {}
+                | SemanticOpKind::Catch { .. } => {}
             }
         }
     }

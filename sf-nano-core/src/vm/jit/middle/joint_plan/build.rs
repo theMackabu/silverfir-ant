@@ -521,9 +521,9 @@ fn apply_semantic_effect(
                 state.type_stack.truncate(state.height as usize);
             }
         }
-        SemanticOpKind::OnThrow { .. } | SemanticOpKind::TakeException { .. } => {}
+        SemanticOpKind::OnThrow { .. } => {}
         SemanticOpKind::StackInFrame { types } => state.start_from_frame(types),
-        SemanticOpKind::Rethrow => state.mark_unreachable(),
+        SemanticOpKind::Catch { .. } => state.mark_unreachable(),
         SemanticOpKind::ReturnVoid
         | SemanticOpKind::ReturnOne
         | SemanticOpKind::Return { .. }

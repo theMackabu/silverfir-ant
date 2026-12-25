@@ -216,9 +216,7 @@ pub(crate) fn locals_reads_before_write(semantic: &SemanticProgram) -> collectio
             | SemanticOpKind::RaiseRef => {}
             // Only in handlers, which read no local themselves. What their
             // branches reach has been joined at the `OnThrow` or `Br` to them.
-            SemanticOpKind::StackInFrame { .. }
-            | SemanticOpKind::TakeException { .. }
-            | SemanticOpKind::Rethrow => {}
+            SemanticOpKind::StackInFrame { .. } | SemanticOpKind::Catch { .. } => {}
         }
     }
 

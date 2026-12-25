@@ -5,7 +5,7 @@ use core::mem::{align_of, size_of};
 
 use crate::vm::{
     jit::machine::machine_ir::{MachineConstData, MachineConstId},
-    jit::runtime::runtime_call::RuntimeCallMeta,
+    jit::runtime::runtime_call::{RuntimeCallMeta, RuntimeCatchClause},
 };
 
 pub(crate) struct ConstPoolBuilder {
@@ -33,8 +33,25 @@ impl ConstPoolBuilder {
         self.push_encoded(meta)
     }
 
+    /// A record for `RuntimeCallTargetKind::TakeException` and its clauses.
+    pub(super) fn catch_meta(
+        &mut self,
+        meta: RuntimeCallMeta,
+        clauses: impl Iterator<Item = RuntimeCatchClause>,
+    ) -> MachineConstId {
+        let (align, mut bytes) = encode_record(&meta);
+        for clause in clauses {
+            bytes.extend(encode_record(&clause).1);
+        }
+        self.push_bytes(align, bytes)
+    }
+
     fn push_encoded<T: Copy>(&mut self, meta: T) -> MachineConstId {
         let (align, bytes) = encode_record(&meta);
+        self.push_bytes(align, bytes)
+    }
+
+    fn push_bytes(&mut self, align: u32, bytes: collections::Vec<u8>) -> MachineConstId {
         let key = (align, bytes);
         if let Some(existing) = self.const_ids.get(&key).copied() {
             return existing;

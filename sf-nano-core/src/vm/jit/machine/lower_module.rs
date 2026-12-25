@@ -708,16 +708,8 @@ fn lower_function(
                     }
                     SsaCallOp::Exception(op) => {
                         lower.lower_exception_op(op, const_pool)?;
-                        if let Some(handler) = on_throw {
-                            split_after_catching_call(
-                                &mut lower,
-                                handler,
-                                &mut current_block,
-                                &mut current_params,
-                                &mut original_blocks,
-                                &mut extra_blocks,
-                                &mut extra_block_ids,
-                            )?;
+                        if inst.result.is_some() {
+                            lower.lower_selected_clause(inst.result)?;
                         }
                     }
                     SsaCallOp::CallRef {

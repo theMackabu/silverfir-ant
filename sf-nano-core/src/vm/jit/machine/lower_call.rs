@@ -17,7 +17,7 @@ use crate::{
         },
         jit::runtime::runtime_call::{
             RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCallTargetKind,
-            RuntimeCallTypeCheckKind,
+            RuntimeCallTypeCheckKind, RuntimeCatchClause,
         },
     },
 };
@@ -351,41 +351,64 @@ impl<'a> BlockLowerContext<'a> {
         const_pool: &mut ConstPoolBuilder,
     ) -> Result<(), WasmError> {
         self.ensure_no_live_values("SSA-IR exception op reached native lowering with live values")?;
-        let (kind, source, args, results) = match *op {
+        let (kind, source, catches) = match op {
             ExceptionOp::Raise { exnref } => (
                 RuntimeCallTargetKind::RaiseException,
                 u32::from(exnref.0),
-                RuntimeCallFrameRegion::default(),
-                RuntimeCallFrameRegion::default(),
+                true,
             ),
-            ExceptionOp::Take {
-                tag_idx,
-                payload,
-                reference,
-            } => (
+            ExceptionOp::Take { clauses, may_leave } => (
                 RuntimeCallTargetKind::TakeException,
-                tag_idx.unwrap_or(u32::MAX),
-                runtime_call_region(payload),
-                runtime_call_region(reference),
-            ),
-            ExceptionOp::Rethrow => (
-                RuntimeCallTargetKind::Rethrow,
-                0,
-                RuntimeCallFrameRegion::default(),
-                RuntimeCallFrameRegion::default(),
+                clauses.len() as u32,
+                !may_leave,
             ),
         };
-        let metadata = const_pool.call_runtime_meta(RuntimeCallMeta {
+        let meta = RuntimeCallMeta {
             func_idx_source: source,
             func_idx_source_kind: kind as u32,
             expected_type_idx: u32::MAX,
             type_check_kind: RuntimeCallTypeCheckKind::None as u32,
-            args,
-            results,
+            args: RuntimeCallFrameRegion::default(),
+            results: RuntimeCallFrameRegion::default(),
             frame_slots: u32::from(self.current_frame_slots()),
-            catches: u32::from(!matches!(op, ExceptionOp::Rethrow)),
-        });
+            catches: u32::from(catches),
+        };
+        let metadata = match op {
+            ExceptionOp::Raise { .. } => const_pool.call_runtime_meta(meta),
+            ExceptionOp::Take { clauses, .. } => const_pool.catch_meta(
+                meta,
+                clauses.iter().map(|clause| RuntimeCatchClause {
+                    tag_idx: clause.tag_idx.unwrap_or(u32::MAX),
+                    payload: runtime_call_region(clause.payload),
+                    reference: runtime_call_region(clause.reference),
+                }),
+            ),
+        };
         self.emit_call_runtime(metadata)
+    }
+
+    /// Puts the number of the clause that has caught into `value`.
+    pub(super) fn lower_selected_clause(&mut self, value: SsaValue) -> Result<(), WasmError> {
+        if self.remaining_use_count(value) == 0 {
+            return Ok(());
+        }
+        let reg = self.alloc_value_in_bank(value, MachineStorageType::GpWord)?;
+        self.load_exception_answer(reg);
+        Ok(())
+    }
+
+    fn load_exception_answer(&mut self, dst: MachineReg) {
+        let offset = self.runtime_abi_layout().context.exception_answer_offset;
+        self.emit_machine_inst(MachineInst {
+            kind: MachineInstKind::Load {
+                owner: MachineRegOwner::LinearValue,
+                ty: MachineStorageType::GpWord,
+                dst,
+                addr: self.runtime_addr(offset),
+                width: MachineMemWidth::U32,
+                extension: MachineLoadExtension::None,
+            },
+        });
     }
 
     /// Ends a block after a runtime call that catches: go to `handler` if the
@@ -399,17 +422,7 @@ impl<'a> BlockLowerContext<'a> {
         let in_flight = self
             .borrow_gp_dynamic_regs_if_free(1)?
             .ok_or_else(|| WasmError::internal("no GP register is free after a call"))?[0];
-        self.emit_machine_inst(MachineInst {
-            kind: MachineInstKind::Load {
-                owner: MachineRegOwner::LinearValue,
-                ty: MachineStorageType::GpWord,
-                dst: in_flight,
-                addr: self
-                    .runtime_addr(self.runtime_abi_layout().context.exception_in_flight_offset),
-                width: MachineMemWidth::U32,
-                extension: MachineLoadExtension::None,
-            },
-        });
+        self.load_exception_answer(in_flight);
         Ok(MachineTerminator::Branch {
             cond: MachineBranchCond::Value(MachineValue::Reg(in_flight)),
             then_edge: *exception_edge(handler),

@@ -965,20 +965,27 @@ pub(crate) enum SsaCallOp {
 
 /// Runtime operations on the exception in flight. They are calls because
 /// nothing survives them in a register. Their operands are in the frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExceptionOp {
     /// Put the exception a reference names in flight.
     Raise { exnref: FrameSlot },
-    /// Catch the exception in flight if it has the tag `tag_idx`, or any tag
-    /// if that is `None`, and write its payload and its reference to the
-    /// frame. `payload` and `reference` are empty for what is not wanted.
+    /// Let the first of `clauses` that matches catch the exception in flight.
+    /// The result is its number, or one more than the last if none does. With
+    /// `may_leave` the exception then leaves the function instead.
     Take {
-        tag_idx: Option<u32>,
-        payload: FrameSpan,
-        reference: FrameSpan,
+        clauses: collections::Vec<CatchClause>,
+        may_leave: bool,
     },
-    /// Leave the function with the exception in flight.
-    Rethrow,
+}
+
+/// A clause for the tag `tag_idx`, or for any tag if that is `None`. It writes
+/// the payload and the reference to the frame; the spans are empty for what is
+/// not wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CatchClause {
+    pub(crate) tag_idx: Option<u32>,
+    pub(crate) payload: FrameSpan,
+    pub(crate) reference: FrameSpan,
 }
 
 /// Explicit CFG terminator.

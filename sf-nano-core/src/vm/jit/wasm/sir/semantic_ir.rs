@@ -32,6 +32,18 @@ pub(crate) struct SemanticCatchClause {
     pub(crate) target: SemanticTarget,
 }
 
+/// A catch clause as a handler tries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandlerClause {
+    /// None catches every exception.
+    pub(crate) tag_idx: Option<u32>,
+    /// The stack height from which on the label receives values.
+    pub(crate) base: u16,
+    pub(crate) payload: collections::Vec<ValueType>,
+    pub(crate) by_ref: bool,
+    pub(crate) target: SemanticTarget,
+}
+
 /// One semantic Wasm operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SemanticOp {
@@ -171,8 +183,8 @@ pub(crate) enum SemanticOpKind {
     /// `throw_ref` under a handler: puts the exception in flight and goes on,
     /// to the branch to the handler that follows.
     RaiseRef,
-    /// Follows a call that a `try_table` covers, or a `TakeException`. With an
-    /// exception in flight control goes to `handler`, and otherwise on.
+    /// Follows a call that a `try_table` covers. With an exception in flight
+    /// control goes to `handler`, and otherwise on.
     OnThrow {
         handler: SemanticTarget,
     },
@@ -181,18 +193,14 @@ pub(crate) enum SemanticOpKind {
     StackInFrame {
         types: collections::Vec<ValueType>,
     },
-    /// Tries one catch clause on the exception in flight. If it matches, the
-    /// exception is in flight no more, and its payload, of these types, and
-    /// then its reference (if `by_ref`) are in the slots from stack height
-    /// `base` on. No `tag_idx` catches every exception.
-    TakeException {
-        tag_idx: Option<u32>,
-        base: u16,
-        payload: collections::Vec<ValueType>,
-        by_ref: bool,
+    /// Goes to the first of `clauses` that catches the exception in flight.
+    /// Its payload and then its reference (if asked for) are then in the slots
+    /// from the clause's `base` on. An exception that none catches goes to
+    /// `otherwise`, or leaves the function.
+    Catch {
+        clauses: collections::Vec<HandlerClause>,
+        otherwise: Option<SemanticTarget>,
     },
-    /// Leaves the function with the exception still in flight.
-    Rethrow,
 }
 
 impl SemanticOpKind {
@@ -212,6 +220,14 @@ impl SemanticOpKind {
             | Self::OnThrow { handler: target } => visit(target),
             Self::BrTable { entries } => {
                 for BrTableEntry { target, .. } in entries {
+                    visit(target);
+                }
+            }
+            Self::Catch { clauses, otherwise } => {
+                for HandlerClause { target, .. } in clauses {
+                    visit(target);
+                }
+                if let Some(target) = otherwise {
                     visit(target);
                 }
             }
@@ -240,9 +256,7 @@ impl SemanticOpKind {
             | Self::AllocExnRef { .. }
             | Self::ThrowRef
             | Self::RaiseRef
-            | Self::StackInFrame { .. }
-            | Self::TakeException { .. }
-            | Self::Rethrow => {}
+            | Self::StackInFrame { .. } => {}
         }
     }
 }

@@ -12,10 +12,10 @@ use crate::{
         jit::middle::frame::slots_of,
         jit::runtime::{
             self,
-            common::{internal_error, trap_error},
+            common::{internal_error, trap_error, NativeCallStatus},
             context::{NativeContext, PendingEscape},
             frame_values::FrameValues,
-            runtime_call::RuntimeCallFrameRegion,
+            runtime_call::{RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCatchClause},
             StoreAccess,
         },
         jit::value_encoding::{
@@ -236,51 +236,80 @@ pub(in crate::vm::jit::runtime) fn raise_exception_ref(
     Ok(tag)
 }
 
-/// Catch the exception in flight if a clause for `tag_idx`, or for any tag if
-/// that is `None`, matches it, and write what the clause asks for to the frame.
-/// Returns whether it matched.
+/// Let the first clause that matches catch the exception in flight: write what
+/// it asks for to the frame and answer with its number. If none does, answer
+/// with one more than the last, or let the exception leave the function.
 pub(in crate::vm::jit::runtime) fn take_exception(
     ctx: &mut NativeContext,
     frame: *mut u64,
-    tag_idx: Option<u32>,
-    payload: RuntimeCallFrameRegion,
-    reference: RuntimeCallFrameRegion,
-) -> Result<bool, WasmError> {
+    meta: &RuntimeCallMeta,
+    clause: impl Fn(usize) -> Result<RuntimeCatchClause, WasmError>,
+) -> Result<NativeCallStatus, WasmError> {
     let PendingEscape::Throw { exn, tag } = ctx.pending_escape else {
         return Err(internal_error(
             "exception handler entered without an exception",
         ));
     };
-    if let Some(tag_idx) = tag_idx {
-        let store = current_store_mut(ctx)?;
-        let tag_inst = store
-            .module()
-            .tags
-            .get(tag_idx as usize)
-            .copied()
-            .ok_or_else(|| internal_error("catch: tag index out of range"))?;
-        if tag_inst.handle != tag {
-            return Ok(false);
+    for number in 0..meta.func_idx_source {
+        let clause = clause(number as usize)?;
+        if !catch_with(ctx, frame, exn, tag, clause)? {
+            continue;
         }
-        let tag_ty = store
-            .module()
-            .types
-            .get_function_type(tag_inst.type_index)
-            .cloned()
-            .ok_or_else(|| internal_error("catch: tag has no function type"))?;
-        let fields = match store.ref_entry_for_handle(exn) {
-            Some(RefRegistryEntry::Exn(exn)) => exn,
-            _ => return Err(trap_error("invalid exception reference during catch")),
-        };
-        write_exn_payload_fields(frame, payload, tag_ty.params(), &fields.fields, store)?;
+        if clause.reference.slots != 0 {
+            current_store(ctx)?.keep_exn(exn);
+            unsafe { frame_write(frame, clause.reference.base_slot, ref_to_machine(exn)) };
+        } else {
+            current_store(ctx)?.drop_caught_exn(exn);
+        }
+        ctx.pending_escape = PendingEscape::None;
+        ctx.exception_answer = number;
+        return Ok(NativeCallStatus::Ok);
     }
-    if reference.slots != 0 {
-        current_store(ctx)?.keep_exn(exn);
-        unsafe { frame_write(frame, reference.base_slot, ref_to_machine(exn)) };
-    } else {
-        current_store(ctx)?.drop_caught_exn(exn);
+    if meta.catches == 0 {
+        return Ok(NativeCallStatus::Thrown);
     }
-    ctx.pending_escape = PendingEscape::None;
+    ctx.exception_answer = meta.func_idx_source;
+    Ok(NativeCallStatus::Ok)
+}
+
+/// Whether `clause` matches the exception. If so, its payload is written.
+fn catch_with(
+    ctx: &mut NativeContext,
+    frame: *mut u64,
+    exn: RefValue,
+    tag: TagIdentity,
+    clause: RuntimeCatchClause,
+) -> Result<bool, WasmError> {
+    if clause.tag_idx == u32::MAX {
+        return Ok(true);
+    }
+    let store = current_store_mut(ctx)?;
+    let tag_inst = store
+        .module()
+        .tags
+        .get(clause.tag_idx as usize)
+        .copied()
+        .ok_or_else(|| internal_error("catch: tag index out of range"))?;
+    if tag_inst.handle != tag {
+        return Ok(false);
+    }
+    let tag_ty = store
+        .module()
+        .types
+        .get_function_type(tag_inst.type_index)
+        .cloned()
+        .ok_or_else(|| internal_error("catch: tag has no function type"))?;
+    let fields = match store.ref_entry_for_handle(exn) {
+        Some(RefRegistryEntry::Exn(exn)) => exn,
+        _ => return Err(trap_error("invalid exception reference during catch")),
+    };
+    write_exn_payload_fields(
+        frame,
+        clause.payload,
+        tag_ty.params(),
+        &fields.fields,
+        store,
+    )?;
     Ok(true)
 }
 

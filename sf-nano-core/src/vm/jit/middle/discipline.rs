@@ -101,8 +101,7 @@ pub(crate) fn structural_action(op: &SemanticOpKind) -> StructuralAction {
         | SemanticOpKind::End
         | SemanticOpKind::TryTable { .. }
         | SemanticOpKind::OnThrow { .. }
-        | SemanticOpKind::StackInFrame { .. }
-        | SemanticOpKind::Rethrow => StructuralAction::None,
+        | SemanticOpKind::StackInFrame { .. } => StructuralAction::None,
         // Only the loop's typed parameter suffix is part of its re-entry
         // contract. Keep that suffix live so the loop header and backedges can
         // exchange it through SSA block params instead of a frame round trip.
@@ -111,7 +110,7 @@ pub(crate) fn structural_action(op: &SemanticOpKind) -> StructuralAction {
         SemanticOpKind::Loop { params, .. } => carry(*params, 0),
         SemanticOpKind::AllocExnRef { .. }
         | SemanticOpKind::RaiseRef
-        | SemanticOpKind::TakeException { .. } => StructuralAction::SpillAll,
+        | SemanticOpKind::Catch { .. } => StructuralAction::SpillAll,
         SemanticOpKind::If { params, .. } => carry(*params, 1),
         SemanticOpKind::Else { .. } => StructuralAction::ElsePlannerFill,
         SemanticOpKind::Br { arity, .. } => carry(*arity, 0),

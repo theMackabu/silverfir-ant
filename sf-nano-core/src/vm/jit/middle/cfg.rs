@@ -5,7 +5,7 @@ use crate::collections;
 use crate::vm::jit::wasm::{
     common::{BrTableEntry, SemanticTarget},
     primitive_op::PrimitiveOpKind,
-    semantic_ir::{SemanticOp, SemanticOpKind, SemanticProgram},
+    semantic_ir::{HandlerClause, SemanticOp, SemanticOpKind, SemanticProgram},
 };
 
 /// Explicit CFG block id used before final SSA block emission.
@@ -229,6 +229,11 @@ enum ControlKind<'a> {
     },
     /// Multi-way table branch.
     Table(&'a [BrTableEntry]),
+    /// Goes to the clause that catches, or else to `otherwise`.
+    Catch {
+        clauses: &'a [HandlerClause],
+        otherwise: Option<SemanticTarget>,
+    },
     /// Falls through to the next op (or nowhere when it is the last op).
     Fallthrough,
 }
@@ -237,8 +242,7 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
     match kind {
         SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable)
         | SemanticOpKind::Throw { .. }
-        | SemanticOpKind::ThrowRef
-        | SemanticOpKind::Rethrow => ControlKind::Trap,
+        | SemanticOpKind::ThrowRef => ControlKind::Trap,
         SemanticOpKind::ReturnVoid
         | SemanticOpKind::ReturnOne
         | SemanticOpKind::Return { .. }
@@ -267,6 +271,10 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
             fallthrough: FallthroughEdge::Then,
         },
         SemanticOpKind::Else { end_target } => ControlKind::Goto(*end_target),
+        SemanticOpKind::Catch { clauses, otherwise } => ControlKind::Catch {
+            clauses,
+            otherwise: *otherwise,
+        },
         // Whatever a call lets out leaves the function, unless an `OnThrow`
         // follows. A `RaiseRef` has the branch to its handler behind it.
         SemanticOpKind::Primitive(_)
@@ -282,8 +290,7 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
         | SemanticOpKind::CallRef { .. }
         | SemanticOpKind::AllocExnRef { .. }
         | SemanticOpKind::RaiseRef
-        | SemanticOpKind::StackInFrame { .. }
-        | SemanticOpKind::TakeException { .. } => ControlKind::Fallthrough,
+        | SemanticOpKind::StackInFrame { .. } => ControlKind::Fallthrough,
     }
 }
 
@@ -321,6 +328,14 @@ fn for_each_semantic_successor(
         ControlKind::Table(entries) => {
             for entry in entries {
                 f(entry.target);
+            }
+        }
+        ControlKind::Catch { clauses, otherwise } => {
+            for clause in clauses {
+                f(clause.target);
+            }
+            if let Some(target) = otherwise {
+                f(target);
             }
         }
         ControlKind::Fallthrough => {

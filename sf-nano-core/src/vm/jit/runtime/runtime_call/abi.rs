@@ -10,12 +10,9 @@ pub(crate) enum RuntimeCallTargetKind {
     /// Not a call: put the exception that the reference in the frame slot
     /// `func_idx_source` names in flight.
     RaiseException = 2,
-    /// Not a call: try a catch clause, for the tag `func_idx_source` or for
-    /// any tag (`u32::MAX`). `args` is where the payload goes and `results`
-    /// where the reference goes, if they are wanted.
+    /// Not a call: let a clause catch the exception in flight. As many
+    /// [`RuntimeCatchClause`]s as `func_idx_source` says follow the record.
     TakeException = 3,
-    /// Not a call: return to the caller with the exception in flight.
-    Rethrow = 4,
 }
 
 impl TryFrom<u32> for RuntimeCallTargetKind {
@@ -27,7 +24,6 @@ impl TryFrom<u32> for RuntimeCallTargetKind {
             1 => Ok(Self::FrameSlot),
             2 => Ok(Self::RaiseException),
             3 => Ok(Self::TakeException),
-            4 => Ok(Self::Rethrow),
             _ => Err(internal_error(
                 "runtime-call entry received unknown func_idx source kind",
             )),
@@ -87,8 +83,19 @@ pub(crate) struct RuntimeCallMeta {
     /// while this call is in progress starts its frames past that extent.
     pub frame_slots: u32,
     /// Nonzero if the caller handles exceptions. The call then succeeds with
-    /// one in flight, too, and `NativeContext::exception_in_flight` tells.
+    /// one in flight, too, and `NativeContext::exception_answer` tells.
     pub catches: u32,
+}
+
+/// A clause of a handler.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RuntimeCatchClause {
+    /// `u32::MAX` for any tag.
+    pub tag_idx: u32,
+    /// Where the payload and the reference go. Empty if they are not wanted.
+    pub payload: RuntimeCallFrameRegion,
+    pub reference: RuntimeCallFrameRegion,
 }
 
 impl RuntimeCallMeta {

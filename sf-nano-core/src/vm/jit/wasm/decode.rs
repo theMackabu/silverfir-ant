@@ -30,7 +30,9 @@ use super::{
     common::{BrTableEntry, SemanticIndex, SemanticTarget},
     context::{CompileContext, TypeFacts},
     primitive_op::{self, PrimitiveOpKind},
-    semantic_ir::{SemanticCatchClause, SemanticOp, SemanticOpKind, SemanticProgram},
+    semantic_ir::{
+        HandlerClause, SemanticCatchClause, SemanticOp, SemanticOpKind, SemanticProgram,
+    },
     throw_wrapper::{ConditionalThrow, ThrowPayload, ThrowPayloadOp, ThrowWrapper},
 };
 
@@ -241,15 +243,28 @@ fn expect_type_index_immediate(imm: &Immediate) -> Result<u32, WasmError> {
 
 /// Where exceptions go that leave a call or a `throw_ref` under a `try_table`.
 struct Handler {
-    try_op: SemanticIndex,
     /// Types of the operand stack around the `try_table`, below its params.
     stack: collections::Vec<ValueType>,
-    /// How much of that stack the label of each clause keeps.
-    kept: collections::Vec<u16>,
+    /// What to try, in order: the clauses of the `try_table`, and then those
+    /// of the ones around it.
+    clauses: collections::Vec<ClauseRef>,
     /// The ops that jump here, to patch once the handler has a place.
     entries: collections::Vec<SemanticIndex>,
-    /// The handler that gets what no clause here matches.
+    /// The handler that goes on where `clauses` stops.
     enclosing: Option<usize>,
+}
+
+/// Where a handler stops to take clauses from `try_table`s further out. Without
+/// a limit, a deep nest would repeat its outer clauses in every handler.
+const ENOUGH_CLAUSES: usize = 8;
+
+/// Clause number `index` of the `try_table` that is op `try_op`.
+#[derive(Clone, Copy)]
+struct ClauseRef {
+    try_op: SemanticIndex,
+    index: usize,
+    /// How much of the operand stack its label keeps.
+    kept: u16,
 }
 
 /// Decode-time semantic context.
@@ -262,6 +277,8 @@ struct DecodeContext<'a> {
     unreachable: bool,
     has_vectors: bool,
     type_stack: collections::Vec<ValueType>,
+    /// The open `try_table`s with clauses, as indices into `control`.
+    open_tries: collections::Vec<usize>,
     /// The handlers that calls or throws need, emitted behind the body.
     handlers: collections::Vec<Handler>,
     /// Types of locals added behind the function's own, for `fold_wide_offset`.
@@ -294,6 +311,7 @@ impl<'a> DecodeContext<'a> {
             unreachable: false,
             has_vectors: compile.local_types.contains(&ValueType::V128),
             type_stack: collections::Vec::new(),
+            open_tries: collections::Vec::new(),
             handlers: collections::Vec::new(),
             scratch_locals: collections::Vec::new(),
             op_result_types: BTreeMap::new(),
@@ -467,6 +485,8 @@ impl<'a> DecodeContext<'a> {
 
     fn exit_block(&mut self) -> Option<DecodeControlFrame> {
         let frame = self.control.pop()?;
+        self.open_tries
+            .pop_if(|innermost| *innermost == self.control.len());
         self.height = frame.start_height + frame.result_count as usize;
         self.type_stack.truncate(frame.start_height);
         self.type_stack.extend_from_slice(&frame.result_types);
@@ -693,39 +713,54 @@ impl<'a> DecodeContext<'a> {
     }
 
     /// The handler of the innermost `try_table` around here that has clauses.
-    /// A handler is made when first asked for, after the ones around it.
+    /// It is made when first asked for, and with it the ones it goes on to.
     fn innermost_handler(&mut self) -> Option<usize> {
         if self.unreachable {
             return None;
         }
-        // Not recursive: nothing limits how deep a module nests.
-        let mut missing = collections::Vec::new();
         let mut innermost = None;
-        for (frame_idx, frame) in self.control.iter().enumerate().rev() {
-            if frame.handler.is_some() {
-                innermost = frame.handler;
+        let mut inner: Option<usize> = None;
+        let mut level = self.open_tries.len();
+        // Not recursive: nothing limits how deep a module nests.
+        while level > 0 {
+            let frame_idx = self.open_tries[level - 1];
+            let known = self.control[frame_idx].handler;
+            let handler = known.unwrap_or(self.handlers.len());
+            match inner {
+                Some(inner) => self.handlers[inner].enclosing = Some(handler),
+                None => innermost = Some(handler),
+            }
+            if known.is_some() {
                 break;
             }
-            if !frame.try_catches.is_empty() {
-                missing.push(frame_idx);
+            let mut clauses = collections::Vec::new();
+            let mut catches_all = false;
+            while level > 0 && !catches_all && clauses.len() < ENOUGH_CLAUSES {
+                level -= 1;
+                let frame = &self.control[self.open_tries[level]];
+                let try_op = frame.try_op?;
+                for (index, clause) in frame.try_catches.iter().enumerate() {
+                    clauses.push(ClauseRef {
+                        try_op,
+                        index,
+                        kept: clause.target_start_height as u16,
+                    });
+                    catches_all = clause.tag_idx.is_none();
+                    if catches_all {
+                        level = 0;
+                        break;
+                    }
+                }
             }
-        }
-        for frame_idx in missing.into_iter().rev() {
             let frame = &mut self.control[frame_idx];
-            let handler = self.handlers.len();
             frame.handler = Some(handler);
             self.handlers.push(Handler {
-                try_op: frame.try_op?,
                 stack: self.type_stack[..frame.start_height].to_vec().into(),
-                kept: frame
-                    .try_catches
-                    .iter()
-                    .map(|clause| clause.target_start_height as u16)
-                    .collect(),
+                clauses,
                 entries: collections::Vec::new(),
-                enclosing: innermost,
+                enclosing: None,
             });
-            innermost = Some(handler);
+            inner = Some(handler);
         }
         innermost
     }
@@ -753,72 +788,79 @@ impl<'a> DecodeContext<'a> {
     /// Emits the handlers behind the function's last op, so that they stay out
     /// of the way of the code that does not throw.
     fn emit_handlers(&mut self) {
-        // An inner handler is made after the ones around it. Going backwards,
-        // all its jumps outward are known when an enclosing one is emitted.
-        while let Some(handler) = self.handlers.pop() {
-            let start = SemanticTarget::new(self.current_index().as_usize());
-            for entry in &handler.entries {
-                self.patch_target(*entry, start);
+        let handlers = core::mem::take(&mut self.handlers);
+        // Handlers that share a clause share the way to its label.
+        let mut landings = BTreeMap::new();
+        for handler in &handlers {
+            for clause in &handler.clauses {
+                let key = (clause.try_op.as_usize(), clause.index);
+                if !landings.contains_key(&key) {
+                    landings.insert(key, self.emit_landing(clause, &handler.stack));
+                }
             }
-            self.emit_handler(&handler);
+        }
+        // Each handler is two ops, so all their places are known.
+        let first = self.current_index().as_usize();
+        let place = |handler: usize| SemanticTarget::new(first + 2 * handler);
+        for (index, handler) in handlers.into_iter().enumerate() {
+            for entry in handler.entries {
+                self.patch_target(entry, place(index));
+            }
+            let clauses = handler
+                .clauses
+                .iter()
+                .map(|clause| {
+                    let caught = self.catch_clause(clause);
+                    HandlerClause {
+                        tag_idx: caught.tag_idx,
+                        base: clause.kept,
+                        payload: self.payload_types(caught.tag_idx).to_vec().into(),
+                        by_ref: caught.forwards_exn,
+                        target: landings[&(clause.try_op.as_usize(), clause.index)],
+                    }
+                })
+                .collect();
+            let types = handler.stack;
+            self.push_op(SemanticOpKind::StackInFrame { types });
+            self.push_op(SemanticOpKind::Catch {
+                clauses,
+                otherwise: handler.enclosing.map(place),
+            });
         }
     }
 
-    fn emit_handler(&mut self, handler: &Handler) {
-        let stack = &handler.stack;
-        let Some(SemanticOpKind::TryTable { catches, .. }) = self
-            .builder
-            .ops
-            .get(handler.try_op.as_usize())
-            .map(|op| op.kind.clone())
-        else {
-            unreachable!("a handler belongs to a try_table");
+    fn catch_clause(&self, clause: &ClauseRef) -> &SemanticCatchClause {
+        let try_op = &self.builder.ops[clause.try_op.as_usize()];
+        let SemanticOpKind::TryTable { catches, .. } = &try_op.kind else {
+            unreachable!("a clause belongs to a try_table");
         };
-        for (clause, &base) in catches.into_iter().zip(&handler.kept) {
-            self.push_op(SemanticOpKind::StackInFrame {
-                types: stack.clone(),
-            });
-            let payload = clause
-                .tag_idx
-                .map_or(&[][..], |tag_idx| self.compile.tag_params(tag_idx));
-            let mut caught: collections::Vec<_> = stack[..usize::from(base)].to_vec().into();
-            caught.extend_from_slice(payload);
-            let payload = payload.to_vec().into();
-            self.push_op(SemanticOpKind::TakeException {
-                tag_idx: clause.tag_idx,
-                base,
-                payload,
-                by_ref: clause.forwards_exn,
-            });
-            let next_clause = self.current_index().as_usize() + 3;
-            self.push_op(SemanticOpKind::OnThrow {
-                handler: SemanticTarget::new(next_clause),
-            });
-            if clause.forwards_exn {
-                caught.push(ValueType::ref_exn());
-            }
-            // A payload may be the only place a function gets a vector from.
-            self.has_vectors |= caught.contains(&ValueType::V128);
-            let arity = caught.len() as u16 - base;
-            self.max_height = self.max_height.max(caught.len());
-            self.push_op(SemanticOpKind::StackInFrame { types: caught });
-            self.push_op(SemanticOpKind::Br {
-                stack_drop: 0,
-                arity,
-                target: clause.target,
-            });
+        &catches[clause.index]
+    }
+
+    fn payload_types(&self, tag_idx: Option<u32>) -> &[ValueType] {
+        tag_idx.map_or(&[], |tag_idx| self.compile.tag_params(tag_idx))
+    }
+
+    /// Emits the way from a handler to the label of a clause that has caught.
+    fn emit_landing(&mut self, clause: &ClauseRef, stack: &[ValueType]) -> SemanticTarget {
+        let caught = self.catch_clause(clause);
+        let (by_ref, target) = (caught.forwards_exn, caught.target);
+        let mut types: collections::Vec<_> = stack[..usize::from(clause.kept)].to_vec().into();
+        types.extend_from_slice(self.payload_types(caught.tag_idx));
+        if by_ref {
+            types.push(ValueType::ref_exn());
         }
-        self.push_op(SemanticOpKind::StackInFrame {
-            types: stack.clone(),
+        // A payload may be the only place a function gets a vector from.
+        self.has_vectors |= types.contains(&ValueType::V128);
+        self.max_height = self.max_height.max(types.len());
+        let arity = types.len() as u16 - clause.kept;
+        let start = self.push_op(SemanticOpKind::StackInFrame { types });
+        self.push_op(SemanticOpKind::Br {
+            stack_drop: 0,
+            arity,
+            target,
         });
-        match handler.enclosing {
-            Some(enclosing) => {
-                self.branch_to_handler(enclosing, stack.len());
-            }
-            None => {
-                self.push_op(SemanticOpKind::Rethrow);
-            }
-        }
+        SemanticTarget::new(start.as_usize())
     }
 
     fn emit_return(&mut self) {
@@ -1686,6 +1728,9 @@ impl<'a> DecodeContext<'a> {
                     result_types,
                     try_target,
                 );
+                if !decode_catches.is_empty() {
+                    self.open_tries.push(self.control.len() - 1);
+                }
                 if let Some(frame) = self.control.last_mut() {
                     frame.try_catches = decode_catches;
                     frame.try_op = Some(idx);

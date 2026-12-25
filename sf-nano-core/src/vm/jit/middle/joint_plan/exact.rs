@@ -479,7 +479,7 @@ fn walk_block(
                     resident,
                 );
             }
-            SemanticOpKind::RaiseRef | SemanticOpKind::TakeException { .. } => {
+            SemanticOpKind::RaiseRef | SemanticOpKind::Catch { .. } => {
                 let consumed = u16::from(matches!(op, SemanticOpKind::RaiseRef));
                 events.push(CacheEvent::Call { survivable: false });
                 call_effect(consumed, 0, &[], config, false, plan, window, resident);
@@ -509,8 +509,7 @@ fn walk_block(
             | SemanticOpKind::Throw { .. }
             | SemanticOpKind::ThrowRef
             | SemanticOpKind::OnThrow { .. }
-            | SemanticOpKind::StackInFrame { .. }
-            | SemanticOpKind::Rethrow => {}
+            | SemanticOpKind::StackInFrame { .. } => {}
         }
     }
 

@@ -732,7 +732,12 @@ fn a_catch_drops_nothing_that_is_still_in_use() {
 /// Nothing limits how deep a module nests, so no pass may recurse into it.
 #[test]
 fn a_call_can_be_under_very_many_try_tables() {
-    const DEPTH: u32 = 20_000;
+    // RISC-V refuses functions whose jumps would have to reach beyond 1 MB.
+    const DEPTH: u32 = if cfg!(any(target_arch = "riscv32", target_arch = "riscv64")) {
+        4_000
+    } else {
+        20_000
+    };
     let number = |mut value: u32| {
         let mut bytes = Vec::new();
         while value > 127 {
@@ -772,5 +777,61 @@ fn a_call_can_be_under_very_many_try_tables() {
     for &tier in Tier::ALL {
         let mut instance = Instance::new(&engine(tier), &wasm, &[]).expect("instance");
         instance.invoke("run", &[]).expect("caught");
+    }
+}
+
+/// A handler tries only so many clauses before it hands over to the next one
+/// out. Every clause of a deep nest still has to get its exceptions, with its
+/// own payload and with the values that its label keeps below it.
+#[test]
+fn every_level_of_a_nest_catches_its_own_tag() {
+    const LEVELS: usize = 20;
+    for per_level in [1, 3, 10] {
+        let count = LEVELS * per_level;
+        let tags: String = (0..count)
+            .map(|tag| format!("(tag $t{tag} (param i32))"))
+            .collect();
+        let throws: String = (0..count)
+            .map(|tag| {
+                format!(
+                    "(if (i32.eq (local.get 0) (i32.const {tag}))
+                    (then (throw $t{tag} (i32.const {}))))",
+                    7 * tag
+                )
+            })
+            .collect();
+        // From the inside out: the value kept below each label is its level.
+        let mut body = "(call $throw (local.get $x)) (return (i32.const -1))".to_string();
+        for level in (0..LEVELS).rev() {
+            let clauses: String = (0..per_level)
+                .map(|clause| format!("(catch $t{} $h{level})", level * per_level + clause))
+                .collect();
+            body = format!(
+                "(i32.const {level})
+                 (block $h{level} (result i32) (try_table {clauses} {body}) unreachable)
+                 (return (i32.add (i32.mul (i32.const 1000))))"
+            );
+        }
+        let source = format!(
+            r#"(module {tags} (tag $none (param i32))
+            (func $throw (param i32) (loop (br_if 0 (i32.const 0))) {throws}
+                (if (i32.eq (local.get 0) (i32.const -2)) (then (throw $none (i32.const 5)))))
+            (func (export "run") (param $x i32) (result i32) {body}))"#
+        );
+        for &tier in Tier::ALL {
+            let mut instance = instance(tier, &source, &[]);
+            let mut run = |x: i32| instance.invoke("run", &[Value::I32(x)]);
+            for tag in (0..count).step_by(per_level.div_ceil(2)) {
+                // `level + payload * 1000`
+                let expected = (tag / per_level + 7 * tag * 1000) as i32;
+                assert_eq!(
+                    run(tag as i32).unwrap(),
+                    [Value::I32(expected)],
+                    "{tier:?} {tag}"
+                );
+            }
+            assert_eq!(run(-1).unwrap(), [Value::I32(-1)], "{tier:?}");
+            assert!(run(-2).unwrap_err().is_exception(), "{tier:?}");
+        }
     }
 }
