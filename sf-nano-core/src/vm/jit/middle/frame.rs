@@ -32,6 +32,12 @@ pub(crate) fn span_slots(count: u16, types: &[ValueType]) -> u16 {
     count - known as u16 + slots_of(&types[..known])
 }
 
+/// The most slots a frame may have. Slots are numbered with 16 bits, and one
+/// that wraps around is the home of a local, maybe one that holds a reference.
+/// The distance to `u16::MAX` leaves room for sums of a slot and the length of
+/// a span, such as the 1000 results of a call.
+pub(crate) const MAX_FRAME_SLOTS: usize = 60_000;
+
 /// Explicit `fp[...]` frame-relative slot selected during preparation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FrameSlot(pub u16);
@@ -116,32 +122,37 @@ impl FrameLayoutPlan {
     }
 }
 
-/// The frame of a decoded function. Fails if the vectors need more slots than
-/// a slot number can name.
+/// The frame of a decoded function, which may need more slots than a frame can
+/// have.
 pub(crate) fn plan_function_frame(
     semantic: &SemanticProgram,
     call_scratch_slots: u16,
 ) -> Result<FrameLayoutPlan, WasmError> {
-    if !semantic.has_vectors {
-        return Ok(plan_frame_layout(
-            semantic.local_count,
-            semantic.max_stack_height,
-            call_scratch_slots,
-        ));
-    }
-    let locals = semantic.local_types.iter().map(|&ty| value_slots(ty));
-    let local_slots = locals.map(u32::from).sum::<u32>();
-    let operand_slots = u32::from(semantic.max_stack_height) * u32::from(VECTOR_SLOTS);
-    let total = local_slots + operand_slots + u32::from(call_scratch_slots);
-    if total > u32::from(u16::MAX) {
-        return Err(WasmError::exhaustion(
-            "function has too many vectors for one frame",
-        ));
-    }
+    let (local_slots, operand_slots) = if semantic.has_vectors {
+        let locals = semantic.local_types.iter().map(|&ty| value_slots(ty));
+        (
+            locals.map(usize::from).sum(),
+            usize::from(semantic.max_stack_height) * usize::from(VECTOR_SLOTS),
+        )
+    } else {
+        (
+            usize::from(semantic.local_count),
+            usize::from(semantic.max_stack_height),
+        )
+    };
+    check_frame_slots(local_slots + usize::from(call_scratch_slots), operand_slots)?;
     Ok(FrameLayoutPlan {
-        has_vectors: true,
+        has_vectors: semantic.has_vectors,
         ..plan_frame_layout(local_slots as u16, operand_slots as u16, call_scratch_slots)
     })
+}
+
+/// Fails if a frame cannot have that many slots.
+pub(crate) fn check_frame_slots(locals: usize, operands: usize) -> Result<(), WasmError> {
+    if locals.saturating_add(operands) > MAX_FRAME_SLOTS {
+        return Err(WasmError::exhaustion("function needs too many stack slots"));
+    }
+    Ok(())
 }
 
 #[inline]

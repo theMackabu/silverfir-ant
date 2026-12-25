@@ -33,7 +33,10 @@ use crate::{
             optimize_function, ConstPoolBuilder, LowerFunctionInput,
         },
         jit::middle::{
-            frame::{plan_frame_layout, plan_function_frame, slots_of, FrameLayoutPlan, FrameSpan},
+            frame::{
+                check_frame_slots, plan_frame_layout, plan_function_frame, slots_of,
+                FrameLayoutPlan, FrameSpan,
+            },
             prepare_function, ModuleFacts, PrepareInput,
         },
         jit::runtime::{
@@ -177,7 +180,6 @@ fn decode_function_semantic_raw(
             results,
         ),
     )
-    .map_err(|_err| WasmError::internal("native decode failed for function"))
 }
 
 #[derive(Clone, Debug)]
@@ -308,6 +310,10 @@ fn template_static_abi(
             err
         }
     })?;
+    check_frame_slots(
+        usize::from(scan.local_count) + usize::from(backend.call_scratch_slots),
+        usize::from(scan.max_stack_height),
+    )?;
     let frame = plan_frame_layout(
         scan.local_count,
         scan.max_stack_height,
