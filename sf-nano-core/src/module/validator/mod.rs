@@ -235,7 +235,7 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
-    /// Validate type references in globals, tables, elements, and function locals
+    /// Validate type references in globals, tables and elements
     fn validate_entity_type_references(&self) -> Result<(), WasmError> {
         let type_count = self.module.types().len();
 
@@ -268,16 +268,6 @@ impl<'a> Validator<'a> {
             if let ElementInit::InitExprs { value_type, .. } = element.get_init() {
                 validate_valtype_ref(value_type, type_count)
                     .map_err(|_e| WasmError::invalid("Element"))?;
-            }
-        }
-
-        // Validate function locals
-        for (_idx, func) in self.module.functions().iter().enumerate() {
-            if let Some(spec) = func.spec() {
-                for local in spec.locals() {
-                    validate_valtype_ref(local, type_count)
-                        .map_err(|_e| WasmError::invalid("Local"))?;
-                }
             }
         }
 
@@ -383,7 +373,7 @@ impl<'a> Validator<'a> {
 }
 
 /// Validate that any concrete heap type index in a value type is within bounds.
-fn validate_valtype_ref(vt: &ValueType, type_count: usize) -> Result<(), WasmError> {
+pub(super) fn validate_valtype_ref(vt: &ValueType, type_count: usize) -> Result<(), WasmError> {
     if let ValueType::Ref(rt) = vt {
         if let HeapType::Concrete(idx) = rt.heap_type {
             if (idx as usize) >= type_count {

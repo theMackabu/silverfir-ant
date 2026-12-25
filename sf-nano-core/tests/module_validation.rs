@@ -436,6 +436,20 @@ fn a_body_ends_with_its_last_end() {
 }
 
 #[test]
+fn a_local_has_an_existing_type() {
+    for (count, ty, valid) in [(1, 0, true), (0, 0, true), (1, 1, false), (0, 1, false)] {
+        // One group of `count` locals of type (ref null `ty`).
+        let code = [1, 5, 1, count, 0x63, ty, 0x0b];
+        let bytes = sections(&[TYPE, FUNCTION, (10, &code)]);
+        assert_eq!(
+            Module::new("locals", &bytes).is_ok(),
+            valid,
+            "{count} of {ty}"
+        );
+    }
+}
+
+#[test]
 fn a_segment_flag_is_compared_as_a_whole() {
     let table: (u8, &[u8]) = (4, &[1, 0x70, 0, 1]);
     for (flag, valid) in [
