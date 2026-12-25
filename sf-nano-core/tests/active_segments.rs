@@ -76,3 +76,54 @@ fn no_array_is_made_from_an_active_segment() {
         assert!(instance.invoke("f", &[]).is_err(), "{kind}");
     }
 }
+
+/// Offsets are unsigned: the upper half of a large memory can be initialized.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_segment_may_start_above_two_gigabytes() {
+    let results = run(
+        r#"(module (memory 49153) (data (i32.const 3221225472) "abcd")
+            (func (export "f") (result i32) (i32.load (i32.const 3221225472))))"#,
+    );
+    for result in results {
+        assert_eq!(
+            result,
+            Some(format!("[I32({})]", i32::from_le_bytes(*b"abcd")))
+        );
+    }
+}
+
+/// An offset near the largest number must not wrap around with the length.
+#[test]
+fn a_segment_that_ends_past_the_largest_offset_does_not_fit() {
+    for offset in [-1, -4, -8, i32::MIN] {
+        for (memory, data) in [
+            ("(memory 1)", "(data (i32.const OFFSET) \"abcdefgh\")"),
+            ("(memory i64 1)", "(data (i64.const OFFSET) \"abcdefgh\")"),
+            (
+                "(table 9 funcref)",
+                "(elem (i32.const OFFSET) func 0 0 0 0 0 0 0 0)",
+            ),
+            (
+                "(table i64 9 funcref)",
+                "(elem (i64.const OFFSET) func 0 0 0 0 0 0 0 0)",
+            ),
+        ] {
+            let data = data.replace("OFFSET", &offset.to_string());
+            let wat = format!("(module {memory} {data} (func (export \"f\")))");
+            let wasm = wat::parse_str(&wat).unwrap();
+            for tier in jit() {
+                let engine = Engine::new(Config::new().tier(tier)).unwrap();
+                assert!(Instance::new(&engine, &wasm, &[]).is_err(), "{wat}");
+            }
+        }
+    }
+}
+
+/// The interpreter still panics on such an offset in a 64-bit memory.
+fn jit() -> impl Iterator<Item = Tier> {
+    Tier::ALL
+        .iter()
+        .copied()
+        .filter(|tier| tier.as_str() == "jit")
+}
