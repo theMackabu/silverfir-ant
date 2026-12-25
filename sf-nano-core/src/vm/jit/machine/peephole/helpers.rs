@@ -584,7 +584,7 @@ fn visit_result_source_reg(src: &MachineResultSrc, f: &mut impl FnMut(MachineReg
     }
 }
 
-fn call_results_define_reg(results: &MachineCallResults, reg: MachineReg) -> bool {
+pub(super) fn call_results_define_reg(results: &MachineCallResults, reg: MachineReg) -> bool {
     match results {
         MachineCallResults::None | MachineCallResults::FrameFallback { .. } => false,
         MachineCallResults::ScalarGp { dst, .. } | MachineCallResults::ScalarFp { dst, .. } => {

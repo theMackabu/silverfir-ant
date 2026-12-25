@@ -11,12 +11,12 @@
 use crate::collections;
 
 use crate::vm::jit::machine::machine_ir::{
-    MachineAddr, MachineBlock, MachineBlockId, MachineEdge, MachineInstKind, MachineIntBinaryOp,
-    MachineIntUnaryOp, MachineMemWidth, MachineProgram, MachineReg, MachineTerminator,
-    MachineValue,
+    MachineAddr, MachineBlock, MachineEdge, MachineInstKind, MachineIntBinaryOp, MachineIntUnaryOp,
+    MachineMemWidth, MachineProgram, MachineReg, MachineTerminator, MachineValue,
 };
 
-use super::helpers::{store_may_alias, unknown_store_may_alias};
+use super::helpers::{call_results_define_reg, store_may_alias, unknown_store_may_alias};
+use super::hoist_loop_address_bases::{block_index_for_id, visit_edges};
 
 #[derive(Clone, Copy)]
 struct TrackedSpill {
@@ -80,7 +80,14 @@ fn process_block(
         state.apply_inst(&inst.kind);
     }
 
-    state.output_pairs()
+    let mut pairs = state.output_pairs();
+    // A call writes its results after every op of the block.
+    if let MachineTerminator::Call { results, .. } = &block.terminator {
+        pairs.retain(|pair| {
+            !call_results_define_reg(results, pair.lo) && !call_results_define_reg(results, pair.hi)
+        });
+    }
+    pairs
 }
 
 fn block_has_pair_mul(block: &MachineBlock) -> bool {
@@ -443,36 +450,4 @@ fn meet_pairs(
 fn normalize_pairs(pairs: &mut collections::Vec<SignExtPair>) {
     pairs.sort();
     pairs.dedup();
-}
-
-fn block_index_for_id(blocks: &[MachineBlock], id: MachineBlockId) -> Option<usize> {
-    let idx = id.as_usize();
-    if idx < blocks.len() && blocks[idx].id == id {
-        return Some(idx);
-    }
-    blocks.iter().position(|block| block.id == id)
-}
-
-fn visit_edges(terminator: &MachineTerminator, mut f: impl FnMut(&MachineEdge)) {
-    match terminator {
-        MachineTerminator::Jump(edge) => f(edge),
-        MachineTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => {
-            f(then_edge);
-            f(else_edge);
-        }
-        MachineTerminator::JumpTable { entries, .. } => {
-            for edge in entries {
-                f(edge);
-            }
-        }
-        MachineTerminator::Call { .. }
-        | MachineTerminator::TailCall { .. }
-        | MachineTerminator::Return
-        | MachineTerminator::ReturnScalar { .. }
-        | MachineTerminator::Trap { .. } => {}
-    }
 }
