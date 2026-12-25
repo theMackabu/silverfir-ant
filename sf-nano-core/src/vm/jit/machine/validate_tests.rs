@@ -367,4 +367,16 @@ fn rejects_a_call_whose_success_edge_moves_or_loses_a_value() {
     );
     assert!(!check(none, 4, reg(4)), "register clobbered by the call");
     assert!(check(result, 4, reg(4)));
+
+    let mut undeclared = program(MachineCallResults::None, 5, reg(5));
+    let read = |index| MachineTerminator::ReturnScalar {
+        value: MachineReturnValue::ScalarGp {
+            src: MachineResultSrc::Reg(MachineReg(index)),
+            ty: MachineStorageType::GpWord,
+        },
+    };
+    undeclared.blocks[1].terminator = read(5);
+    assert!(undeclared.validate_call_success_edges(config).is_ok());
+    undeclared.blocks[1].terminator = read(6);
+    assert!(undeclared.validate_call_success_edges(config).is_err());
 }

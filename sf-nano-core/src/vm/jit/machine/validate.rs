@@ -1,3 +1,5 @@
+#[cfg(any(debug_assertions, test))]
+use crate::collections;
 use crate::error::WasmError;
 use crate::vm::jit::backend::BackendConfig;
 
@@ -105,7 +107,9 @@ impl MachineProgram {
 
     /// Backends emit no moves on a call's success edge, so every argument must
     /// already be in the register of its parameter, and that register must
-    /// survive the call: it holds a result or the callee preserves it.
+    /// survive the call: it holds a result or the callee preserves it. The
+    /// continuation reads nothing else, since that would be left over from the
+    /// callee or the host.
     /// Peephole passes rewrite edges, so this is also checked after them.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn validate_call_success_edges(
@@ -119,7 +123,8 @@ impl MachineProgram {
             else {
                 continue;
             };
-            let params = &self.blocks[success.target.as_usize()].params;
+            let continuation = &self.blocks[success.target.as_usize()];
+            let params = &continuation.params;
             let in_place = params.len() == success.args.len()
                 && params.iter().zip(&success.args).all(|(param, arg)| {
                     matches!(arg, MachineValue::Reg(reg) | MachineValue::ReservedReg(reg)
@@ -139,8 +144,35 @@ impl MachineProgram {
                     "machine call success edge reads a register the call clobbers",
                 ));
             }
+            if Self::reads_undeclared_reg(continuation, config) {
+                return Err(WasmError::internal(
+                    "machine call continuation reads a register it does not declare",
+                ));
+            }
         }
         Ok(())
+    }
+
+    /// Whether `block` reads a dynamic register that is not one of its
+    /// parameters before writing it.
+    #[cfg(any(debug_assertions, test))]
+    fn reads_undeclared_reg(block: &MachineBlock, config: BackendConfig) -> bool {
+        let mut known = collections::vec![false; config.total_reg_count() as usize];
+        for param in &block.params {
+            known[param.reg.0 as usize] = true;
+        }
+        let mut undeclared = false;
+        for inst in &block.ops {
+            helpers::visit_inst_source_regs(&inst.kind, |reg| {
+                undeclared |= is_dynamic_reg(reg, config) && !known[reg.0 as usize];
+            });
+            inst.kind
+                .for_each_defined_reg(|reg| known[reg.0 as usize] = true);
+        }
+        helpers::visit_terminator_source_regs(&block.terminator, |reg| {
+            undeclared |= is_dynamic_reg(reg, config) && !known[reg.0 as usize];
+        });
+        undeclared
     }
 
     #[cfg(any(debug_assertions, test))]
