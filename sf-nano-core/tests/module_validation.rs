@@ -88,3 +88,57 @@ fn prevalidated_loading_owns_input_and_keeps_link_checks() {
         vec![Value::I32(42)]
     );
 }
+
+/// A module large enough to be validated on several threads reports the error
+/// that validating it in order finds first.
+#[test]
+fn large_modules_report_the_first_error_in_function_order() {
+    const FUNCTIONS: usize = 400;
+    const FAULTS: [&str; 3] = [
+        "local.get 9 drop",
+        "i32.const 1 f32.const 1 i32.add drop",
+        "global.get 7 drop",
+    ];
+    // Long enough that later faults are reached before the first one is.
+    let body = "(local.set 0 (i32.add (local.get 0) (i32.const 77)))".repeat(60);
+    let module = |faults: &[(usize, &str)], other: &str| {
+        let functions: String = (0..FUNCTIONS)
+            .map(|index| {
+                let fault = faults.iter().find(|&&(at, _)| at == index);
+                let fault = fault.map_or("", |&(_, code)| code);
+                format!("(func (param i32) {body} {fault})")
+            })
+            .collect();
+        wat::parse_str(format!("(module {functions} {other})")).unwrap()
+    };
+    let mut messages = std::collections::BTreeSet::new();
+    let mut check = |faults: &[(usize, &str)], other: &str| {
+        let bytes = module(faults, other);
+        assert!(bytes.len() > 100_000);
+        let expected = Module::new("main", &bytes).err();
+        messages.insert(expected.as_ref().map(|error| error.to_string()));
+        for &tier in Tier::ALL {
+            for parallel in [true, false] {
+                let config = Config::new().tier(tier).parallel_compilation(parallel);
+                let engine = Engine::new(config).unwrap();
+                let actual = Instance::new(&engine, &bytes, &[]).err();
+                assert_eq!(actual, expected, "{tier:?} {parallel} {faults:?} {other}");
+            }
+        }
+    };
+    check(&[], "");
+    for first in [0, 1, 7, FUNCTIONS / 2, FUNCTIONS - 2] {
+        for rotation in 0..FAULTS.len() {
+            let faults: Vec<_> = (0..FAULTS.len())
+                .map(|n| (first + n * 3, FAULTS[(rotation + n) % FAULTS.len()]))
+                .filter(|&(at, _)| at < FUNCTIONS)
+                .collect();
+            check(&faults, "");
+        }
+    }
+    // Faults outside the bodies: before them in the order of checks, and after.
+    check(&[(5, FAULTS[0])], "(type $f (func)) (type (sub $f (func)))");
+    check(&[(5, FAULTS[0])], "(global i32 (f32.const 0))");
+    check(&[], "(global i32 (f32.const 0))");
+    assert!(messages.len() > FAULTS.len(), "{messages:?}");
+}

@@ -1,6 +1,8 @@
 use tracked_alloc::string::String;
 
 use crate::collections;
+#[cfg(sf_has_std)]
+use crate::config::Config;
 use crate::op_decoder::{Decoder, Immediate, OpStream, OpcodeHandler};
 use crate::opcodes::{Opcode, WasmOpcode};
 
@@ -52,6 +54,20 @@ impl Module {
     pub fn new(name: &str, bin: &[u8]) -> Result<Self, WasmError> {
         let module = parser::parse_module(name, bin)?;
         validator::Validator::new(&module).validate()?;
+        Ok(module)
+    }
+
+    /// [`Self::new`] for a module that an engine with `config` will run, on
+    /// several threads where `config` allows and it is faster.
+    #[cfg(sf_has_std)]
+    pub(crate) fn new_for(config: &Config, name: &str, bin: &[u8]) -> Result<Self, WasmError> {
+        // Every further thread holds a copy of the module.
+        let ample_memory = config.get_compiler_ram_budget_bytes() == u32::MAX;
+        if !config.get_parallel_compilation() || !ample_memory {
+            return Self::new(name, bin);
+        }
+        let module = parser::parse_module(name, bin)?;
+        validator::Validator::new(&module).validate_in_parallel(bin)?;
         Ok(module)
     }
 

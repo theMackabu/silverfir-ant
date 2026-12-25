@@ -350,7 +350,11 @@ impl Instance {
 
     /// Instantiate in `engine`, which decides the tier and the budgets.
     pub fn new(engine: &Engine, wasm_bytes: &[u8], imports: &[Import]) -> Result<Self, WasmError> {
-        Self::from_module(engine, Module::new("main", wasm_bytes)?, imports)
+        #[cfg(sf_has_std)]
+        let module = Module::new_for(engine.config(), "main", wasm_bytes)?;
+        #[cfg(not(sf_has_std))]
+        let module = Module::new("main", wasm_bytes)?;
+        Self::from_module(engine, module, imports)
     }
 
     /// Instantiate a validated module in `engine` without validating it again.
