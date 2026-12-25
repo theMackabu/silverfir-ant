@@ -15,7 +15,10 @@ use std::string::{String, ToString};
 
 use crate::vm::imports::Import;
 
+mod host_dir;
 pub(crate) mod preview1;
+
+use host_dir::HostDir;
 
 pub const WASI_SNAPSHOT_PREVIEW1: &str = "wasi_snapshot_preview1";
 pub const WASI_UNSTABLE: &str = "wasi_unstable";
@@ -27,12 +30,12 @@ pub const WASI_UNSTABLE: &str = "wasi_unstable";
 #[derive(Clone, Debug)]
 struct PreopenDir {
     pub guest_path: String,
-    pub host_path: PathBuf,
+    pub dir: HostDir,
 }
 
 enum FdEntry {
     Dir {
-        host_path: PathBuf,
+        dir: HostDir,
         rights_base: u64,
         rights_inh: u64,
     },
@@ -49,9 +52,7 @@ enum FdEntry {
 impl std::fmt::Debug for FdEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FdEntry::Dir { host_path, .. } => {
-                f.debug_struct("Dir").field("host_path", host_path).finish()
-            }
+            FdEntry::Dir { dir, .. } => f.debug_struct("Dir").field("dir", dir).finish(),
             FdEntry::File { host_path, .. } => f
                 .debug_struct("File")
                 .field("host_path", host_path)
@@ -137,10 +138,19 @@ impl WasiContextBuilder {
         self
     }
 
+    /// Give the guest the folder `host` under the name `guest`.
+    ///
+    /// It can read and change everything in there, and nothing outside: absolute
+    /// paths, `..` and links that lead out of the folder are refused. This does not
+    /// hold while something else on the host, another instance with the same folder
+    /// included, replaces parts of a path by links.
+    ///
+    /// The folder must exist now. If it does not, the guest finds nothing under
+    /// `guest`, even if the folder is created later.
     pub fn preopen_dir<P: Into<PathBuf>, S: AsRef<str>>(mut self, guest: S, host: P) -> Self {
         self.preopens.push(PreopenDir {
             guest_path: guest.as_ref().to_string(),
-            host_path: host.into(),
+            dir: HostDir::preopened(&host.into()),
         });
         self
     }
