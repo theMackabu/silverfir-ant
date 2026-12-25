@@ -35,7 +35,7 @@ use crate::{
             },
         },
         jit::wasm::{
-            common::{BrTableEntry, SemanticTarget},
+            common::SemanticTarget,
             primitive_op::{self, PrimitiveOpKind},
             semantic_ir::{SemanticOpKind, SemanticProgram},
         },
@@ -1510,6 +1510,14 @@ fn lower_block_terminator(
         resident_cache,
         values,
     )?;
+    let mut taken = TakenEdges {
+        frame,
+        rewrite_cfg,
+        block_params,
+        planner,
+        first_bridge: original_block_count + extra_blocks_len,
+        bridges: collections::Vec::new(),
+    };
     match &semantic.ops[semantic_index].kind {
         SemanticOpKind::Primitive(PrimitiveOpKind::Unreachable) => {
             Ok(LoweredTerminator::new(SsaTerminator::TrapUnreachable))
@@ -1682,7 +1690,7 @@ fn lower_block_terminator(
             )?))
         }
         SemanticOpKind::Throw { tag_idx, arity } => {
-            publish_taken_branch_payload_at(0, *arity, state, frame)?;
+            publish_payload_prefix(0, *arity, *arity, state, frame)?;
             let args = FrameSpan::new(call_base_slot(frame, state.height(), *arity), *arity);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrow {
                 tag_idx: *tag_idx,
@@ -1690,7 +1698,7 @@ fn lower_block_terminator(
             }))
         }
         SemanticOpKind::ThrowRef => {
-            publish_taken_branch_payload_at(0, 1, state, frame)?;
+            publish_payload_prefix(0, 1, 1, state, frame)?;
             let exnref_slot = call_base_slot(frame, state.height(), 1);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrowRef {
                 exnref_slot,
@@ -1777,10 +1785,8 @@ fn lower_block_terminator(
             arity,
             target,
         } => {
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
-                publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
-            }
+            let in_frame = payload_values_in_frame(*target, *arity, rewrite_cfg, planner)?;
+            publish_payload_prefix(*stack_drop, *arity, in_frame, state, frame)?;
             Ok(LoweredTerminator::new(SsaTerminator::Goto(edge_to_target(
                 *target,
                 state,
@@ -1802,151 +1808,32 @@ fn lower_block_terminator(
         } => {
             let cond = state.pop_one()?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            let needs_then_bridge = target_expects_canonical_payload(
-                *target,
-                *stack_drop,
+            maybe_publish_live_window_for_targets(
+                &[fallthrough],
                 rewrite_cfg,
                 state,
+                frame,
                 planner,
-            )? && *arity != 0;
-            if needs_then_bridge {
-                maybe_publish_live_window_for_targets(
-                    &[fallthrough],
-                    rewrite_cfg,
-                    state,
-                    frame,
-                    planner,
-                );
-                let payload = state.top_values(*arity as usize)?;
-                let then_block_id = SsaTarget((original_block_count + extra_blocks_len) as u32);
-                let payload_types = payload
-                    .iter()
-                    .map(|v| values.value_type(*v))
-                    .collect::<collections::Vec<_>>();
-                let then_params = values.many_typed(&payload_types);
-                let payload_span = branch_payload(frame, state.height(), *stack_drop, *arity)
-                    .ok_or_else(|| {
-                        WasmError::internal(
-                            "taken br_if with payload must have payload span".into(),
-                        )
-                    })?;
-                let target_block = rewrite_cfg
-                    .block_for_semantic_index(target.index().as_usize())
-                    .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
-                let target_params = &block_params[target_block.as_usize()];
-                if !target_params.is_empty() {
-                    return Err(WasmError::internal(
-                        "synthetic br_if then bridge requires canonical-only branch target".into(),
-                    ));
-                }
-                let mut then_ops = collections::Vec::with_capacity(*arity as usize);
-                for (offset, param) in then_params.iter().copied().enumerate() {
-                    then_ops.push(SsaInst::spill(
-                        payload_span.start.advance(offset as u16),
-                        param,
-                    ));
-                }
-                let then_edge = SsaEdge {
-                    target: then_block_id,
-                    bindings: then_params
-                        .iter()
-                        .copied()
-                        .zip(payload.into_iter())
-                        .map(|(param, value)| SsaBinding { param, value })
-                        .collect(),
-                };
-                let bridge_target = edge_to_target(
-                    *target,
-                    state,
-                    EdgeMapping::TakenBranch {
-                        stack_drop: *stack_drop,
-                        payload: None,
-                    },
-                    frame,
-                    values,
-                    rewrite_cfg,
-                    block_params,
-                    planner,
-                )?;
-                let else_edge = next_edge(
-                    semantic_index,
-                    semantic.ops.len(),
-                    state,
-                    frame,
-                    values,
-                    rewrite_cfg,
-                    block_params,
-                    planner,
-                )?;
-                let bridge_block = SsaBlock {
-                    id: then_block_id,
-                    params: then_params,
-                    ops: then_ops,
-                    extra_args: collections::Vec::new(),
-                    terminator: SsaTerminator::Goto(bridge_target),
-                };
-                Ok(LoweredTerminator {
-                    terminator: SsaTerminator::Branch {
-                        cond,
-                        then_edge,
-                        else_edge,
-                    },
-                    extra_blocks: collections::vec![bridge_block],
-                    extra_block_cached_slots: collections::vec![resident_cache
-                        .iter()
-                        .copied()
-                        .collect()],
-                    extra_block_exit_cached_slots: collections::vec![materialized_cache
-                        .iter()
-                        .copied()
-                        .collect()],
-                })
-            } else {
-                if target_expects_canonical_payload(
-                    *target,
-                    *stack_drop,
-                    rewrite_cfg,
-                    state,
-                    planner,
-                )? {
-                    publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
-                }
-                maybe_publish_live_window_for_targets(
-                    &[fallthrough],
-                    rewrite_cfg,
-                    state,
-                    frame,
-                    planner,
-                );
-                let then_edge = edge_to_target(
-                    *target,
-                    state,
-                    EdgeMapping::TakenBranch {
-                        stack_drop: *stack_drop,
-                        payload: branch_payload(frame, state.height(), *stack_drop, *arity),
-                    },
-                    frame,
-                    values,
-                    rewrite_cfg,
-                    block_params,
-                    planner,
-                )?;
-                let else_edge = next_edge(
-                    semantic_index,
-                    semantic.ops.len(),
-                    state,
-                    frame,
-                    values,
-                    rewrite_cfg,
-                    block_params,
-                    planner,
-                )?;
-                Ok(LoweredTerminator::new(SsaTerminator::Branch {
+            );
+            let then_edge = taken.edge(*target, *stack_drop, *arity, state, values)?;
+            let else_edge = next_edge(
+                semantic_index,
+                semantic.ops.len(),
+                state,
+                frame,
+                values,
+                rewrite_cfg,
+                block_params,
+                planner,
+            )?;
+            Ok(taken.finish(
+                SsaTerminator::Branch {
                     cond,
                     then_edge,
                     else_edge,
-                }))
-            }
+                },
+                resident_cache,
+            ))
         }
         SemanticOpKind::BrOnNull {
             stack_drop,
@@ -1965,23 +1852,7 @@ fn lower_block_terminator(
                 values,
             );
             let cond = emit_ref_is_null_condition(cond_ref, state, builder, values)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
-                publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
-            }
-            let then_edge = edge_to_target(
-                *target,
-                state,
-                EdgeMapping::TakenBranch {
-                    stack_drop: *stack_drop,
-                    payload: branch_payload(frame, state.height(), *stack_drop, *arity),
-                },
-                frame,
-                values,
-                rewrite_cfg,
-                block_params,
-                planner,
-            )?;
+            let then_edge = taken.edge(*target, *stack_drop, *arity, state, values)?;
             state.push_result(refined, *ref_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
             maybe_publish_live_window_for_targets(
@@ -2001,11 +1872,14 @@ fn lower_block_terminator(
                 block_params,
                 planner,
             )?;
-            Ok(LoweredTerminator::new(SsaTerminator::Branch {
-                cond,
-                then_edge,
-                else_edge,
-            }))
+            Ok(taken.finish(
+                SsaTerminator::Branch {
+                    cond,
+                    then_edge,
+                    else_edge,
+                },
+                resident_cache,
+            ))
         }
         SemanticOpKind::BrOnNonNull {
             stack_drop,
@@ -2043,28 +1917,15 @@ fn lower_block_terminator(
                 planner,
             )?;
             state.push_result(refined, *ref_type)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
-                publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
-            }
-            let else_edge = edge_to_target(
-                *target,
-                state,
-                EdgeMapping::TakenBranch {
-                    stack_drop: *stack_drop,
-                    payload: branch_payload(frame, state.height(), *stack_drop, *arity),
+            let else_edge = taken.edge(*target, *stack_drop, *arity, state, values)?;
+            Ok(taken.finish(
+                SsaTerminator::Branch {
+                    cond,
+                    then_edge,
+                    else_edge,
                 },
-                frame,
-                values,
-                rewrite_cfg,
-                block_params,
-                planner,
-            )?;
-            Ok(LoweredTerminator::new(SsaTerminator::Branch {
-                cond,
-                then_edge,
-                else_edge,
-            }))
+                resident_cache,
+            ))
         }
         SemanticOpKind::BrOnCast {
             stack_drop,
@@ -2086,23 +1947,7 @@ fn lower_block_terminator(
             );
             let cond = emit_ref_test_condition(cond_ref, *cast_type, state, builder, values)?;
             state.push_result(cast_ref, *cast_type)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
-                publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
-            }
-            let then_edge = edge_to_target(
-                *target,
-                state,
-                EdgeMapping::TakenBranch {
-                    stack_drop: *stack_drop,
-                    payload: branch_payload(frame, state.height(), *stack_drop, *arity),
-                },
-                frame,
-                values,
-                rewrite_cfg,
-                block_params,
-                planner,
-            )?;
+            let then_edge = taken.edge(*target, *stack_drop, *arity, state, values)?;
             state.consume_top(1)?;
             state.push_result(source_ref, *fail_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
@@ -2123,11 +1968,14 @@ fn lower_block_terminator(
                 block_params,
                 planner,
             )?;
-            Ok(LoweredTerminator::new(SsaTerminator::Branch {
-                cond,
-                then_edge,
-                else_edge,
-            }))
+            Ok(taken.finish(
+                SsaTerminator::Branch {
+                    cond,
+                    then_edge,
+                    else_edge,
+                },
+                resident_cache,
+            ))
         }
         SemanticOpKind::BrOnCastFail {
             stack_drop,
@@ -2169,51 +2017,23 @@ fn lower_block_terminator(
             )?;
             state.consume_top(1)?;
             state.push_result(source_ref, *fail_type)?;
-            if target_expects_canonical_payload(*target, *stack_drop, rewrite_cfg, state, planner)?
-            {
-                publish_taken_branch_payload_at(*stack_drop, *arity, state, frame)?;
-            }
-            let else_edge = edge_to_target(
-                *target,
-                state,
-                EdgeMapping::TakenBranch {
-                    stack_drop: *stack_drop,
-                    payload: branch_payload(frame, state.height(), *stack_drop, *arity),
+            let else_edge = taken.edge(*target, *stack_drop, *arity, state, values)?;
+            Ok(taken.finish(
+                SsaTerminator::Branch {
+                    cond,
+                    then_edge,
+                    else_edge,
                 },
-                frame,
-                values,
-                rewrite_cfg,
-                block_params,
-                planner,
-            )?;
-            Ok(LoweredTerminator::new(SsaTerminator::Branch {
-                cond,
-                then_edge,
-                else_edge,
-            }))
+                resident_cache,
+            ))
         }
         SemanticOpKind::BrTable { entries } => {
             let index = state.pop_one()?;
-            maybe_publish_taken_branch_payloads(entries, rewrite_cfg, state, frame, planner)?;
             let entries = entries
                 .iter()
-                .map(|entry| {
-                    br_table_edge(
-                        entry,
-                        branch_payload(frame, state.height(), entry.stack_drop, entry.arity),
-                        state,
-                        frame,
-                        values,
-                        rewrite_cfg,
-                        block_params,
-                        planner,
-                    )
-                })
+                .map(|entry| taken.edge(entry.target, entry.stack_drop, entry.arity, state, values))
                 .collect::<Result<collections::Vec<_>, _>>()?;
-            Ok(LoweredTerminator::new(SsaTerminator::BrTable {
-                index,
-                entries,
-            }))
+            Ok(taken.finish(SsaTerminator::BrTable { index, entries }, resident_cache))
         }
         SemanticOpKind::CallDirect {
             callee,
@@ -2568,7 +2388,7 @@ fn edge_to_target(
             } else {
                 let live_needed = target_entry.live_value_count() as usize;
                 let live_values = edge_binding_values(target_params, state, frame, values)?;
-                if payload.map(|span| span.count).unwrap_or(0) != live_needed as u16 {
+                if payload.map(|span| span.count).unwrap_or(0) < live_needed as u16 {
                     return Err(WasmError::internal(
                         "taken branch payload width mismatch".into(),
                     ));
@@ -2631,31 +2451,6 @@ fn edge_binding_values(
     Ok(rebound)
 }
 
-fn br_table_edge(
-    entry: &BrTableEntry,
-    payload: Option<FrameSpan>,
-    state: &mut BlockState,
-    frame: FrameLayoutPlan,
-    values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
-    block_params: &[collections::Vec<SsaValue>],
-    planner: &JointPlanner,
-) -> Result<SsaEdge, WasmError> {
-    edge_to_target(
-        entry.target,
-        state,
-        EdgeMapping::TakenBranch {
-            stack_drop: entry.stack_drop,
-            payload,
-        },
-        frame,
-        values,
-        rewrite_cfg,
-        block_params,
-        planner,
-    )
-}
-
 fn bind_values(
     target_params: &[SsaValue],
     values: &[SsaValue],
@@ -2673,70 +2468,181 @@ fn bind_values(
         .collect())
 }
 
-fn target_expects_canonical_payload(
+/// How many of a taken branch's `arity` values the target reads from the
+/// frame. They are the lowest ones; the rest arrive as block parameters.
+fn payload_values_in_frame(
     target: SemanticTarget,
-    stack_drop: u32,
+    arity: u16,
     rewrite_cfg: &RewriteCfg,
-    state: &BlockState,
     planner: &JointPlanner,
-) -> Result<bool, WasmError> {
+) -> Result<u16, WasmError> {
     let target_block = rewrite_cfg
         .block_for_semantic_index(target.index().as_usize())
         .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
-    let entry = planner.target_entry(target_block);
-    Ok(entry.live_value_count() == 0
-        && entry.stack_height == state.height().saturating_sub(stack_drop as u16))
+    Ok(arity.saturating_sub(planner.target_entry(target_block).live_value_count()))
 }
 
-fn publish_taken_branch_payload_at(
+/// Store the lowest `count` of a branch's `arity` values where the target
+/// expects them.
+fn publish_payload_prefix(
     stack_drop: u32,
     arity: u16,
+    count: u16,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
 ) -> Result<(), WasmError> {
-    if arity == 0 {
+    let Some(span) = branch_payload(frame, state.height(), stack_drop, arity) else {
         return Ok(());
-    }
+    };
     let payload = state.top_values(arity as usize)?;
-    let base_slot = frame.operand_slot(
-        state
-            .height()
-            .saturating_sub(stack_drop as u16)
-            .saturating_sub(arity),
-    );
-    for (offset, value) in payload.into_iter().enumerate() {
+    for (offset, value) in payload.into_iter().take(count as usize).enumerate() {
         state
             .ops
-            .push(SsaInst::spill(base_slot.advance(offset as u16), value));
+            .push(SsaInst::spill(span.start.advance(offset as u16), value));
     }
     Ok(())
 }
 
-fn maybe_publish_taken_branch_payloads(
-    entries: &[BrTableEntry],
-    rewrite_cfg: &RewriteCfg,
-    state: &mut BlockState,
+/// Builds the edges of branches that may not be taken.
+///
+/// The slots a taken branch writes can hold values that the other successors
+/// still need, so the writes go in a bridge block on that branch's own edge.
+struct TakenEdges<'a> {
     frame: FrameLayoutPlan,
-    planner: &JointPlanner,
-) -> Result<(), WasmError> {
-    let mut published = collections::Vec::<u32>::new();
-    for entry in entries {
-        if !target_expects_canonical_payload(
-            entry.target,
-            entry.stack_drop,
-            rewrite_cfg,
-            state,
-            planner,
-        )? {
-            continue;
-        }
-        if published.contains(&entry.stack_drop) {
-            continue;
-        }
-        publish_taken_branch_payload_at(entry.stack_drop, entry.arity, state, frame)?;
-        published.push(entry.stack_drop);
+    rewrite_cfg: &'a RewriteCfg,
+    block_params: &'a [collections::Vec<SsaValue>],
+    planner: &'a JointPlanner,
+    /// Id of the first bridge block.
+    first_bridge: usize,
+    bridges: collections::Vec<(SemanticTarget, u32, SsaBlock)>,
+}
+
+impl TakenEdges<'_> {
+    fn edge(
+        &mut self,
+        target: SemanticTarget,
+        stack_drop: u32,
+        arity: u16,
+        state: &mut BlockState,
+        values: &mut ValueAlloc,
+    ) -> Result<SsaEdge, WasmError> {
+        let in_frame = payload_values_in_frame(target, arity, self.rewrite_cfg, self.planner)?;
+        let span = branch_payload(self.frame, state.height(), stack_drop, arity);
+        let (Some(span), 1..) = (span, in_frame) else {
+            return edge_to_target(
+                target,
+                state,
+                EdgeMapping::TakenBranch {
+                    stack_drop,
+                    payload: span,
+                },
+                self.frame,
+                values,
+                self.rewrite_cfg,
+                self.block_params,
+                self.planner,
+            );
+        };
+
+        let payload = state.top_values(arity as usize)?;
+        // Several entries of a table may branch alike.
+        let known = self
+            .bridges
+            .iter()
+            .position(|(to, drop, _)| (*to, *drop) == (target, stack_drop));
+        let index = match known {
+            Some(index) => index,
+            None => {
+                let block =
+                    self.bridge(target, stack_drop, span, in_frame, &payload, state, values)?;
+                self.bridges.push((target, stack_drop, block));
+                self.bridges.len() - 1
+            }
+        };
+        let bridge = &self.bridges[index].2;
+        Ok(SsaEdge {
+            target: bridge.id,
+            bindings: bind_values(&bridge.params, &payload)?,
+        })
     }
-    Ok(())
+
+    /// A block that takes the whole payload, stores its lowest `in_frame`
+    /// values and hands the others to `target`.
+    fn bridge(
+        &self,
+        target: SemanticTarget,
+        stack_drop: u32,
+        span: FrameSpan,
+        in_frame: u16,
+        payload: &[SsaValue],
+        state: &BlockState,
+        values: &mut ValueAlloc,
+    ) -> Result<SsaBlock, WasmError> {
+        let target_block = self
+            .rewrite_cfg
+            .block_for_semantic_index(target.index().as_usize())
+            .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
+        let height = state.height().saturating_sub(stack_drop as u16);
+        if height != self.planner.target_entry(target_block).stack_height {
+            return Err(WasmError::internal(
+                "taken branch reaches its target at another stack height",
+            ));
+        }
+        let types = payload
+            .iter()
+            .map(|value| values.value_type(*value))
+            .collect::<collections::Vec<_>>();
+        let params = values.many_typed(&types);
+        let slot = |index: usize| span.start.advance(index as u16);
+        let mut ops = collections::Vec::with_capacity(in_frame as usize);
+        let (stored, passed) = params.split_at(in_frame as usize);
+        for (index, &param) in stored.iter().enumerate() {
+            ops.push(SsaInst::spill(slot(index), param));
+        }
+        let target_params = &self.block_params[target_block.as_usize()];
+        let mut arguments = passed.to_vec();
+        for (offset, (argument, &wanted)) in arguments.iter_mut().zip(target_params).enumerate() {
+            let ty = values.value_type(wanted);
+            if values.value_type(*argument) != ty {
+                // A reference of a subtype takes the target's type through its
+                // slot, as on other edges.
+                let slot = slot(in_frame as usize + offset);
+                ops.push(SsaInst::spill(slot, *argument));
+                *argument = values.fresh_typed(ty);
+                ops.push(SsaInst::fill(slot, *argument));
+            }
+        }
+        Ok(SsaBlock {
+            id: SsaTarget((self.first_bridge + self.bridges.len()) as u32),
+            ops,
+            extra_args: collections::Vec::new(),
+            terminator: SsaTerminator::Goto(SsaEdge {
+                target: SsaTarget(target_block.0),
+                bindings: bind_values(target_params, &arguments)?,
+            }),
+            params,
+        })
+    }
+
+    fn finish(self, terminator: SsaTerminator, resident_cache: &CellSet) -> LoweredTerminator {
+        // A bridge touches no cached cell, so it leaves the ones it found.
+        let resident = || {
+            resident_cache
+                .iter()
+                .copied()
+                .collect::<collections::Vec<_>>()
+        };
+        LoweredTerminator {
+            terminator,
+            extra_block_cached_slots: self.bridges.iter().map(|_| resident()).collect(),
+            extra_block_exit_cached_slots: self.bridges.iter().map(|_| resident()).collect(),
+            extra_blocks: self
+                .bridges
+                .into_iter()
+                .map(|(_, _, block)| block)
+                .collect(),
+        }
+    }
 }
 
 fn return_scalar_or_frame(
