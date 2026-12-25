@@ -968,7 +968,7 @@ impl JitInstanceLease {
                     }
                 }
 
-                for data_seg in &mod_data {
+                for (i, data_seg) in mod_data.iter().enumerate() {
                     match data_seg {
                         Data::Active {
                             memory_index,
@@ -991,6 +991,7 @@ impl JitInstanceLease {
                                 )
                             };
                             dst.copy_from_slice(init);
+                            store.module_mut().data[i].drop_segment();
                         }
                         Data::Passive { .. } => {}
                     }
