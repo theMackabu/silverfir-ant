@@ -1,7 +1,8 @@
+use super::converted;
 use crate::collections;
 use crate::{
     error::WasmError,
-    module::{entities::ConstExpr, Module},
+    module::{entities::ConstExpr, type_context::TypeContext, type_defs::CompositeType, Module},
     opcodes::{
         Opcode::{self, *},
         OpcodeFB, OpcodeFD,
@@ -9,32 +10,17 @@ use crate::{
     utils::payload::Payload,
     value_type::{AbstractHeapType, HeapType, RefType, ValueType},
 };
-/// Context for validating constant expressions
+/// Which globals a constant expression may read. By default, all immutable
+/// ones.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValidationContext {
-    is_passive: bool,
     only_imported_globals: bool,
     validating_global_index: Option<usize>,
 }
 
 impl ValidationContext {
-    pub(crate) fn passive() -> Self {
-        Self {
-            is_passive: true,
-            ..Default::default()
-        }
-    }
-
-    pub(crate) fn active() -> Self {
-        Self {
-            is_passive: false,
-            ..Default::default()
-        }
-    }
-
     pub(crate) fn global(index: usize) -> Self {
         Self {
-            is_passive: false,
             only_imported_globals: false,
             validating_global_index: Some(index),
         }
@@ -42,10 +28,32 @@ impl ValidationContext {
 
     pub(crate) fn table_init() -> Self {
         Self {
-            is_passive: false,
             only_imported_globals: true,
             validating_global_index: None,
         }
+    }
+}
+
+/// The operand stack of a constant expression.
+struct Operands<'a> {
+    types: &'a TypeContext,
+    stack: collections::Vec<ValueType>,
+}
+
+impl Operands<'_> {
+    fn push(&mut self, ty: ValueType) {
+        self.stack.push(ty);
+    }
+
+    fn pop(&mut self, expected: ValueType) -> Result<ValueType, WasmError> {
+        let actual = self
+            .stack
+            .pop()
+            .ok_or_else(|| WasmError::invalid("not enough operands in constant expression"))?;
+        if !actual.is_subtype_of(&expected, self.types) {
+            return Err(WasmError::invalid("type mismatch in constant expression"));
+        }
+        Ok(actual)
     }
 }
 
@@ -58,26 +66,12 @@ impl ConstExpr {
     ) -> Result<ValueType, WasmError> {
         let mut code: Payload = Payload::from(self.as_ref());
 
-        let mut stack = collections::vec![];
+        let mut stack = Operands {
+            types: module.types(),
+            stack: collections::Vec::new(),
+        };
         while !code.is_empty() {
             let op: Opcode = code.read_u8()?.try_into()?;
-            if ctx.is_passive
-                && !matches!(
-                    op,
-                    REF_NULL
-                        | REF_FUNC
-                        | PREFIX_FB
-                        | PREFIX_FD
-                        | END
-                        | I32_CONST
-                        | I64_CONST
-                        | F32_CONST
-                        | F64_CONST
-                        | GLOBAL_GET
-                )
-            {
-                return Err(WasmError::invalid("Invalid opcode in passive code"));
-            }
             match op {
                 I32_CONST => {
                     code.read_leb128_i32()?;
@@ -134,222 +128,73 @@ impl ConstExpr {
                 }
                 // Extended constant expressions (binary arithmetic)
                 I32_ADD | I32_SUB | I32_MUL => {
-                    if stack.len() < 2 {
-                        return Err(WasmError::invalid(
-                            "Not enough operands for binary operation".into(),
-                        ));
-                    }
-                    let right = stack.pop().unwrap();
-                    let left = stack.pop().unwrap();
-                    if left != ValueType::I32 || right != ValueType::I32 {
-                        return Err(WasmError::invalid(
-                            "Type mismatch in i32 binary operation".into(),
-                        ));
-                    }
+                    stack.pop(ValueType::I32)?;
+                    stack.pop(ValueType::I32)?;
                     stack.push(ValueType::I32);
                 }
                 I64_ADD | I64_SUB | I64_MUL => {
-                    if stack.len() < 2 {
-                        return Err(WasmError::invalid(
-                            "Not enough operands for binary operation".into(),
-                        ));
-                    }
-                    let right = stack.pop().unwrap();
-                    let left = stack.pop().unwrap();
-                    if left != ValueType::I64 || right != ValueType::I64 {
-                        return Err(WasmError::invalid(
-                            "Type mismatch in i64 binary operation".into(),
-                        ));
-                    }
+                    stack.pop(ValueType::I64)?;
+                    stack.pop(ValueType::I64)?;
                     stack.push(ValueType::I64);
                 }
                 PREFIX_FB => {
-                    let fb_opcode_value = code.read_leb128_u32()?;
-                    let fb_opcode: OpcodeFB = fb_opcode_value.try_into()?;
+                    let fb_opcode: OpcodeFB = code.read_leb128_u32()?.try_into()?;
                     use OpcodeFB::*;
                     match fb_opcode {
                         REF_I31 => {
-                            if stack.is_empty() {
-                                return Err(WasmError::invalid("Not enough operands for ref.i31"));
-                            }
-                            let operand = stack.pop().unwrap();
-                            if operand != ValueType::I32 {
-                                return Err(WasmError::invalid("ref.i31 expects i32 operand"));
-                            }
-                            let i31_ref = ValueType::Ref(RefType::new(
-                                false,
-                                HeapType::Abstract(AbstractHeapType::I31),
-                            ));
-                            stack.push(i31_ref);
+                            stack.pop(ValueType::I32)?;
+                            let i31 = HeapType::Abstract(AbstractHeapType::I31);
+                            stack.push(ValueType::Ref(RefType::new(false, i31)));
                         }
                         ANY_CONVERT_EXTERN => {
-                            if stack.is_empty() {
-                                return Err(WasmError::invalid(
-                                    "Not enough operands for any.convert_extern",
-                                ));
-                            }
-                            let operand = stack.pop().unwrap();
-                            match operand {
-                                ValueType::Ref(ref_type)
-                                    if matches!(
-                                        ref_type.heap_type,
-                                        HeapType::Abstract(AbstractHeapType::Extern)
-                                    ) =>
-                                {
-                                    let any_ref = ValueType::Ref(RefType::new(
-                                        ref_type.nullable,
-                                        HeapType::Abstract(AbstractHeapType::Any),
-                                    ));
-                                    stack.push(any_ref);
-                                }
-                                _ => {
-                                    return Err(WasmError::invalid(
-                                        "any.convert_extern expects externref operand",
-                                    ));
-                                }
-                            }
+                            let external = stack.pop(ValueType::externref())?;
+                            let any = HeapType::Abstract(AbstractHeapType::Any);
+                            stack.push(converted(external, any));
                         }
                         EXTERN_CONVERT_ANY => {
-                            if stack.is_empty() {
-                                return Err(WasmError::invalid(
-                                    "Not enough operands for extern.convert_any",
-                                ));
+                            let internal = stack.pop(ValueType::anyref())?;
+                            let external = HeapType::Abstract(AbstractHeapType::Extern);
+                            stack.push(converted(internal, external));
+                        }
+                        STRUCT_NEW | STRUCT_NEW_DEFAULT | ARRAY_NEW | ARRAY_NEW_DEFAULT
+                        | ARRAY_NEW_FIXED => {
+                            let typeidx = code.read_leb128_u32()?;
+                            let composite = &module
+                                .types()
+                                .get(typeidx)
+                                .ok_or_else(|| WasmError::invalid("Type index out of bounds"))?
+                                .composite;
+                            if matches!(fb_opcode, STRUCT_NEW_DEFAULT | ARRAY_NEW_DEFAULT)
+                                && !composite.is_defaultable()
+                            {
+                                return Err(WasmError::invalid("type has no default value"));
                             }
-                            let operand = stack.pop().unwrap();
-                            match operand {
-                                ValueType::Ref(ref_type)
-                                    if matches!(
-                                        ref_type.heap_type,
-                                        HeapType::Abstract(AbstractHeapType::Any)
-                                    ) =>
-                                {
-                                    let extern_ref = ValueType::Ref(RefType::new(
-                                        ref_type.nullable,
-                                        HeapType::Abstract(AbstractHeapType::Extern),
-                                    ));
-                                    stack.push(extern_ref);
+                            match (fb_opcode, composite) {
+                                (STRUCT_NEW, CompositeType::Struct(struct_type)) => {
+                                    for field in struct_type.fields.iter().rev() {
+                                        stack.pop(field.storage.to_valtype())?;
+                                    }
+                                }
+                                (STRUCT_NEW_DEFAULT, CompositeType::Struct(_)) => {}
+                                (ARRAY_NEW, CompositeType::Array(array_type)) => {
+                                    stack.pop(ValueType::I32)?;
+                                    stack.pop(array_type.element.storage.to_valtype())?;
+                                }
+                                (ARRAY_NEW_DEFAULT, CompositeType::Array(_)) => {
+                                    stack.pop(ValueType::I32)?;
+                                }
+                                (ARRAY_NEW_FIXED, CompositeType::Array(array_type)) => {
+                                    for _ in 0..code.read_leb128_u32()? {
+                                        stack.pop(array_type.element.storage.to_valtype())?;
+                                    }
                                 }
                                 _ => {
                                     return Err(WasmError::invalid(
-                                        "extern.convert_any expects anyref operand",
-                                    ));
+                                        "wrong kind of type for a new object",
+                                    ))
                                 }
                             }
-                        }
-                        STRUCT_NEW => {
-                            let typeidx = code.read_leb128_u32()?;
-                            let def_type = module
-                                .types()
-                                .get(typeidx)
-                                .ok_or_else(|| WasmError::invalid("Type index out of bounds"))?;
-                            let struct_type = match &def_type.composite {
-                                crate::module::type_defs::CompositeType::Struct(s) => s,
-                                _ => return Err(WasmError::invalid("Expected struct type")),
-                            };
-                            for field in struct_type.fields.iter().rev() {
-                                if stack.is_empty() {
-                                    return Err(WasmError::invalid(
-                                        "Not enough operands for struct.new",
-                                    ));
-                                }
-                                let value = stack.pop().unwrap();
-                                let expected_type = field.storage.to_valtype();
-                                if value != expected_type {
-                                    return Err(WasmError::invalid(
-                                        "struct.new field type mismatch",
-                                    ));
-                                }
-                            }
-                            let struct_ref =
-                                ValueType::Ref(RefType::new(false, HeapType::Concrete(typeidx)));
-                            stack.push(struct_ref);
-                        }
-                        STRUCT_NEW_DEFAULT => {
-                            let typeidx = code.read_leb128_u32()?;
-                            let def_type = module
-                                .types()
-                                .get(typeidx)
-                                .ok_or_else(|| WasmError::invalid("Type index out of bounds"))?;
-                            if !matches!(
-                                &def_type.composite,
-                                crate::module::type_defs::CompositeType::Struct(_)
-                            ) {
-                                return Err(WasmError::invalid("Expected struct type"));
-                            }
-                            if !def_type.composite.is_defaultable() {
-                                return Err(WasmError::invalid("type has no default value"));
-                            }
-                            let struct_ref =
-                                ValueType::Ref(RefType::new(false, HeapType::Concrete(typeidx)));
-                            stack.push(struct_ref);
-                        }
-                        ARRAY_NEW | ARRAY_NEW_DEFAULT | ARRAY_NEW_FIXED => {
-                            let typeidx = code.read_leb128_u32()?;
-                            let def_type = module
-                                .types()
-                                .get(typeidx)
-                                .ok_or_else(|| WasmError::invalid("Type index out of bounds"))?;
-                            let array_type = match &def_type.composite {
-                                crate::module::type_defs::CompositeType::Array(a) => a,
-                                _ => return Err(WasmError::invalid("Expected array type")),
-                            };
-                            match fb_opcode {
-                                ARRAY_NEW | ARRAY_NEW_DEFAULT => {
-                                    if matches!(fb_opcode, ARRAY_NEW_DEFAULT)
-                                        && !def_type.composite.is_defaultable()
-                                    {
-                                        return Err(WasmError::invalid(
-                                            "type has no default value",
-                                        ));
-                                    }
-                                    if stack.is_empty() {
-                                        return Err(WasmError::invalid(
-                                            "Not enough operands for array.new",
-                                        ));
-                                    }
-                                    let len = stack.pop().unwrap();
-                                    if len != ValueType::I32 {
-                                        return Err(WasmError::invalid(
-                                            "array.new length expects i32",
-                                        ));
-                                    }
-                                    if matches!(fb_opcode, ARRAY_NEW) {
-                                        if stack.is_empty() {
-                                            return Err(WasmError::invalid(
-                                                "Not enough operands for array.new",
-                                            ));
-                                        }
-                                        let init = stack.pop().unwrap();
-                                        let expected_type = array_type.element.storage.to_valtype();
-                                        if init != expected_type {
-                                            return Err(WasmError::invalid(
-                                                "array.new element type mismatch",
-                                            ));
-                                        }
-                                    }
-                                }
-                                ARRAY_NEW_FIXED => {
-                                    let count = code.read_leb128_u32()? as usize;
-                                    let expected_type = array_type.element.storage.to_valtype();
-                                    for _ in 0..count {
-                                        if stack.is_empty() {
-                                            return Err(WasmError::invalid(
-                                                "Not enough operands for array.new_fixed",
-                                            ));
-                                        }
-                                        let value = stack.pop().unwrap();
-                                        if value != expected_type {
-                                            return Err(WasmError::invalid(
-                                                "array.new_fixed element type mismatch",
-                                            ));
-                                        }
-                                    }
-                                }
-                                _ => unreachable!(),
-                            }
-                            let array_ref =
-                                ValueType::Ref(RefType::new(false, HeapType::Concrete(typeidx)));
-                            stack.push(array_ref);
+                            stack.push(ValueType::Ref(RefType::non_nullable_concrete(typeidx)));
                         }
                         _ => {
                             return Err(WasmError::invalid(
@@ -377,12 +222,12 @@ impl ConstExpr {
                     }
                 }
                 END => {
-                    if stack.len() != 1 {
-                        return Err(WasmError::invalid(
-                            "Invalid stack length at the end of the code".into(),
-                        ));
-                    }
-                    return Ok(stack.pop().unwrap());
+                    return match stack.stack[..] {
+                        [result] => Ok(result),
+                        _ => Err(WasmError::invalid(
+                            "Invalid stack length at the end of the code",
+                        )),
+                    };
                 }
                 _ => {
                     return Err(WasmError::invalid("Invalid opcode"));

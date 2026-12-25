@@ -1,3 +1,4 @@
+use super::{converted, validate_valtype_ref};
 use crate::collections;
 
 use crate::{
@@ -76,13 +77,6 @@ fn is_exn_ref_sink(ty: ValueType) -> bool {
         ref_ty.heap_type,
         HeapType::Abstract(crate::value_type::AbstractHeapType::Exn)
     )
-}
-
-/// `reference` moved to another hierarchy. It is null after that only if it
-/// was before.
-fn converted(reference: ValueType, heap_type: HeapType) -> ValueType {
-    let nullable = matches!(reference, ValueType::Ref(ref_type) if ref_type.nullable);
-    ValueType::Ref(RefType::new(nullable, heap_type))
 }
 
 #[inline]
@@ -238,6 +232,9 @@ impl<'a> OpcodeHandler for FunctionValidator<'a> {
         stream: &mut OpStream<'x, 'y, 'z>,
     ) -> Result<(), WasmError> {
         while let Some(decoded) = stream.next()? {
+            if self.context.control_frames.is_empty() {
+                return Err(WasmError::malformed("code after the end of the function"));
+            }
             match decoded.wasm_op {
                 WasmOpcode::OP(op) => {
                     self.on_op(op, decoded.op_offset, decoded.next_op_offset, &decoded.imm)?
@@ -331,7 +328,19 @@ impl<'a> FunctionValidator<'a> {
     }
 
     fn check_type_exists(&self, value_type: &ValueType) -> Result<(), WasmError> {
-        super::validate_valtype_ref(value_type, self.module.types().len())
+        validate_valtype_ref(value_type, self.module.types().len())
+    }
+
+    /// Code comes before the data it names, so the module has to count its
+    /// segments up front.
+    fn check_data_index(&self, index: u32) -> Result<(), WasmError> {
+        if self.module.data_count().is_none() {
+            return Err(WasmError::malformed("data count section required"));
+        }
+        if index as usize >= self.module.data().len() {
+            return Err(WasmError::invalid("unknown data segment"));
+        }
+        Ok(())
     }
 
     fn get_ref_type(&self, imm: &Immediate) -> Result<ValueType, WasmError> {
@@ -1231,17 +1240,10 @@ impl<'a> FunctionValidator<'a> {
                     Immediate::MemoryInitArgs { dataidx, memidx } => (*dataidx, *memidx),
                     _ => return Err(WasmError::invalid("invalid memory init arguments")),
                 };
-                if dataidx as usize >= self.module.data().len() {
-                    return Err(WasmError::invalid("invalid memory init data index"));
-                }
+                self.check_data_index(dataidx)?;
                 if memidx as usize >= self.module.memories().len() {
                     return Err(WasmError::invalid(
                         "invalid memory init memory index".into(),
-                    ));
-                }
-                if self.module.data_count().is_none() {
-                    return Err(WasmError::malformed(
-                        "memory.init requires a datacount section".into(),
                     ));
                 }
                 let mem = &self.module.memories()[memidx as usize];
@@ -1295,24 +1297,10 @@ impl<'a> FunctionValidator<'a> {
                 self.context.pop_val(Some(idx_type))?; // dest
                 Ok(())
             }
-            DATA_DROP => {
-                if self.module.data().is_empty() {
-                    return Err(WasmError::invalid("unknown data segment"));
-                }
-                if self.module.data_count().is_none() {
-                    return Err(WasmError::malformed(
-                        "data.drop requires a datacount section".into(),
-                    ));
-                }
-                let dataidx = match imm {
-                    Immediate::DataIndex(dataidx) => *dataidx,
-                    _ => return Err(WasmError::invalid("invalid data index")),
-                };
-                if dataidx as usize >= self.module.data().len() {
-                    return Err(WasmError::invalid("invalid data index"));
-                }
-                Ok(())
-            }
+            DATA_DROP => match imm {
+                Immediate::DataIndex(dataidx) => self.check_data_index(*dataidx),
+                _ => Err(WasmError::invalid("invalid data index")),
+            },
             TABLE_INIT => {
                 let (elemidx, tableidx) = match imm {
                     Immediate::TableInitArgs { elemidx, tableidx } => (*elemidx, *tableidx),
@@ -1750,9 +1738,7 @@ impl<'a> FunctionValidator<'a> {
                     _ => return Err(WasmError::invalid("Invalid immediate for array.init_data")),
                 };
                 let array_type = self.get_array_type(typeidx)?;
-                if dataidx as usize >= self.module.data().len() {
-                    return Err(WasmError::invalid("Data index out of bounds"));
-                }
+                self.check_data_index(dataidx)?;
                 if !array_type.element.mutable {
                     return Err(WasmError::invalid("Cannot initialize immutable array"));
                 }
@@ -1802,9 +1788,7 @@ impl<'a> FunctionValidator<'a> {
                     _ => return Err(WasmError::invalid("Invalid immediate for array.new_data")),
                 };
                 let array_type = self.get_array_type(typeidx)?;
-                if dataidx as usize >= self.module.data().len() {
-                    return Err(WasmError::invalid("Data index out of bounds"));
-                }
+                self.check_data_index(dataidx)?;
                 if !Self::storage_is_data_segment_compatible(array_type.element.storage) {
                     return Err(WasmError::invalid(
                         "array.new_data requires numeric array element type",

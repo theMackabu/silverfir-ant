@@ -300,3 +300,151 @@ fn an_export_name_is_used_once() {
         }
     }
 }
+#[test]
+fn constant_expressions_follow_the_subtype_rules() {
+    let types = "(type $base (sub (struct (field i32)))) (type $more (sub $base (struct (field i32) (field i64))))
+        (type $link (struct (field (ref null $base)))) (type $list (array (ref null $base)))
+        (type $strict (array (ref func))) (func $f)";
+    for (ty, expression, valid) in [
+        (
+            "(ref $link)",
+            "(struct.new $link (struct.new_default $more))",
+            true,
+        ),
+        ("(ref $link)", "(struct.new $link (ref.null none))", true),
+        ("(ref $link)", "(struct.new $link (ref.null $link))", false),
+        (
+            "(ref $list)",
+            "(array.new $list (struct.new_default $more) (i32.const 2))",
+            true,
+        ),
+        (
+            "(ref $list)",
+            "(array.new $list (i32.const 2) (struct.new_default $more))",
+            false,
+        ),
+        (
+            "(ref $strict)",
+            "(array.new_fixed $strict 1 (ref.func $f))",
+            true,
+        ),
+        (
+            "(ref $strict)",
+            "(array.new_fixed $strict 1 (ref.null func))",
+            false,
+        ),
+        (
+            "(ref extern)",
+            "(extern.convert_any (ref.i31 (i32.const 1)))",
+            true,
+        ),
+        ("(ref extern)", "(extern.convert_any (ref.func $f))", false),
+        (
+            "(ref i31)",
+            "(ref.i31 (i32.add (i32.const 1) (i32.const 2)))",
+            true,
+        ),
+    ] {
+        for place in [
+            format!("(global {ty} {expression})"),
+            format!("(elem {ty} (item {expression}))"),
+        ] {
+            assert_eq!(is_valid(&format!("{types} {place}")), valid, "{place}");
+        }
+    }
+}
+
+#[test]
+fn segments_fit_an_existing_table() {
+    for (fields, valid) in [
+        ("(table 1 (ref func) (ref.func $f)) (elem (i32.const 0) func $f)", true),
+        ("(table 1 (ref func) (ref.func $f)) (elem $e func $f) (func (table.init $e (i32.const 0) (i32.const 0) (i32.const 1)))", true),
+        ("(table 1 (ref func) (ref.func $f)) (elem $e funcref (ref.func $f)) (func (table.init $e (i32.const 0) (i32.const 0) (i32.const 1)))", false),
+        ("(elem (table 0) (i32.const 0) func)", false),
+        ("(table 1 funcref) (elem (table 1) (i32.const 0) funcref)", false),
+    ] {
+        assert_eq!(is_valid(&format!("(func $f) {fields}")), valid, "{fields}");
+    }
+}
+
+#[test]
+fn equal_types_match_in_mutable_fields() {
+    let declare = |second: &str| {
+        is_valid(&format!(
+            "(type $p (struct)) (type $q (struct)) (type $r (struct (field i32)))
+             (type $a (sub (array (mut (ref null $p)))))
+             (type (sub $a (array (mut (ref null {second})))))"
+        ))
+    };
+    assert!(declare("$p"));
+    assert!(declare("$q"));
+    assert!(!declare("$r"));
+    assert!(!declare("none"));
+}
+
+/// A module of these sections, each an id and its content.
+fn sections(sections: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    for (id, content) in sections {
+        bytes.extend([*id, content.len() as u8]);
+        bytes.extend(*content);
+    }
+    bytes
+}
+
+const TYPE: (u8, &[u8]) = (1, &[1, 0x60, 0, 0]);
+const FUNCTION: (u8, &[u8]) = (3, &[1, 0]);
+const DATA_COUNT: (u8, &[u8]) = (12, &[0]);
+const CODE: (u8, &[u8]) = (10, &[1, 2, 0, 0x0b]);
+const DATA: (u8, &[u8]) = (11, &[0]);
+
+#[test]
+fn the_data_count_comes_before_the_code() {
+    let accepts = |list: &[(u8, &[u8])]| Module::new("sections", &sections(list)).is_ok();
+    assert!(accepts(&[TYPE, FUNCTION, DATA_COUNT, CODE, DATA]));
+    assert!(accepts(&[TYPE, FUNCTION, CODE, DATA]));
+    assert!(!accepts(&[TYPE, FUNCTION, CODE, DATA_COUNT, DATA]));
+    assert!(!accepts(&[TYPE, FUNCTION, CODE, DATA, DATA_COUNT]));
+    assert!(!accepts(&[TYPE, FUNCTION, CODE, DATA_COUNT, CODE]));
+    assert!(!accepts(&[TYPE, FUNCTION, DATA_COUNT, DATA, CODE]));
+}
+
+#[test]
+fn array_data_needs_the_data_count() {
+    // array.new_data 1 0 on an array of i8, dropped.
+    let types: (u8, &[u8]) = (1, &[2, 0x60, 0, 0, 0x5e, 0x78, 0]);
+    let code: (u8, &[u8]) = (10, &[1, 11, 0, 0x41, 0, 0x41, 0, 0xfb, 9, 1, 0, 0x1a, 0x0b]);
+    let data: (u8, &[u8]) = (11, &[1, 1, 0]);
+    let count: (u8, &[u8]) = (12, &[1]);
+    let accepts = |list: &[(u8, &[u8])]| Module::new("data", &sections(list)).is_ok();
+    assert!(accepts(&[types, FUNCTION, count, code, data]));
+    assert!(!accepts(&[types, FUNCTION, code, data]));
+}
+
+#[test]
+fn a_body_ends_with_its_last_end() {
+    for (body, valid) in [
+        (&[2, 0, 0x0b][..], true),
+        (&[3, 0, 0x0b, 0x0b], false),
+        (&[5, 0, 0x0b, 0x02, 0x40, 0x0b], false),
+        (&[4, 0, 0x0b, 0x01, 0x0b], false),
+    ] {
+        let code = [&[1][..], body].concat();
+        let bytes = sections(&[TYPE, FUNCTION, (10, &code)]);
+        assert_eq!(Module::new("body", &bytes).is_ok(), valid, "{body:?}");
+    }
+}
+
+#[test]
+fn a_segment_flag_is_compared_as_a_whole() {
+    let table: (u8, &[u8]) = (4, &[1, 0x70, 0, 1]);
+    for (flag, valid) in [
+        (&[0][..], true),
+        (&[0x80, 0x00], true),
+        (&[0x80, 0x02], false),
+    ] {
+        let element = [&[1][..], flag, &[0x41, 0, 0x0b, 0]].concat();
+        let bytes = sections(&[table, (9, &element)]);
+        assert_eq!(Module::new("flag", &bytes).is_ok(), valid, "{flag:?}");
+    }
+}

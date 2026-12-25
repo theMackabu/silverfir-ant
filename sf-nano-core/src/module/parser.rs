@@ -51,6 +51,28 @@ pub(crate) enum WasmSection {
     DataCount = 12,
 }
 
+impl WasmSection {
+    /// Where the section stands in a module. Ids do not follow that order.
+    fn position(self) -> u8 {
+        match self {
+            WasmSection::Custom => 0,
+            WasmSection::Type => 1,
+            WasmSection::Import => 2,
+            WasmSection::Function => 3,
+            WasmSection::Table => 4,
+            WasmSection::Memory => 5,
+            WasmSection::Tag => 6,
+            WasmSection::Global => 7,
+            WasmSection::Export => 8,
+            WasmSection::Start => 9,
+            WasmSection::Element => 10,
+            WasmSection::DataCount => 11,
+            WasmSection::Code => 12,
+            WasmSection::Data => 13,
+        }
+    }
+}
+
 impl TryFrom<u8> for WasmSection {
     type Error = WasmError;
 
@@ -107,14 +129,14 @@ impl TryFrom<u8> for ExternalKind {
 const WASM_MAGIC_NUMBER: [u8; 4] = [0x00, 0x61, 0x73, 0x6d]; // "\0asm"
 
 // Element section kind constants
-const ELEM_ACTIVE_FUNCIDX: u8 = 0x00;
-const ELEM_PASSIVE_FUNCIDX: u8 = 0x01;
-const ELEM_ACTIVE_TABLEIDX_FUNCIDX: u8 = 0x02;
-const ELEM_DECLARATIVE_FUNCIDX: u8 = 0x03;
-const ELEM_ACTIVE_EXPR: u8 = 0x04;
-const ELEM_PASSIVE_EXPR: u8 = 0x05;
-const ELEM_ACTIVE_TABLEIDX_EXPR: u8 = 0x06;
-const ELEM_DECLARATIVE_EXPR: u8 = 0x07;
+const ELEM_ACTIVE_FUNCIDX: u32 = 0x00;
+const ELEM_PASSIVE_FUNCIDX: u32 = 0x01;
+const ELEM_ACTIVE_TABLEIDX_FUNCIDX: u32 = 0x02;
+const ELEM_DECLARATIVE_FUNCIDX: u32 = 0x03;
+const ELEM_ACTIVE_EXPR: u32 = 0x04;
+const ELEM_PASSIVE_EXPR: u32 = 0x05;
+const ELEM_ACTIVE_TABLEIDX_EXPR: u32 = 0x06;
+const ELEM_DECLARATIVE_EXPR: u32 = 0x07;
 
 // Data section kind constants
 const DATA_ACTIVE: u32 = 0x00;
@@ -139,35 +161,7 @@ pub(crate) fn parse_module(name: &str, bin: &[u8]) -> Result<Module, WasmError> 
             return Ok(());
         }
 
-        let valid = match (previous_section, current) {
-            (WasmSection::Custom, _) => true,
-            (WasmSection::DataCount, WasmSection::Code | WasmSection::Data) => true,
-            (WasmSection::Memory, WasmSection::Tag) => true,
-            (WasmSection::Tag, WasmSection::Global) => true,
-            _ => {
-                fn section_order(s: WasmSection) -> u8 {
-                    match s {
-                        WasmSection::Custom => 0,
-                        WasmSection::Type => 1,
-                        WasmSection::Import => 2,
-                        WasmSection::Function => 3,
-                        WasmSection::Table => 4,
-                        WasmSection::Memory => 5,
-                        WasmSection::Tag => 5,
-                        WasmSection::Global => 6,
-                        WasmSection::Export => 7,
-                        WasmSection::Start => 8,
-                        WasmSection::Element => 9,
-                        WasmSection::Code => 10,
-                        WasmSection::Data => 11,
-                        WasmSection::DataCount => 12,
-                    }
-                }
-                section_order(previous_section) < section_order(current)
-            }
-        };
-
-        if !valid {
+        if previous_section.position() >= current.position() {
             return Err(WasmError::malformed("Invalid section order"));
         }
 
@@ -901,7 +895,7 @@ fn parse_validate_element_kind(payload: &mut Payload) -> Result<(), WasmError> {
 }
 
 fn parse_element<'a>(payload: &mut Payload<'a>) -> Result<Element, WasmError> {
-    let kind = payload.read_leb128_u32()? as u8;
+    let kind = payload.read_leb128_u32()?;
 
     match kind {
         ELEM_ACTIVE_FUNCIDX => {
