@@ -1646,14 +1646,13 @@ impl InterpInstance {
                 .ok_or(WasmError::invalid("interp: element table out of range"))?
                 .entries
                 .len() as u64;
-            // The offset is guest-controlled, so the bound is computed
-            // without wrapping: on a 32-bit host `off + len` overflows
-            // `usize` and turns an out-of-range segment into an in-range one.
+            // The offset is guest-controlled, and that of a 64-bit table can be
+            // any u64, so the sum may overflow.
             let n = match &init {
                 ElementInit::FunctionIndexes(indices) => indices.len(),
                 ElementInit::InitExprs { exprs, .. } => exprs.len(),
             } as u64;
-            if off + n > len {
+            if off.checked_add(n).is_none_or(|end| end > len) {
                 return Err(WasmError::trap("out of bounds table access"));
             }
             match &init {
@@ -1716,8 +1715,11 @@ impl InterpInstance {
                 .memories
                 .get_mut(memory_index)
                 .ok_or(WasmError::trap("out of bounds memory access"))?;
-            // Same overflow reasoning as the element segments.
-            if off + init.len() as u64 > mem.len() as u64 {
+            // It may overflow, as for the element segments.
+            if off
+                .checked_add(init.len() as u64)
+                .is_none_or(|end| end > mem.len() as u64)
+            {
                 return Err(WasmError::trap("out of bounds memory access"));
             }
             let off = off as usize;
