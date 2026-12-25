@@ -21,6 +21,7 @@ use crate::{
         type_defs::{
             ArrayType, CompositeType, DefType, FieldType, PackedType, StorageType, StructType,
         },
+        validator::validate_valtype_ref,
         Module,
     },
     opcodes::{Opcode, OpcodeFB, OpcodeFD},
@@ -265,7 +266,7 @@ pub(crate) fn parse_module(name: &str, bin: &[u8]) -> Result<Module, WasmError> 
                 data_count = Some(section_payload.read_leb128_u32()? as usize);
             }
             WasmSection::Code => {
-                parse_code_section(&mut functions, &mut section_payload)?;
+                parse_code_section(&mut functions, types.len(), &mut section_payload)?;
             }
             WasmSection::Data => {
                 data_segments = parse_data_section(data_count, &mut section_payload)?;
@@ -977,6 +978,7 @@ fn parse_element<'a>(payload: &mut Payload<'a>) -> Result<Element, WasmError> {
 
 fn parse_code(
     payload: &mut Payload,
+    type_count: usize,
 ) -> Result<(collections::Vec<ValueType>, usize, usize), WasmError> {
     let total_size = payload.read_leb128_u32()? as usize;
     let local_begin = payload.position();
@@ -994,6 +996,8 @@ fn parse_code(
             return Err(WasmError::malformed("Too many locals"));
         }
         let value_type = parse_valtype(payload)?;
+        // Checked here, since a group may have no locals.
+        validate_valtype_ref(&value_type, type_count)?;
         local_groups.push((count, value_type));
     }
 
@@ -1016,7 +1020,11 @@ fn parse_code(
     Ok((locals, code_begin, code_size))
 }
 
-fn parse_code_section(functions: &mut [Function], payload: &mut Payload) -> Result<(), WasmError> {
+fn parse_code_section(
+    functions: &mut [Function],
+    type_count: usize,
+    payload: &mut Payload,
+) -> Result<(), WasmError> {
     let count = payload.read_leb128_u32()? as usize;
     let imported_count = functions.iter().filter(|f| f.is_import()).count();
     // Own the code section once. Each FunctionSpec below keeps a cheap Rc
@@ -1027,7 +1035,7 @@ fn parse_code_section(functions: &mut [Function], payload: &mut Payload) -> Resu
     let code_arena: Rc<[u8]> = Rc::from(payload.remaining_slice());
 
     for index in 0..count {
-        let (locals, code_begin, code_size) = parse_code(payload)?;
+        let (locals, code_begin, code_size) = parse_code(payload, type_count)?;
         let arena_start = code_begin
             .checked_sub(arena_base)
             .ok_or_else(|| WasmError::malformed("Invalid function body range"))?;
