@@ -977,7 +977,9 @@ impl<'a> X86_64Backend<'a> {
         }
 
         // Clamp index to (entries.len() - 1) using 32-bit unsigned compare,
-        // unless a dominating branch already bounds it.
+        // unless a dominating branch already bounds it. A branch here would do
+        // too, but the CPU could speculate past it and jump through a word
+        // beyond the table, as it still can past the dominating one.
         if !in_range {
             self.materialize_u64(*table_scratch, (entries.len() - 1) as u64);
             enc::cmp_rr_32(&mut self.core.text, *index_scratch, *table_scratch);
