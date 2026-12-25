@@ -249,12 +249,18 @@ fn lower_function_runtime(
     }
     let return_abi = derive_return_abi(&input.ssa.result_types, return_results, config);
 
+    // A cell may be loaded into its register before its first write, when
+    // nothing reads the value yet. Any bits will do for a scalar, but a v128
+    // slot holds a handle, and loading an invalid one traps.
     let init_locals = input
         .ssa
         .cell_info
         .iter()
+        .zip(&input.ssa.cell_types)
         .enumerate()
-        .filter(|(_, info)| !info.is_param && info.reads_before_write)
+        .filter(|(_, (info, ty))| {
+            !info.is_param && (info.reads_before_write || **ty == ValueType::V128)
+        })
         .map(|(i, _)| i as u16)
         .collect();
 

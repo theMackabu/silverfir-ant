@@ -79,3 +79,26 @@ fn values_of_different_widths_rotate_through_block_parameters() {
         ]
     );
 }
+
+/// `$t` is written before every read, so nothing asks for its initial value.
+/// It is still loaded from the frame ahead of the branch, where an earlier
+/// call may have left anything.
+#[test]
+fn an_unwritten_vector_local_may_be_loaded_early() {
+    let body = r#"
+        (func $dirty (param i64 i64 i64 i64 i64 i64 i64 i64) (result i64)
+            (i64.add (local.get 0) (i64.add (local.get 3) (local.get 7))))
+        (func $f (param $go i32) (result i64) (local $kept v128) (local $t v128)
+            (if (local.get $go)
+                (then (local.set $kept (v128.bitselect
+                    (local.tee $t (local.get $kept))
+                    (v128.const i64x2 -1 -1)
+                    (f32x4.eq (local.get $t) (local.get $t))))))
+            (i64.const 1))
+        (func (export "run") (param $go i32) (result i64)
+            (drop (call $dirty (i64.const -1) (i64.const -2) (i64.const -3) (i64.const -4)
+                (i64.const -5) (i64.const -6) (i64.const -7) (i64.const -8)))
+            (call $f (local.get $go)))"#;
+    assert_eq!(run(body, &[Value::I32(1)]), [Value::I64(1)]);
+    assert_eq!(run(body, &[Value::I32(0)]), [Value::I64(1)]);
+}
