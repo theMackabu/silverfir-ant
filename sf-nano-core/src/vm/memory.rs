@@ -24,6 +24,7 @@ pub(crate) struct WorldBorrowState {
     pub(super) executions: Cell<usize>,
     readers: Cell<usize>,
     writer: Cell<bool>,
+    visits: Cell<usize>,
     refs: SharedRefRegistry,
 }
 
@@ -36,10 +37,10 @@ impl WorldBorrowState {
     }
 
     pub(crate) fn enter(self: &Rc<Self>) -> Result<ExecutionGuard, WasmError> {
-        if self.readers.get() != 0 || self.writer.get() {
-            return Err(WasmError::trap(
-                "runtime world has an outstanding memory view",
-            ));
+        // One branch for all of them, since every call comes through here.
+        let views = self.readers.get() | usize::from(self.writer.get());
+        if views | self.visits.get() != 0 {
+            return Err(Self::blocked(views != 0));
         }
         let count = self
             .executions
@@ -48,6 +49,22 @@ impl WorldBorrowState {
             .ok_or_else(|| WasmError::trap("runtime world execution depth exhausted"))?;
         self.executions.set(count);
         Ok(ExecutionGuard(Rc::clone(self)))
+    }
+
+    #[cold]
+    fn blocked(by_view: bool) -> WasmError {
+        WasmError::trap(if by_view {
+            "runtime world has an outstanding memory view"
+        } else {
+            "runtime world is reporting its host references"
+        })
+    }
+
+    /// Keep guests from running while the embedder is shown what they store.
+    /// One that waits for the host may be shown, and goes on afterwards.
+    pub(crate) fn visit(&self) -> VisitGuard<'_> {
+        self.visits.set(self.visits.get() + 1);
+        VisitGuard(self)
     }
 
     pub(crate) fn read(
@@ -91,6 +108,14 @@ impl WorldBorrowState {
 }
 
 pub(crate) struct ExecutionGuard(Rc<WorldBorrowState>);
+
+pub(crate) struct VisitGuard<'a>(&'a WorldBorrowState);
+
+impl Drop for VisitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.visits.set(self.0.visits.get() - 1);
+    }
+}
 
 impl ExecutionGuard {
     /// End the call and hand its result to the embedder.

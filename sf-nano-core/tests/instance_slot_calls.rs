@@ -4,7 +4,9 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use sf_nano_core::value_type::ValueType::{self, I32};
-use sf_nano_core::{Config, Engine, FunctionType, Import, Instance, Tier, WasmError};
+use sf_nano_core::{
+    Config, Engine, FunctionType, Import, Instance, Module, RuntimeWorld, Tier, WasmError,
+};
 
 fn instance(tier: Tier, wat: &str, imports: &[Import]) -> Instance {
     let engine = Engine::new(Config::new().tier(tier)).unwrap();
@@ -160,6 +162,58 @@ fn both_functions_of_one_instance_and_two_instances_take_turns() {
                 instance.call_slots(1, &args, &mut out).unwrap();
                 assert_eq!(f64::from_bits(out[0]), 2.5, "{tier:?}");
             }
+        }
+    }
+}
+
+/// What a nested call ran into is over once the host has dealt with it.
+#[test]
+fn a_trap_that_the_host_handles_stays_inside() {
+    for &tier in Tier::ALL {
+        let guest: Rc<OnceCell<Instance>> = Rc::default();
+        let weak = Rc::downgrade(&guest);
+        let back = import("back", &[I32], &[I32], move |args, results| {
+            let guest = weak.upgrade().unwrap();
+            let mut out = [0];
+            let trap = guest.get().unwrap().call_slots(2, args, &mut out);
+            results[0] = if trap.is_err() { 42 } else { 7 };
+            Ok(())
+        });
+        let wat = r#"(module (import "m" "back" (func $back (param i32) (result i32)))
+            (memory 1)
+            (func (param i32) (result i32) (call $back (local.get 0)))
+            (func (param i32) (result i32) (i32.load (local.get 0)))
+            (func $deep (param i32) (result i32)
+                (i32.add (call $deep (local.get 0)) (i32.const 1))))"#;
+        assert!(guest.set(instance(tier, wat, &[back])).is_ok());
+        let guest = guest.get().unwrap();
+        for round in 0..3 {
+            for (address, expected) in [(1 << 20, 42), (0, 7)] {
+                let mut out = [0];
+                let result = guest.call_slots(1, &[address], &mut out);
+                assert_eq!((result, out), (Ok(()), [expected]), "{tier:?} {round}");
+            }
+            assert!(guest.call_slots(3, &[0], &mut [0]).is_err(), "{tier:?}");
+        }
+    }
+}
+
+#[test]
+fn a_missing_function_is_the_same_error_everywhere() {
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let module = Module::new("m", &wat::parse_str("(module (func))").unwrap()).unwrap();
+        let world = RuntimeWorld::new();
+        let (id, instance) = world.instantiate_owned(&engine, module, &[]).unwrap();
+        for index in [1, usize::MAX] {
+            let expected = Err(WasmError::invalid("function index out of range"));
+            assert_eq!(
+                instance.call_slots(index, &[], &mut []),
+                expected,
+                "{tier:?}"
+            );
+            let through_world = world.handle().call_slots(id, index, &[], &mut []);
+            assert_eq!(through_world, expected, "{tier:?}");
         }
     }
 }

@@ -154,11 +154,31 @@ pub(crate) fn visit_values(values: &[crate::vm::value::Value], visit: &mut impl 
     }
 }
 
+/// The table is not borrowed during `visit`, which may change it: a table of
+/// the host can be in use by several worlds. What it stores there meanwhile may
+/// be left out.
 pub(crate) fn visit_table(table: &TableInst, visit: &mut impl FnMut(usize)) {
-    if !table.value_type.is_funcref() {
-        for r in table.elements().iter() {
-            visit_ref(*r, visit);
+    if table.value_type.is_funcref() {
+        return;
+    }
+    let mut chunk = [RawRef::null(); 64];
+    let size = table.size();
+    let mut start = 0;
+    while start < size {
+        let count = {
+            let elements = table.elements();
+            let end = size.min(elements.len()).min(start + chunk.len());
+            let next = elements.get(start..end).unwrap_or_default();
+            chunk[..next.len()].copy_from_slice(next);
+            next.len()
+        };
+        if count == 0 {
+            return;
         }
+        for &r in &chunk[..count] {
+            visit_ref(r, visit);
+        }
+        start += count;
     }
 }
 

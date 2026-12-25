@@ -7,7 +7,7 @@
 
 use crate::error::WasmError;
 use crate::vm::jit::instance::JitInstance;
-use crate::vm::link::{InstanceId, InstanceToken};
+use crate::vm::link::{InstanceId, InstanceLease, InstanceToken};
 use crate::vm::value::Value;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -33,17 +33,17 @@ mod native_eval;
 
 /// Scoped access to the store whose function is currently being evaluated.
 ///
-/// An occupied instance carries its checkout token across calls. During
-/// instantiation the slot is deliberately vacant, so the unpublished boxed
-/// store is represented by a stable pointer tied to the caller's exclusive
-/// borrow instead. Neither variant exposes a store reference beyond a
-/// `with_store` closure.
+/// It either owns a checkout token of an occupied instance, or somebody else
+/// keeps the store where it is for `'a`: a lease, the evaluation that a runtime
+/// call belongs to, or the instantiation that has not published it yet.
+/// Neither variant exposes a store reference beyond a `with_store` closure, so
+/// several capabilities for one store may exist while calls nest.
 pub(crate) enum StoreAccess<'a> {
     CheckedOut(InstanceToken),
-    Initializing {
+    Held {
         pointer: NonNull<JitInstance>,
         id: InstanceId,
-        lifetime: PhantomData<&'a mut JitInstance>,
+        lifetime: PhantomData<&'a JitInstance>,
     },
 }
 
@@ -55,19 +55,28 @@ impl StoreAccess<'static> {
 }
 
 impl<'a> StoreAccess<'a> {
-    /// Recreate the initializing capability inside a native runtime call.
+    /// Access through a lease, whose checkout keeps the store in its slot for
+    /// as long as it is borrowed. This saves counting another checkout. `None`
+    /// if the instance is not a JIT store.
+    #[inline]
+    pub(crate) fn leased(lease: &'a InstanceLease) -> Option<Self> {
+        let token = lease.token();
+        let store = token.jit_pointer()?;
+        // Safety: `token` is a checkout, and it cannot go before `'a` ends.
+        Some(unsafe { Self::held_raw(store, token.id()) })
+    }
+
+    /// Access to a store that the caller knows to stay.
     ///
     /// # Safety
     ///
-    /// `pointer` must identify a live, stable store for the lifetime of the
-    /// returned capability, and no store materialization may be live when
-    /// this capability is constructed. Production callers use this for the
-    /// unpublished initializing store; standalone runtime tests provide the
-    /// same guarantees through their owning box.
+    /// `pointer` must identify a live store that is neither moved nor dropped
+    /// during `'a`. Whenever the capability is used, no reference to the store
+    /// may be live outside of it.
     #[inline]
-    pub(crate) unsafe fn initializing_raw(pointer: *mut JitInstance, id: InstanceId) -> Self {
-        Self::Initializing {
-            pointer: NonNull::new(pointer).expect("initializing store pointer must be non-null"),
+    pub(crate) unsafe fn held_raw(pointer: *mut JitInstance, id: InstanceId) -> Self {
+        Self::Held {
+            pointer: NonNull::new(pointer).expect("store pointer must be non-null"),
             id,
             lifetime: PhantomData,
         }
@@ -77,7 +86,7 @@ impl<'a> StoreAccess<'a> {
     pub(crate) const fn id(&self) -> InstanceId {
         match self {
             Self::CheckedOut(token) => token.id(),
-            Self::Initializing { id, .. } => *id,
+            Self::Held { id, .. } => *id,
         }
     }
 
@@ -88,7 +97,7 @@ impl<'a> StoreAccess<'a> {
             Self::CheckedOut(token) => token
                 .jit_pointer()
                 .ok_or_else(|| WasmError::internal("instance is not a JIT store")),
-            Self::Initializing { pointer, .. } => Ok(pointer.as_ptr()),
+            Self::Held { pointer, .. } => Ok(pointer.as_ptr()),
         }
     }
 
@@ -105,7 +114,7 @@ impl<'a> StoreAccess<'a> {
             Self::CheckedOut(token) => token
                 .jit()
                 .ok_or_else(|| WasmError::internal("instance is not a JIT store"))?,
-            Self::Initializing { pointer, .. } => unsafe { pointer.as_ref() },
+            Self::Held { pointer, .. } => unsafe { pointer.as_ref() },
         };
         Ok(use_store(store))
     }
@@ -123,7 +132,7 @@ impl<'a> StoreAccess<'a> {
             Self::CheckedOut(token) => token
                 .jit_mut()
                 .ok_or_else(|| WasmError::internal("instance is not a JIT store"))?,
-            Self::Initializing { pointer, .. } => unsafe { pointer.as_mut() },
+            Self::Held { pointer, .. } => unsafe { pointer.as_mut() },
         };
         Ok(use_store(store))
     }
@@ -143,7 +152,7 @@ pub(crate) fn current_store_access(
         .ok_or_else(|| WasmError::internal("native context is missing its store"))?
         .instance_backref()
         .self_id();
-    Ok(unsafe { StoreAccess::<'static>::initializing_raw(ctx.store, id) })
+    Ok(unsafe { StoreAccess::<'static>::held_raw(ctx.store, id) })
 }
 
 /// Run one function in an occupied instance through the native engine.
@@ -197,7 +206,7 @@ pub(crate) unsafe fn eval_initializing(
     args: &[Value],
     results: &mut [Value],
 ) -> Result<(), WasmError> {
-    let mut access = unsafe { StoreAccess::initializing_raw(store, id) };
+    let mut access = unsafe { StoreAccess::held_raw(store, id) };
     eval_access(&mut access, local_index, args, results)
 }
 

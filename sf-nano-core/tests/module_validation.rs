@@ -304,6 +304,8 @@ fn large_modules_report_the_first_error_in_function_order() {
         assert!(bytes.len() > 100_000);
         let expected = Module::new("main", &bytes).err();
         messages.insert(expected.as_ref().map(|error| error.to_string()));
+        let parallel = Module::new_parallel("main", &bytes).err();
+        assert_eq!(parallel, expected, "{faults:?} {other}");
         for &tier in Tier::ALL {
             for parallel in [true, false] {
                 let config = Config::new().tier(tier).parallel_compilation(parallel);

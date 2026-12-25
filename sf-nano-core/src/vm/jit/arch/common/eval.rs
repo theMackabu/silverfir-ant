@@ -200,14 +200,15 @@ fn failure(ctx: &mut NativeContext, status: u32) -> Option<WasmError> {
     failed.then(|| take_failure(ctx))
 }
 
+/// Leaves nothing of the failure in `ctx`, where the calls that wait for this
+/// one would take it for their own.
 #[cold]
 fn take_failure(ctx: &mut NativeContext) -> WasmError {
     #[cfg(sf_has_guard_pages)]
-    if ctx.trap_kind != 0 {
-        return match ctx.trap_kind {
-            trap_signal::TRAP_STACK_OVERFLOW => trap_error(MachineTrapKind::StackOverflow),
-            _ => trap_error(MachineTrapKind::MemoryOutOfBounds),
-        };
+    match core::mem::take(&mut ctx.trap_kind) {
+        0 => {}
+        trap_signal::TRAP_STACK_OVERFLOW => return trap_error(MachineTrapKind::StackOverflow),
+        _ => return trap_error(MachineTrapKind::MemoryOutOfBounds),
     }
     let error = ctx.error.take().or_else(|| {
         let escape = core::mem::take(&mut ctx.pending_escape);
@@ -231,7 +232,8 @@ pub(crate) struct ReadyCall {
 
 impl ReadyCall {
     /// `None` if the call has to go through [`eval`], which also reports what
-    /// is wrong with it.
+    /// is wrong with it. That includes every call with more results than
+    /// `narrow_results` has bits.
     #[inline]
     pub(crate) fn prepare(
         store: &JitInstance,

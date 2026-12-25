@@ -1156,13 +1156,8 @@ impl JitInstanceLease {
     ) -> Result<(), WasmError> {
         let idx =
             u32::try_from(idx).map_err(|_| WasmError::invalid("function index out of range"))?;
-        let token = self.lease.token();
-        let store = token
-            .jit_pointer()
+        let mut access = runtime::StoreAccess::leased(&self.lease)
             .ok_or_else(|| WasmError::internal("instance is not a JIT store"))?;
-        // Safety: the lease keeps the store where it is for as long as `self`
-        // is borrowed, and no reference to the store is live here.
-        let mut access = unsafe { runtime::StoreAccess::initializing_raw(store, token.id()) };
         runtime::eval_slots_access(&mut access, idx, args, results)
     }
 

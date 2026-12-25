@@ -291,7 +291,10 @@ impl Instance {
     /// Report every host reference this instance or an exception of its world
     /// stores. References that only a running call holds, in its locals or on
     /// its stack, are not reported.
+    ///
+    /// Calls into the world and instantiations fail until this returns.
     pub fn visit_host_refs(&self, mut visit: impl FnMut(usize)) {
+        let _visiting = self.registry.memory_access().visit();
         match &self.inner {
             #[cfg(sf_jit)]
             Inner::Jit(inst) => inst.store().visit_host_refs(&mut visit),

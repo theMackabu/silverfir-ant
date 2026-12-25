@@ -1,10 +1,13 @@
 //! An embedder with a garbage collector keeps an object alive only while
 //! `visit_host_refs` reports it, so every place that stores a host reference
 //! between calls has to be visited, on either engine.
+use std::cell::OnceCell;
+use std::rc::Rc;
+
 use sf_nano_core::value_type::{RefType, ValueType};
 use sf_nano_core::{
-    Config, Engine, Import, Instance, InstanceId, Limits, Module, RefValue, RuntimeWorld, Tier,
-    Value,
+    Config, Engine, FunctionType, Import, Instance, InstanceId, Limits, Module, RefValue,
+    RuntimeWorld, Tier, Value,
 };
 
 fn host(label: usize) -> Value {
@@ -218,5 +221,98 @@ fn a_table_that_is_too_large_is_an_error() {
     for size in [10_000_001, u32::MAX as usize] {
         let limits = Limits::new(size, None).unwrap();
         assert!(Import::host_table(limits, ValueType::funcref()).is_err());
+    }
+}
+
+const GROWS: &str = r#"(module
+    (import "" "" (table $shared 2 externref))
+    (table $own 2 externref)
+    (func (export "store") (param externref)
+        (table.fill $shared (i32.const 0) (local.get 0) (i32.const 2))
+        (table.fill $own (i32.const 0) (local.get 0) (i32.const 2)))
+    (func (export "grow") (result i32)
+        (drop (table.grow $own (ref.null extern) (i32.const 1000)))
+        (table.grow $shared (ref.null extern) (i32.const 1000))))"#;
+
+/// The visitor is the embedder's code, and nothing keeps it from calling in.
+#[test]
+fn a_visitor_cannot_run_the_guest_it_visits() {
+    for &tier in Tier::ALL {
+        let table =
+            Import::host_table(Limits::new(2, None).unwrap(), ValueType::externref()).unwrap();
+        let (world, mut instance) = instantiate(tier, GROWS, &[table]);
+        instance.invoke("store", &[host(5)]).unwrap();
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut seen = 0;
+        instance.visit_host_refs(|label| {
+            assert_eq!(label, 5);
+            seen += 1;
+            assert!(instance.call_slots(1, &[], &mut [0]).is_err(), "{tier:?}");
+            instance.visit_host_refs(|label| assert_eq!(label, 5));
+            assert!(instance.call_slots(1, &[], &mut [0]).is_err(), "{tier:?}");
+            let empty = Module::new("empty", b"\0asm\x01\0\0\0").unwrap();
+            assert!(world.instantiate_owned(&engine, empty, &[]).is_err());
+        });
+        assert_eq!(seen, 4, "{tier:?}");
+        let mut size = [0];
+        instance.call_slots(1, &[], &mut size).unwrap();
+        assert_eq!(size, [2], "{tier:?}: grown by a visitor");
+    }
+}
+
+/// A table of the host belongs to no world, so another one may change it.
+#[test]
+fn a_visitor_may_change_a_table_from_elsewhere() {
+    for &tier in Tier::ALL {
+        let table =
+            Import::host_table(Limits::new(2, None).unwrap(), ValueType::externref()).unwrap();
+        let (_one, mut visited) = instantiate(tier, GROWS, &[table.clone()]);
+        let (_two, other) = instantiate(tier, GROWS, &[table.clone()]);
+        visited.invoke("store", &[host(5)]).unwrap();
+        let grow = || other.call_slots(1, &[], &mut [0]).unwrap();
+        let mut seen = 0;
+        visited.visit_host_refs(|_| {
+            seen += 1;
+            grow();
+        });
+        assert_eq!(seen, 4, "{tier:?}");
+        table.visit_host_refs(|_| {
+            seen += 1;
+            grow();
+        });
+        assert_eq!(seen, 6, "{tier:?}");
+    }
+}
+
+/// An embedder's collector may run while the guest waits for the host.
+#[test]
+fn a_host_function_can_visit_and_then_call_back() {
+    for &tier in Tier::ALL {
+        let guest: Rc<OnceCell<Instance>> = Rc::default();
+        let weak = Rc::downgrade(&guest);
+        let visit = move |_: &[u64], results: &mut [u64]| {
+            let guest = weak.upgrade().unwrap();
+            let guest = guest.get().unwrap();
+            let found = labels(guest);
+            assert_eq!(found, [5]);
+            guest.call_slots(1, &[], results)
+        };
+        let ty = FunctionType::new(vec![], vec![ValueType::I32]);
+        let imports = [
+            Import::func_slots("m", "visit", visit, ty).unwrap(),
+            Import::global("m", "kept", host(5), false),
+        ];
+        let wat = r#"(module
+            (import "m" "visit" (func $visit (result i32)))
+            (import "m" "kept" (global externref))
+            (func (result i32) (i32.const 9))
+            (func (result i32) (call $visit)))"#;
+        let (_world, instance) = instantiate(tier, wat, &imports);
+        assert!(guest.set(instance).is_ok());
+        for _ in 0..3 {
+            let mut out = [0];
+            guest.get().unwrap().call_slots(2, &[], &mut out).unwrap();
+            assert_eq!(out, [9], "{tier:?}");
+        }
     }
 }

@@ -68,7 +68,7 @@ pub(super) fn eval_slots(
             .module()
             .functions
             .get(local_index as usize)
-            .ok_or_else(|| WasmError::internal("function index out of range"))?;
+            .ok_or_else(|| WasmError::invalid("function index out of range"))?;
         let func_type = func.func_type();
         if args.len() != func_type.params().len() || results.len() != func_type.results().len() {
             return Err(WasmError::invalid("argument/result arity mismatch"));
