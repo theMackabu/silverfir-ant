@@ -7,8 +7,8 @@ use super::context::NativeContext;
 /// Shared status code used by runtime boundary entrypoints.
 ///
 /// Wire values are pinned: every arch post-call site treats nonzero as trap,
-/// so `Error == 1` must not change. `Thrown == 2` is only consumed by
-/// EH-capable call sites; 2-way callers collapse it into `Error`.
+/// so `Error == 1` must not change. `Thrown == 2` goes to the handler around a
+/// call, if there is one, and otherwise the same way as `Error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum NativeCallStatus {

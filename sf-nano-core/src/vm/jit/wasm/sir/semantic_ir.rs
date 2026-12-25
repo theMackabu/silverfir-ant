@@ -32,6 +32,18 @@ pub(crate) struct SemanticCatchClause {
     pub(crate) target: SemanticTarget,
 }
 
+/// A catch clause as a handler tries it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandlerClause {
+    /// None catches every exception.
+    pub(crate) tag_idx: Option<u32>,
+    /// The stack height from which on the label receives values.
+    pub(crate) base: u16,
+    pub(crate) payload: collections::Vec<ValueType>,
+    pub(crate) by_ref: bool,
+    pub(crate) target: SemanticTarget,
+}
+
 /// One semantic Wasm operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SemanticOp {
@@ -168,6 +180,85 @@ pub(crate) enum SemanticOpKind {
         arity: u16,
     },
     ThrowRef,
+    /// `throw_ref` under a handler: puts the exception in flight and goes on,
+    /// to the branch to the handler that follows.
+    RaiseRef,
+    /// Follows a call that a `try_table` covers. With an exception in flight
+    /// control goes to `handler`, and otherwise on.
+    OnThrow {
+        handler: SemanticTarget,
+    },
+    /// Starts every block of a handler: from here on the operand stack is just
+    /// `types`, each value in its frame slot and none in a register.
+    StackInFrame {
+        types: collections::Vec<ValueType>,
+    },
+    /// Goes to the first of `clauses` that catches the exception in flight.
+    /// Its payload and then its reference (if asked for) are then in the slots
+    /// from the clause's `base` on. An exception that none catches goes to
+    /// `otherwise`, or leaves the function.
+    Catch {
+        clauses: collections::Vec<HandlerClause>,
+        otherwise: Option<SemanticTarget>,
+    },
+}
+
+impl SemanticOpKind {
+    /// Visit the index of every op this one can branch to. There is no default
+    /// arm: a new op has to say here whether it carries a target, before code
+    /// moves around it.
+    pub(crate) fn for_each_target_mut(&mut self, mut visit: impl FnMut(&mut SemanticTarget)) {
+        match self {
+            Self::If { else_target, .. } => visit(else_target),
+            Self::Else { end_target } => visit(end_target),
+            Self::Br { target, .. }
+            | Self::BrIf { target, .. }
+            | Self::BrOnNull { target, .. }
+            | Self::BrOnNonNull { target, .. }
+            | Self::BrOnCast { target, .. }
+            | Self::BrOnCastFail { target, .. }
+            | Self::OnThrow { handler: target } => visit(target),
+            Self::BrTable { entries } => {
+                for BrTableEntry { target, .. } in entries {
+                    visit(target);
+                }
+            }
+            Self::Catch { clauses, otherwise } => {
+                for HandlerClause { target, .. } in clauses {
+                    visit(target);
+                }
+                if let Some(target) = otherwise {
+                    visit(target);
+                }
+            }
+            Self::TryTable { catches, .. } => {
+                for SemanticCatchClause { target, .. } in catches {
+                    visit(target);
+                }
+            }
+            Self::Primitive(_)
+            | Self::LocalGet { .. }
+            | Self::LocalSet { .. }
+            | Self::LocalTee { .. }
+            | Self::Block { .. }
+            | Self::Loop { .. }
+            | Self::End
+            | Self::CallDirect { .. }
+            | Self::CallIndirect { .. }
+            | Self::CallRef { .. }
+            | Self::ReturnCallDirect { .. }
+            | Self::ReturnCallIndirect { .. }
+            | Self::ReturnCallRef { .. }
+            | Self::ReturnVoid
+            | Self::ReturnOne
+            | Self::Return { .. }
+            | Self::Throw { .. }
+            | Self::AllocExnRef { .. }
+            | Self::ThrowRef
+            | Self::RaiseRef
+            | Self::StackInFrame { .. } => {}
+        }
+    }
 }
 
 /// Semantic program for one function body.
@@ -177,6 +268,8 @@ pub(crate) struct SemanticProgram {
     pub(crate) results: u16,
     pub(crate) local_count: u16,
     pub(crate) max_stack_height: u16,
+    /// Whether a local or an operand is ever a v128.
+    pub(crate) has_vectors: bool,
     pub(crate) ops: collections::Vec<SemanticOp>,
     /// Per-local value types (params ++ non-param locals).
     ///
@@ -250,7 +343,14 @@ impl SemanticProgram {
     pub(crate) fn validate(&self) -> Result<(), WasmError> {
         let len = self.ops.len();
 
-        for (_index, op) in self.ops.iter().enumerate() {
+        for op in &self.ops {
+            let mut targets = Ok(());
+            op.kind.clone().for_each_target_mut(|target| {
+                if targets.is_ok() {
+                    targets = validate_target(*target, len);
+                }
+            });
+            targets?;
             match &op.kind {
                 SemanticOpKind::LocalGet { idx }
                 | SemanticOpKind::LocalSet { idx }
@@ -259,30 +359,6 @@ impl SemanticProgram {
                         return Err(WasmError::internal(
                             "semantic op uses out-of-range local (local_count=)",
                         ));
-                    }
-                }
-                SemanticOpKind::If { else_target, .. } => {
-                    validate_target(*else_target, len)?;
-                }
-                SemanticOpKind::Else { end_target } => {
-                    validate_target(*end_target, len)?;
-                }
-                SemanticOpKind::Br { target, .. }
-                | SemanticOpKind::BrIf { target, .. }
-                | SemanticOpKind::BrOnNull { target, .. }
-                | SemanticOpKind::BrOnNonNull { target, .. }
-                | SemanticOpKind::BrOnCast { target, .. }
-                | SemanticOpKind::BrOnCastFail { target, .. } => {
-                    validate_target(*target, len)?;
-                }
-                SemanticOpKind::BrTable { entries } => {
-                    for entry in entries {
-                        validate_target(entry.target, len)?;
-                    }
-                }
-                SemanticOpKind::TryTable { catches, .. } => {
-                    for catch in catches {
-                        validate_target(catch.target, len)?;
                     }
                 }
                 SemanticOpKind::ReturnVoid if self.results != 0 => {
@@ -389,6 +465,7 @@ mod tests {
             results: 0,
             local_count: 1,
             max_stack_height: 0,
+            has_vectors: false,
             ops: collections::vec![SemanticOp {
                 kind: SemanticOpKind::LocalGet { idx: 1 },
             }],
@@ -410,6 +487,7 @@ mod tests {
             results: 0,
             local_count: 0,
             max_stack_height: 0,
+            has_vectors: false,
             ops: collections::vec![SemanticOp {
                 kind: SemanticOpKind::Br {
                     stack_drop: 0,
@@ -435,6 +513,7 @@ mod tests {
             results: 1,
             local_count: 0,
             max_stack_height: 1,
+            has_vectors: false,
             ops: collections::vec![SemanticOp {
                 kind: SemanticOpKind::ReturnVoid,
             }],
@@ -458,6 +537,7 @@ mod tests {
             results: 1,
             local_count: 1,
             max_stack_height: 1,
+            has_vectors: false,
             ops: collections::vec![
                 SemanticOp {
                     kind: SemanticOpKind::LocalGet { idx: 0 },

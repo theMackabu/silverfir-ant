@@ -7,6 +7,10 @@
 //! the fault to a wasm trap without explicit per-access bounds checks in JIT
 //! code.
 //!
+//! A store that starts inside the memory and ends beyond it always traps, but
+//! the CPU decides whether the bytes inside are written before it does. An
+//! emulated ARM64 writes them for a 16-byte store. They are the guest's own.
+//!
 //! This module is gated on `#[cfg(sf_has_guard_pages)]`. All OS coupling
 //! — reservation, per-page commit, release — is delegated to
 //! [`crate::vm::jit::runtime::os`].
@@ -72,15 +76,15 @@ impl GuardPageMemory {
             ));
         }
 
-        let reservation = os::reserve_guarded(FRONT_GUARD + GUARD_RESERVATION)
-            .map_err(|msg| WasmError::internal(msg))?;
+        let no_room = |_| WasmError::exhaustion("no memory for a linear memory");
+        let reservation = os::reserve_guarded(FRONT_GUARD + GUARD_RESERVATION).map_err(no_room)?;
         // SAFETY: the reservation extends past its front guard.
         let base = unsafe { reservation.add(FRONT_GUARD) };
 
         if initial_bytes > 0 {
             if let Err(msg) = os::commit_guarded(base, 0, initial_bytes) {
                 os::release_guarded(reservation, FRONT_GUARD + GUARD_RESERVATION);
-                return Err(WasmError::internal(msg));
+                return Err(no_room(msg));
             }
         }
 

@@ -772,23 +772,14 @@ fn lowers_v128_binary_and_publishes_raw_slot_handle() {
             } if opcode == OpcodeFD::I32X4_ADD as u32
         )
     }));
-    assert!(ops
-        .iter()
-        .any(|inst| matches!(inst.kind, MachineInstKind::V128ToRaw { .. })));
     assert!(ops.iter().any(|inst| {
-        matches!(
-            inst.kind,
-            MachineInstKind::Store {
-                width: MachineMemWidth::U64,
-                ..
-            }
-        )
+        matches!(inst.kind, MachineInstKind::SimdStore { addr, .. } if addr.base == MACHINE_FP_REG)
     }));
 }
 
 #[cfg(sf_has_simd)]
 #[test]
-fn lowers_v128_local_get_slot_through_raw_handle_boundary() {
+fn v128_locals_move_directly_between_the_frame_and_registers() {
     let frame = plan_frame_layout(1, 0, HOST_CALL_SCRATCH_SLOTS);
     let slot = CellId(0);
     let mut ssa = SsaProgram::default();
@@ -840,21 +831,11 @@ fn lowers_v128_local_get_slot_through_raw_handle_boundary() {
     assert!(ops.iter().any(|inst| {
         matches!(
             inst.kind,
-            MachineInstKind::Load {
+            MachineInstKind::SimdLoad {
                 owner: MachineRegOwner::LinearValue,
-                ty: MachineStorageType::GpWord,
-                width: MachineMemWidth::U64,
+                addr,
                 ..
-            }
-        )
-    }));
-    assert!(ops.iter().any(|inst| {
-        matches!(
-            inst.kind,
-            MachineInstKind::V128FromRaw {
-                owner: MachineRegOwner::LinearValue,
-                ..
-            }
+            } if addr.base == MACHINE_FP_REG
         )
     }));
     assert!(ops.iter().any(|inst| {
@@ -867,9 +848,9 @@ fn lowers_v128_local_get_slot_through_raw_handle_boundary() {
             } if opcode == OpcodeFD::V128_NOT as u32
         )
     }));
-    assert!(ops
-        .iter()
-        .any(|inst| matches!(inst.kind, MachineInstKind::V128ToRaw { .. })));
+    assert!(ops.iter().any(|inst| {
+        matches!(inst.kind, MachineInstKind::SimdStore { addr, .. } if addr.base == MACHINE_FP_REG)
+    }));
 }
 
 #[test]
@@ -2599,6 +2580,7 @@ fn lowers_direct_local_call_with_continuation_block() {
             ref args,
             ref results,
             ref success,
+            on_throw: None,
         } => {
             assert_eq!(callee, MachineFuncId(1));
             assert_eq!(frame_delta, u32::from(caller_frame.operand_slot(1).0) * 8);

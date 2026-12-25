@@ -6,9 +6,7 @@
 //! carry are now stated once by its position under [`super`].
 
 use crate::error::WasmError;
-use crate::value_type::ValueType;
 use crate::vm::jit::instance::JitInstance;
-use crate::vm::jit::value_encoding::try_machine_raw_to_value_in_store;
 use crate::vm::link::{InstanceId, InstanceToken};
 use crate::vm::value::Value;
 use core::marker::PhantomData;
@@ -19,6 +17,7 @@ pub(crate) mod code_buf;
 pub(crate) mod common;
 pub(crate) mod context;
 pub(crate) mod dispatch_view;
+pub(crate) mod frame_values;
 #[cfg(sf_has_guard_pages)]
 pub(crate) mod guard_pages;
 pub(crate) mod host_stack;
@@ -200,25 +199,6 @@ pub(crate) fn eval_access(
     results: &mut [Value],
 ) -> Result<(), WasmError> {
     native_eval::eval(access, local_index, args, results)
-}
-
-#[inline]
-pub(crate) unsafe fn collect_native_results_from_stack(
-    stack_base: *const u64,
-    result_types: &[ValueType],
-    gp_unit_bytes: u8,
-    store: &mut JitInstance,
-    results: &mut [Value],
-) -> Result<(), WasmError> {
-    for (index, (slot, ty)) in results.iter_mut().zip(result_types).enumerate() {
-        *slot = try_machine_raw_to_value_in_store(
-            unsafe { *stack_base.add(index) },
-            *ty,
-            gp_unit_bytes,
-            store,
-        )?;
-    }
-    Ok(())
 }
 
 impl crate::vm::entities::HostValueContext for StoreAccess<'_> {

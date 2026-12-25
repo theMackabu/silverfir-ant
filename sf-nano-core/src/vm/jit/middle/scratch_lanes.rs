@@ -8,23 +8,25 @@
 //! Both sides use this table: the planner makes room for what it says, and
 //! lowering asserts that no op borrows more.
 
-use crate::{value_type::ValueType, vm::jit::wasm::primitive_op::PrimitiveOpKind};
+use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
 
 /// No op borrows more than this.
 pub(crate) const MAX_BORROWED_GP_LANES: usize = 2;
 
-/// The most lanes `op` may borrow at once. `operand` gives the type of its last
-/// operand, which few ops need.
-pub(crate) fn borrowed_gp_lanes(
-    op: &PrimitiveOpKind,
-    operand: impl FnOnce() -> Option<ValueType>,
-) -> usize {
+/// What the count for some ops depends on. `address_stays` tells whether the
+/// first operand, the address, is in a register the op may not overwrite because
+/// it holds a local.
+pub(crate) trait Operands {
+    fn address_stays(&self) -> bool;
+}
+
+/// The most lanes `op` may borrow at once.
+pub(crate) fn borrowed_gp_lanes(op: &PrimitiveOpKind, operands: &impl Operands) -> usize {
     use PrimitiveOpKind::*;
     let lanes = match *op {
+        // The address is computed in the result's register.
         I32Load { memidx, .. }
         | I64Load { memidx, .. }
-        | F32Load { memidx, .. }
-        | F64Load { memidx, .. }
         | I32Load8S { memidx, .. }
         | I32Load8U { memidx, .. }
         | I32Load16S { memidx, .. }
@@ -34,7 +36,9 @@ pub(crate) fn borrowed_gp_lanes(
         | I64Load16S { memidx, .. }
         | I64Load16U { memidx, .. }
         | I64Load32S { memidx, .. }
-        | I64Load32U { memidx, .. }
+        | I64Load32U { memidx, .. } => far_memory_lanes(memidx).unwrap_or(0),
+        F32Load { memidx, .. }
+        | F64Load { memidx, .. }
         | I32Store { memidx, .. }
         | I64Store { memidx, .. }
         | F32Store { memidx, .. }
@@ -43,20 +47,23 @@ pub(crate) fn borrowed_gp_lanes(
         | I32Store16 { memidx, .. }
         | I64Store8 { memidx, .. }
         | I64Store16 { memidx, .. }
-        | I64Store32 { memidx, .. } => memory_lanes(memidx),
+        | I64Store32 { memidx, .. } => {
+            far_memory_lanes(memidx).unwrap_or_else(|| usize::from(operands.address_stays()))
+        }
         #[cfg(sf_has_simd)]
         V128Load { memidx, .. }
         | V128Store { memidx, .. }
         | SimdMemLoadV128 { memidx, .. }
         | SimdMemLoadLaneV128 { memidx, .. }
-        | SimdMemStoreLaneV128 { memidx, .. } => memory_lanes(memidx),
-        // The global's address, and a reference made absolute or a raw v128.
-        GlobalSet { retag, .. } => {
-            1 + usize::from(retag || matches!(operand(), Some(ValueType::V128)))
+        | SimdMemStoreLaneV128 { memidx, .. } => {
+            far_memory_lanes(memidx).unwrap_or_else(|| usize::from(operands.address_stays()))
         }
+        // The global's address, and a reference made absolute.
+        GlobalSet { retag, .. } => 1 + usize::from(retag),
         // The widened index and the table length.
         TableSet { .. } => 2,
-        GlobalGet { .. } | MemorySize { .. } | TableGet { .. } | TableSize { .. } => 1,
+        GlobalGet { .. } | TableGet { .. } | TableSize { .. } => 1,
+        MemorySize { mem_idx } => usize::from(mem_idx != 0),
         _ => 0,
     };
     debug_assert!(lanes <= MAX_BORROWED_GP_LANES);
@@ -65,6 +72,6 @@ pub(crate) fn borrowed_gp_lanes(
 
 /// Memory 0 has its base in a fixed register. Any other memory needs a lane for
 /// its view as well as one for the address.
-fn memory_lanes(memidx: u32) -> usize {
-    1 + usize::from(memidx != 0)
+fn far_memory_lanes(memidx: u32) -> Option<usize> {
+    (memidx != 0).then_some(2)
 }

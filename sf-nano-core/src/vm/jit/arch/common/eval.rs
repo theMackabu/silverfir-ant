@@ -9,10 +9,8 @@ use crate::{
     value_type::ValueType,
     vm::{
         jit::runtime::{
-            code::NativeCode, collect_native_results_from_stack, context::NativeContext,
-            StoreAccess,
+            code::NativeCode, context::NativeContext, frame_values::FrameValues, StoreAccess,
         },
-        jit::value_encoding::value_to_machine_raw_in_store,
         value::Value,
     },
 };
@@ -25,7 +23,7 @@ use crate::vm::jit::machine::machine_ir::MachineTrapKind;
 use crate::vm::jit::runtime::trap_signal;
 
 #[cfg(sf_call_trace)]
-use crate::vm::jit::debug::function_trace;
+use crate::vm::jit::{debug::function_trace, middle::frame::slots_of};
 
 /// Where one evaluation takes its arguments from and leaves its results.
 /// Slots carry numeric values as plain 64-bit words and need no store.
@@ -64,9 +62,7 @@ pub(crate) fn eval(
     func_type: &FunctionType,
     code: &NativeCode,
     mut io: EvalIo<'_>,
-    backend: &'static str,
 ) -> Result<(), WasmError> {
-    let _ = backend;
     if io.arity() != (func_type.params().len(), func_type.results().len()) {
         return Err(WasmError::invalid("argument/result arity mismatch"));
     }
@@ -114,13 +110,12 @@ pub(crate) fn eval(
             runtime.total_frame_slots,
         )?;
         match &io {
-            EvalIo::Values { args, .. } => access.with_store_mut(|store| unsafe {
-                for (index, arg) in args.iter().enumerate() {
-                    *stack_base.add(index) = value_to_machine_raw_in_store(
-                        *arg,
-                        compiled.backend().gp_unit_bytes,
-                        store,
-                    );
+            EvalIo::Values { args, .. } => access.with_store_mut(|store| {
+                // Safety: the frame has a home for every parameter.
+                let mut frame =
+                    unsafe { FrameValues::new(stack_base, compiled.backend().gp_unit_bytes) };
+                for (arg, ty) in args.iter().zip(func_type.params()) {
+                    frame.write(*arg, *ty, store);
                 }
             })?,
             EvalIo::Slots { args, .. } => {
@@ -166,7 +161,8 @@ pub(crate) fn eval(
                 .error
                 .take()
                 .or_else(|| {
-                    core::mem::take(&mut ctx.pending_escape).into_error(access.id().world())
+                    let escape = core::mem::take(&mut ctx.pending_escape);
+                    escape.into_error(ctx.store()?)
                 })
                 .unwrap_or_else(|| {
                     WasmError::internal("native root entry failed without setting an error")
@@ -177,17 +173,15 @@ pub(crate) fn eval(
         }
 
         match &mut io {
-            EvalIo::Values { results, .. } => unsafe {
-                access.with_store_mut(|store| {
-                    collect_native_results_from_stack(
-                        stack_base,
-                        func_type.results(),
-                        compiled.backend().gp_unit_bytes,
-                        store,
-                        results,
-                    )
-                })??
-            },
+            EvalIo::Values { results, .. } => access.with_store_mut(|store| {
+                // Safety: the function left all its results from slot zero on.
+                let mut frame =
+                    unsafe { FrameValues::new(stack_base, compiled.backend().gp_unit_bytes) };
+                for (result, ty) in results.iter_mut().zip(func_type.results()) {
+                    *result = frame.read(*ty, store)?;
+                }
+                Ok::<_, WasmError>(())
+            })??,
             EvalIo::Slots { results, .. } => {
                 for (index, (result, ty)) in results.iter_mut().zip(func_type.results()).enumerate()
                 {
@@ -197,7 +191,7 @@ pub(crate) fn eval(
         }
         #[cfg(sf_call_trace)]
         {
-            let results_len = func_type.results().len();
+            let results_len = usize::from(slots_of(func_type.results()));
             let results = unsafe { core::slice::from_raw_parts(stack_base, results_len) };
             function_trace::native_root_exit(ctx, local_index, results);
         }

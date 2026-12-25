@@ -77,28 +77,23 @@ fn throwing_it_again_keeps_the_payload() {
     );
 }
 
-/// The payload is gone from the operand stack when `throw_ref` runs. The JIT
-/// does not catch the exception in the same function yet, but it must not
-/// catch it with other values in place of the payload.
+/// The payload is gone from the operand stack by the time of `throw_ref`, and
+/// other values are there instead.
 #[test]
-fn throwing_it_again_never_catches_a_wrong_payload() {
-    let source = module(
-        "(i32.const 1000)
-         (block $again (result i32 f64)
-            (i32.const 55) (f64.const 1.5)
-            (try_table (catch $e $again) (throw_ref (local.get $exn)))
-            unreachable)
-         drop
-         i32.add",
-    );
-    let caught = Outcome::Returned(vec![Value::I32(1007)]);
-    let thrown = Outcome::Threw(vec![Value::I32(7), Value::F64(8.5)]);
-    for &tier in Tier::ALL {
-        let outcome = run(tier, &source, &[Value::I32(7)]);
-        assert!(
-            outcome == caught || outcome == thrown,
-            "{tier:?}: {outcome:?}"
-        );
-    }
-    assert_eq!(run(Tier::Interp, &source, &[Value::I32(7)]), caught);
+fn catching_it_again_gives_the_payload_it_was_thrown_with() {
+    let again = |clause: &str, rest: &str| {
+        format!(
+            "(i32.const 1000)
+             (block $again (result i32 f64 {rest})
+                (i32.const 55) (f64.const 1.5)
+                (try_table ({clause} $e $again) (throw_ref (local.get $exn)))
+                unreachable)
+             {}
+             i32.trunc_f64_s i32.add i32.add",
+            if rest.is_empty() { "" } else { "drop" },
+        )
+    };
+    let expected = || Outcome::Returned(vec![Value::I32(1000 + 7 + 8)]);
+    check(&again("catch", ""), expected());
+    check(&again("catch_ref", "exnref"), expected());
 }

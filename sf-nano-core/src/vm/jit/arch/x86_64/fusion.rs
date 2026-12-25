@@ -693,7 +693,7 @@ mod tests {
         };
         let index = regs[usize::from(index.0)];
         let index = match index_extend {
-            MachineIndexExtend::None => index,
+            MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index,
             MachineIndexExtend::ZeroExtend32 => u64::from(index as u32),
         };
         regs[usize::from(base.0)]

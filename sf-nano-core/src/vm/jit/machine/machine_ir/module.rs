@@ -29,6 +29,9 @@ pub(crate) struct MachineProgram {
 pub(crate) struct MachineFunction {
     pub id: MachineFuncId,
     pub program: MachineProgram,
+    /// Every local and operand is a plain number, so no frame word needs to
+    /// stay published as a reference. `false` when not known.
+    pub holds_no_refs: bool,
     /// Abstract dynamic registers in the preserved JIT-ABI class that this
     /// function body defines. Final MachineIR optimization populates this
     /// derived metadata before backends map the registers to physical lanes

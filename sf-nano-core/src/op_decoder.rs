@@ -268,8 +268,6 @@ impl fmt::Display for Immediate {
 #[derive(Debug, Clone)]
 pub(crate) struct DecodedOp {
     pub(crate) wasm_op: WasmOpcode,
-    pub(crate) op_offset: usize,
-    pub(crate) next_op_offset: usize,
     pub(crate) imm: Immediate,
 }
 
@@ -295,8 +293,6 @@ impl<'a, 'b> Decoder<'a, 'b> {
             payload: Payload::from(code),
             current: DecodedOp {
                 wasm_op: WasmOpcode::OP(Opcode::UNREACHABLE),
-                op_offset: 0,
-                next_op_offset: 0,
                 imm: Immediate::None,
             },
             end_reached: false,
@@ -340,6 +336,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
 impl<'a, 'b> Decoder<'a, 'b> {
     /// Decode the next op of the body into [`Decoder::current`].
+    #[inline(always)]
     fn decode_one(&mut self) -> Result<(), WasmError> {
         use crate::opcodes::{Opcode::*, OpcodeFB::*, OpcodeFC::*, WasmOpcode::*};
 
@@ -354,83 +351,45 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if payload.is_empty() {
             return Err(WasmError::malformed("Unexpected end of code"));
         }
-        let op_offset = payload.position();
         let Some(op) = Opcode::from_repr(payload.read_u8()?) else {
             return Err(WasmError::malformed("invalid opcode"));
         };
-        match op {
+        // Numeric ops and local accesses are most of real code. The match below
+        // handles them too, but its indirect jump is hard to predict.
+        if (I32_EQZ as u8..=I64_EXTEND32_S as u8).contains(&(op as u8)) {
+            *current = DecodedOp {
+                wasm_op: OP(op),
+                imm: Immediate::None,
+            };
+            return Ok(());
+        }
+        if matches!(op, LOCAL_GET | LOCAL_SET | LOCAL_TEE) {
+            let index = payload.read_leb128_u32()?;
+            *current = DecodedOp {
+                wasm_op: OP(op),
+                imm: Immediate::LocalIndex(index),
+            };
+            return Ok(());
+        }
+        let (wasm_op, imm) = match op {
             END => {
-                let wasm_op = OP(op);
-                let imm = Immediate::None;
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
-                if payload.is_empty() {
-                    *end_reached = true;
-                }
+                *end_reached = payload.is_empty();
+                (OP(op), Immediate::None)
             }
-            UNREACHABLE => {
-                let wasm_op = OP(op);
-                let imm = Immediate::None;
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
-            }
+            UNREACHABLE => (OP(op), Immediate::None),
             BLOCK | LOOP | IF => {
                 let block_type = decode_block_type(payload)?;
-                let wasm_op = OP(op);
-                let imm = Immediate::Block(block_type.clone());
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::Block(block_type))
             }
             BR | BR_IF => {
                 let imm1 = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::LabelIndex(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::LabelIndex(imm1))
             }
             THROW => {
                 let tag_idx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::TagIndex(tag_idx);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::TagIndex(tag_idx))
             }
-            THROW_REF => {
-                let wasm_op = OP(op);
-                let imm = Immediate::None;
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
-            }
+            THROW_REF => (OP(op), Immediate::None),
             TRY_TABLE => {
                 let block_type = decode_block_type(payload)?;
                 let n = payload.read_leb128_u32()?;
@@ -455,18 +414,13 @@ impl<'a, 'b> Decoder<'a, 'b> {
                         label_idx,
                     });
                 }
-                let wasm_op = OP(op);
-                let imm = Immediate::TryTable {
-                    block_type,
-                    catches,
-                };
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (
+                    OP(op),
+                    Immediate::TryTable {
+                        block_type,
+                        catches,
+                    },
+                )
             }
             BR_TABLE => {
                 let imm1 = payload.read_leb128_u32()?;
@@ -474,234 +428,80 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     .map(|_| payload.read_leb128_u32())
                     .collect::<Result<collections::Vec<u32>, _>>()?;
                 let default_idx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::BrLabels(v_idx.clone(), default_idx);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::BrLabels(v_idx, default_idx))
             }
             MEMORY_SIZE | MEMORY_GROW => {
                 let memidx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::MemoryIndex(memidx);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::MemoryIndex(memidx))
             }
             REF_NULL => {
                 let heap_type = HeapType::parse(payload)?;
                 let ref_type = RefType::new(true, heap_type);
                 let value_type = ValueType::Ref(ref_type);
-                let wasm_op = OP(op);
-                let imm = Immediate::RefType(value_type);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::RefType(value_type))
             }
             CALL => {
                 let imm1 = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::FunctionIndex(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::FunctionIndex(imm1))
             }
             LOCAL_GET | LOCAL_SET | LOCAL_TEE => {
                 let imm1 = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::LocalIndex(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::LocalIndex(imm1))
             }
             GLOBAL_GET | GLOBAL_SET => {
                 let imm1 = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::GlobalIndex(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::GlobalIndex(imm1))
             }
             TABLE_GET | TABLE_SET => {
                 let imm1 = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::TableIndex(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::TableIndex(imm1))
             }
             REF_FUNC => {
                 let imm1 = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::FunctionIndex(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::FunctionIndex(imm1))
             }
-            REF_EQ | REF_AS_NON_NULL => {
-                let wasm_op = OP(op);
-                let imm = Immediate::None;
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
-            }
+            REF_EQ | REF_AS_NON_NULL => (OP(op), Immediate::None),
             BR_ON_NULL | BR_ON_NON_NULL => {
                 let label = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::LabelIndex(label);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::LabelIndex(label))
             }
             I32_CONST => {
                 let imm1 = payload.read_leb128_i32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::I32(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::I32(imm1))
             }
             I64_CONST => {
                 let imm1 = payload.read_leb128_i64()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::I64(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::I64(imm1))
             }
             F32_CONST => {
                 let imm1 = payload.read_f32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::F32(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::F32(imm1))
             }
             F64_CONST => {
                 let imm1 = payload.read_f64()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::F64(imm1);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::F64(imm1))
             }
             CALL_INDIRECT => {
                 let typeidx = payload.read_leb128_u32()?;
                 let tableidx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::CallIndirectArgs { typeidx, tableidx };
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::CallIndirectArgs { typeidx, tableidx })
             }
             CALL_REF => {
                 let typeidx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::TypeIndex(typeidx);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::TypeIndex(typeidx))
             }
             RETURN_CALL => {
                 let func_idx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::FunctionIndex(func_idx);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::FunctionIndex(func_idx))
             }
             RETURN_CALL_INDIRECT => {
                 let typeidx = payload.read_leb128_u32()?;
                 let tableidx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::CallIndirectArgs { typeidx, tableidx };
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::CallIndirectArgs { typeidx, tableidx })
             }
             RETURN_CALL_REF => {
                 let typeidx = payload.read_leb128_u32()?;
-                let wasm_op = OP(op);
-                let imm = Immediate::TypeIndex(typeidx);
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::TypeIndex(typeidx))
             }
             SELECT_T => {
                 let len = payload.read_leb128_u32()?;
@@ -711,29 +511,13 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     valtype.ensure_enabled_in_build()?;
                     vec.push(valtype);
                 }
-                let wasm_op = OP(op);
-                let imm = Immediate::SelectTypes(vec.clone());
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), Immediate::SelectTypes(vec))
             }
             I32_LOAD | I32_LOAD8_S | I32_LOAD8_U | I32_LOAD16_S | I32_LOAD16_U | I64_LOAD
             | I64_LOAD8_S | I64_LOAD8_U | I64_LOAD16_S | I64_LOAD16_U | I64_LOAD32_S
             | I64_LOAD32_U | F32_LOAD | F64_LOAD | I32_STORE | I32_STORE8 | I32_STORE16
             | I64_STORE | I64_STORE8 | I64_STORE16 | I64_STORE32 | F32_STORE | F64_STORE => {
-                let wasm_op = OP(op);
-                let imm = decode_mem_arg(payload)?;
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
+                (OP(op), decode_mem_arg(payload)?)
             }
             PREFIX_FB => {
                 let op_ext: OpcodeFB = payload.read_leb128_u32()?.try_into()?;
@@ -741,105 +525,39 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     STRUCT_NEW | STRUCT_NEW_DEFAULT | ARRAY_NEW | ARRAY_NEW_DEFAULT
                     | ARRAY_FILL => {
                         let typeidx = payload.read_leb128_u32()?;
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::TypeIndex(typeidx);
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FB(op_ext), Immediate::TypeIndex(typeidx))
                     }
                     STRUCT_GET | STRUCT_SET | STRUCT_GET_S | STRUCT_GET_U => {
                         let typeidx = payload.read_leb128_u32()?;
                         let fieldidx = payload.read_leb128_u32()?;
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::StructFieldArgs { typeidx, fieldidx };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FB(op_ext), Immediate::StructFieldArgs { typeidx, fieldidx })
                     }
                     ARRAY_GET | ARRAY_SET | ARRAY_GET_S | ARRAY_GET_U => {
                         let typeidx = payload.read_leb128_u32()?;
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::TypeIndex(typeidx);
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FB(op_ext), Immediate::TypeIndex(typeidx))
                     }
                     ARRAY_NEW_FIXED => {
                         let typeidx = payload.read_leb128_u32()?;
                         let n = payload.read_leb128_u32()?;
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::ArrayNewFixed { typeidx, n };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FB(op_ext), Immediate::ArrayNewFixed { typeidx, n })
                     }
                     ARRAY_LEN | REF_I31 | I31_GET_S | I31_GET_U | ANY_CONVERT_EXTERN
-                    | EXTERN_CONVERT_ANY => {
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::None;
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
-                    }
+                    | EXTERN_CONVERT_ANY => (FB(op_ext), Immediate::None),
                     ARRAY_COPY => {
                         let type1 = payload.read_leb128_u32()?;
                         let type2 = payload.read_leb128_u32()?;
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::TwoTypeIndices { type1, type2 };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FB(op_ext), Immediate::TwoTypeIndices { type1, type2 })
                     }
                     ARRAY_INIT_DATA | ARRAY_INIT_ELEM | ARRAY_NEW_DATA | ARRAY_NEW_ELEM => {
                         let value1 = payload.read_leb128_u32()?;
                         let value2 = payload.read_leb128_u32()?;
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::TwoU32s { value1, value2 };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FB(op_ext), Immediate::TwoU32s { value1, value2 })
                     }
                     REF_TEST | REF_TEST_NULL | REF_CAST | REF_CAST_NULL => {
                         let heap_type = HeapType::parse(payload)?;
                         let nullable = matches!(op_ext, REF_TEST_NULL | REF_CAST_NULL);
                         let ref_type = RefType::new(nullable, heap_type);
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::RefType(ValueType::Ref(ref_type));
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FB(op_ext), Immediate::RefType(ValueType::Ref(ref_type)))
                     }
                     BR_ON_CAST | BR_ON_CAST_FAIL => {
                         let flags = payload.read_u8()?;
@@ -851,20 +569,15 @@ impl<'a, 'b> Decoder<'a, 'b> {
                         let to_heap = HeapType::parse(payload)?;
                         let rt1 = ValueType::Ref(RefType::new((flags & 0b01) != 0, from_heap));
                         let rt2 = ValueType::Ref(RefType::new((flags & 0b10) != 0, to_heap));
-                        let wasm_op = FB(op_ext);
-                        let imm = Immediate::BrOnCast {
-                            flags,
-                            label_idx,
-                            rt1,
-                            rt2,
-                        };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (
+                            FB(op_ext),
+                            Immediate::BrOnCast {
+                                flags,
+                                label_idx,
+                                rt1,
+                                rt2,
+                            },
+                        )
                     }
                 }
             }
@@ -874,136 +587,56 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     MEMORY_INIT => {
                         let dataidx = payload.read_leb128_u32()?;
                         let memidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::MemoryInitArgs { dataidx, memidx };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::MemoryInitArgs { dataidx, memidx })
                     }
                     MEMORY_COPY => {
                         let dstidx = payload.read_leb128_u32()?;
                         let srcidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::MemoryCopyArgs { dstidx, srcidx };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::MemoryCopyArgs { dstidx, srcidx })
                     }
                     MEMORY_FILL => {
                         let memidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::MemoryIndex(memidx);
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::MemoryIndex(memidx))
                     }
                     DATA_DROP => {
                         let dataidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::DataIndex(dataidx);
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::DataIndex(dataidx))
                     }
                     ELEM_DROP => {
                         let elemidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::ElementIndex(elemidx);
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::ElementIndex(elemidx))
                     }
                     TABLE_GROW | TABLE_SIZE | TABLE_FILL => {
                         let tableidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::TableIndex(tableidx);
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::TableIndex(tableidx))
                     }
                     TABLE_INIT => {
                         let elemidx = payload.read_leb128_u32()?;
                         let tableidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::TableInitArgs { elemidx, tableidx };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::TableInitArgs { elemidx, tableidx })
                     }
                     TABLE_COPY => {
                         let dstidx = payload.read_leb128_u32()?;
                         let srcidx = payload.read_leb128_u32()?;
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::TableCopyArgs { dstidx, srcidx };
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
+                        (FC(op_ext), Immediate::TableCopyArgs { dstidx, srcidx })
                     }
                     I32_TRUNC_SAT_F32_S | I32_TRUNC_SAT_F32_U | I32_TRUNC_SAT_F64_S
                     | I32_TRUNC_SAT_F64_U | I64_TRUNC_SAT_F32_S | I64_TRUNC_SAT_F32_U
-                    | I64_TRUNC_SAT_F64_S | I64_TRUNC_SAT_F64_U => {
-                        let wasm_op = FC(op_ext);
-                        let imm = Immediate::None;
-                        let next_off = payload.position();
-                        *current = DecodedOp {
-                            wasm_op,
-                            op_offset,
-                            next_op_offset: next_off,
-                            imm,
-                        };
-                    }
+                    | I64_TRUNC_SAT_F64_S | I64_TRUNC_SAT_F64_U => (FC(op_ext), Immediate::None),
                 }
             }
             PREFIX_FD => {
-                let op_ext: OpcodeFD = payload.read_leb128_u32()?.try_into()?;
+                // An opcode that does not exist is reported as such, also
+                // where none of them is supported.
                 #[cfg(not(sf_has_simd))]
                 {
-                    let _ = op_ext;
+                    OpcodeFD::try_from(payload.read_leb128_u32()?)?;
                     return Err(simd_opcode_error());
                 }
                 #[cfg(sf_has_simd)]
                 {
-                    let wasm_op = FD(op_ext);
-                    let imm = decode_fd_immediate(payload, op_ext)?;
-                    let next_off = payload.position();
-                    *current = DecodedOp {
-                        wasm_op,
-                        op_offset,
-                        next_op_offset: next_off,
-                        imm,
-                    };
+                    let op_ext: OpcodeFD = payload.read_leb128_u32()?.try_into()?;
+                    (FD(op_ext), decode_fd_immediate(payload, op_ext)?)
                 }
             }
             NOP | ELSE | RETURN | DROP | SELECT | I32_EQZ | I32_EQ | I32_NE | I32_LT_S
@@ -1027,18 +660,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
             | F64_CONVERT_I32_U | F64_CONVERT_I64_S | F64_CONVERT_I64_U | F64_PROMOTE_F32
             | I32_REINTERPRET_F32 | I64_REINTERPRET_F64 | F32_REINTERPRET_I32
             | F64_REINTERPRET_I64 | I32_EXTEND8_S | I32_EXTEND16_S | I64_EXTEND8_S
-            | I64_EXTEND16_S | I64_EXTEND32_S | REF_IS_NULL => {
-                let wasm_op = OP(op);
-                let imm = Immediate::None;
-                let next_off = payload.position();
-                *current = DecodedOp {
-                    wasm_op,
-                    op_offset,
-                    next_op_offset: next_off,
-                    imm,
-                };
-            }
-        }
+            | I64_EXTEND16_S | I64_EXTEND32_S | REF_IS_NULL => (OP(op), Immediate::None),
+        };
+        *current = DecodedOp { wasm_op, imm };
         Ok(())
     }
 }
@@ -1207,6 +831,14 @@ impl<'d, 'a, 'b> OpStream<'d, 'a, 'b> {
     /// The reference borrows the stream, so it is valid until the next
     /// call — which is exactly how every consumer reads it.
     pub(crate) fn next(&mut self) -> Result<Option<&DecodedOp>, WasmError> {
+        self.next_inlined()
+    }
+
+    /// [`Self::next`] with the decoder expanded in place, some 20% faster per
+    /// op. Each caller gets its own copy of the decoder, so this is for loops
+    /// over every function body.
+    #[inline(always)]
+    pub(crate) fn next_inlined(&mut self) -> Result<Option<&DecodedOp>, WasmError> {
         if self.decoder.end_reached {
             return Ok(None);
         }

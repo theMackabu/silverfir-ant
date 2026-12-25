@@ -27,7 +27,9 @@ use std::{
 use structopt::StructOpt;
 
 const WASI_TESTSUITE_DIR: &str = env!("WASI_TESTSUITE_DIR");
-const TEST_TIMEOUT_SECS: u64 = 10;
+/// Ends a test that hangs. Tests take milliseconds, but on a busy machine one can
+/// wait for many seconds before it runs at all.
+const TEST_TIMEOUT_SECS: u64 = 60;
 // qemu-riscv32-static in the Colima/Linux runner reports RV32 Linux timestamp
 // update syscalls used by Rust's filetime path as unimplemented (`statx`
 // succeeds, then syscall 412 and the legacy syscall 88 both return ENOSYS).

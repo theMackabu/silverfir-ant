@@ -350,7 +350,11 @@ impl Instance {
 
     /// Instantiate in `engine`, which decides the tier and the budgets.
     pub fn new(engine: &Engine, wasm_bytes: &[u8], imports: &[Import]) -> Result<Self, WasmError> {
-        Self::from_module(engine, Module::new("main", wasm_bytes)?, imports)
+        #[cfg(sf_has_std)]
+        let module = Module::new_for(engine.config(), "main", wasm_bytes)?;
+        #[cfg(not(sf_has_std))]
+        let module = Module::new("main", wasm_bytes)?;
+        Self::from_module(engine, module, imports)
     }
 
     /// Instantiate a validated module in `engine` without validating it again.
@@ -1751,6 +1755,58 @@ mod tests {
                 Some(collections::vec![Value::I32(1234), Value::I64(5678)]),
                 "{tier:?}: the embedder must be able to read the payload"
             );
+        }
+    }
+
+    /// A guest can throw and catch forever. Only an exception that somebody
+    /// has a reference to stays: here `$kept`, and the one the host gets.
+    #[test]
+    fn caught_exceptions_do_not_pile_up() {
+        let wasm = wat::parse_str(
+            r#"
+            (module
+              (tag $t (param i32))
+              (global $kept (mut exnref) (ref.null exn))
+              (func $throw (param i32) (loop (br_if 0 (i32.const 0))) (throw $t (local.get 0)))
+              (func (export "keep")
+                (block $h (result i32 exnref)
+                  (try_table (catch_ref $t $h) (call $throw (i32.const 77))) unreachable)
+                global.set $kept
+                drop)
+              (func (export "again") (result i32)
+                (block $h (result i32)
+                  (try_table (catch $t $h) (throw_ref (global.get $kept))) unreachable))
+              (func (export "caught") (param $n i32)
+                (loop $next
+                  (block $h (result i32)
+                    (try_table (catch $t $h) (call $throw (local.get $n))) unreachable)
+                  drop
+                  (block $all (try_table (catch_all $all) (call $throw (i32.const 1))))
+                  (br_if $next (local.tee $n (i32.sub (local.get $n) (i32.const 1))))))
+              (func (export "uncaught") (call $throw (i32.const 88))))
+            "#,
+        )
+        .expect("valid module");
+        for &tier in Tier::ALL {
+            let engine = Engine::new(Config::new().tier(tier)).expect("engine");
+            let mut instance =
+                Instance::from_module(&engine, Module::new("thrower", &wasm).expect("parse"), &[])
+                    .expect("instantiate");
+            // How many entries there are shows in the place of the next one.
+            let place = |error: &WasmError| error.exception().unwrap().raw.pooled_index();
+            instance.invoke("caught", &[Value::I32(100)]).unwrap();
+            let error = instance.invoke("uncaught", &[]).unwrap_err();
+            assert_eq!(place(&error), Some(0), "{tier:?}");
+            instance.invoke("keep", &[]).unwrap();
+            instance.invoke("caught", &[Value::I32(100)]).unwrap();
+            let next = instance.invoke("uncaught", &[]).unwrap_err();
+            assert_eq!(place(&next), Some(2), "{tier:?}");
+            for _ in 0..2 {
+                let payload = instance.invoke("again", &[]).unwrap();
+                assert_eq!(payload.as_slice(), [Value::I32(77)], "{tier:?}");
+            }
+            let payload = instance.exception_fields(error.exception().unwrap());
+            assert_eq!(payload.unwrap().as_slice(), [Value::I32(88)], "{tier:?}");
         }
     }
 

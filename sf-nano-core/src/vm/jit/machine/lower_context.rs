@@ -1,5 +1,4 @@
 use crate::collections;
-use tracked_alloc::collections::BTreeMap;
 
 use core::mem;
 
@@ -15,31 +14,23 @@ use crate::{
         jit::middle::{
             cell::CellId,
             frame::FrameSlot,
-            ssa_ir::ir::{CellInfo, SsaBlock, SsaInstView, SsaProgram, SsaTerminator, SsaValue},
+            ssa_ir::ir::{CellInfo, SsaBlock, SsaProgram, SsaTerminator, SsaValue},
         },
         jit::runtime::layout::{native_runtime_abi_layout, NativeRuntimeAbiLayout},
     },
 };
 
 use super::{
+    lower_cache_dirty::BlockEntryDirty,
+    lower_cached_cells::{CachedCell, CachedCells},
     lower_i64::I64Lowering,
     lower_module::{slot_offset_bytes, target_param_regs},
     lower_regalloc::{
         canonical_cached_cell_mem_width, gp_reg_int_width, gp_reg_mem_width,
-        lir_value_storage_type, reserve_nonlinear_dynamic_reg, value_type_storage_type,
-        MachineRegFile, ParamRegisters,
+        lir_value_storage_type, reserve_nonlinear_dynamic_reg, MachineRegFile, ParamRegisters,
     },
     lower_util::{compute_remaining_uses, RemainingUses},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CachedCell {
-    pub cell: CellId,
-    pub home: FrameSlot,
-    pub value_ty: ValueType,
-    pub ty: MachineStorageType,
-    pub info: CellInfo,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CachedCellBinding {
@@ -138,7 +129,7 @@ pub(super) struct BlockLowerContext<'a> {
     gp_reg_width: u8,
     i64_ops: &'static dyn I64Lowering,
     ops: collections::Vec<MachineInst>,
-    cached_cells: &'a [CachedCell],
+    cached_cells: &'a CachedCells,
     cache_bindings: collections::Vec<Option<CachedCellBinding>>,
     /// Per cached-local dirty bit: `true` means the register has been written
     /// since the last call save. Only dirty locals need saving before the next
@@ -183,19 +174,6 @@ pub(super) struct BlockLowerContext<'a> {
     stack_guard_pages: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CachePrefEntry {
-    ty: ValueType,
-    info: CellInfo,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ExplicitCachedCellEntry {
-    order: usize,
-    cached: CachedCell,
-    typed: bool,
-}
-
 fn initial_param_slot_state(
     abi: &MachineFunctionAbi,
     regfile: &MachineRegFile,
@@ -215,6 +193,7 @@ fn initial_param_slot_state(
             lo,
             hi,
             ty,
+            ..
         } = arrival;
         if let Some(state) = states.get_mut(param_index as usize) {
             *state = ParamSlotState::RegisterOnly { lo, hi, ty };
@@ -227,7 +206,7 @@ impl<'a> BlockLowerContext<'a> {
     pub(super) fn new(
         regfile: &'a MachineRegFile,
         program: &'a SsaProgram,
-        cached_cells: &'a [CachedCell],
+        cached_cells: &'a CachedCells,
         all_entry_cache_params: &'a [collections::Vec<EntryCacheParam>],
         block: &'a SsaBlock,
         current_abi: &'a MachineFunctionAbi,
@@ -235,7 +214,7 @@ impl<'a> BlockLowerContext<'a> {
         gp_reg_width: u8,
         i64_ops: &'static dyn I64Lowering,
         is_entry: bool,
-        initial_cache_dirty: Option<&[bool]>,
+        block_entry_dirty: Option<&BlockEntryDirty>,
         call_preserved_cache_candidates: Option<&'a [bool]>,
         #[cfg(sf_has_guard_pages)] guard_pages: bool,
         #[cfg(sf_has_guard_pages)] stack_guard_pages: bool,
@@ -377,10 +356,8 @@ impl<'a> BlockLowerContext<'a> {
                 lower.set_cache_live(cached_index, true);
                 lower.set_cache_has_value(cached_index, entry.needs_value);
                 let initial_dirty = if entry.needs_value {
-                    initial_cache_dirty
-                        .and_then(|bits| bits.get(cached_index))
-                        .copied()
-                        .unwrap_or(true)
+                    block_entry_dirty
+                        .is_none_or(|dirty| dirty.is_dirty(block.id.as_usize(), cached_index))
                 } else {
                     false
                 };
@@ -433,9 +410,7 @@ impl<'a> BlockLowerContext<'a> {
     // -----------------------------------------------------------------------
 
     pub(super) fn cached_cell_index(&self, cell: CellId) -> Option<usize> {
-        self.cached_cells
-            .iter()
-            .position(|cached| cached.cell == cell)
+        self.cached_cells.index_of(cell)
     }
 
     /// A cell's frame home. Cells mirror their home slot; every frame access
@@ -729,7 +704,7 @@ impl<'a> BlockLowerContext<'a> {
     }
 
     pub(super) fn cached_cells(&self) -> &[CachedCell] {
-        &self.cached_cells
+        self.cached_cells
     }
 
     pub(super) fn bound_cached_cell(&self, index: usize) -> Option<BoundCachedCell> {
@@ -904,6 +879,12 @@ impl<'a> BlockLowerContext<'a> {
         })
     }
 
+    /// Whether `value` is located in the register of a cached local.
+    pub(super) fn is_in_cached_cell(&self, value: SsaValue) -> bool {
+        self.try_value_reg(value)
+            .is_some_and(|reg| self.cached_cell_storage_type_for_reg(reg).is_some())
+    }
+
     pub(super) fn shares_its_register(&self, value: SsaValue) -> bool {
         self.values
             .iter()
@@ -1037,7 +1018,7 @@ impl<'a> BlockLowerContext<'a> {
                 WasmError::internal("cached local binding missing after assignment")
             });
         }
-        if self.remaining_use_count(value) != 1 {
+        if self.remaining_use_count(value) != 1 || self.shares_its_register(value) {
             return Ok(None);
         }
         let Some((reg, hi_reg)) = self.try_value_regs(value) else {
@@ -1184,7 +1165,9 @@ impl<'a> BlockLowerContext<'a> {
 
     fn single_successor_target(&self) -> Option<u32> {
         match &self.block.terminator {
-            SsaTerminator::Goto(edge) => Some(edge.target.0),
+            SsaTerminator::Goto(edge) | SsaTerminator::OnThrow { next: edge, .. } => {
+                Some(edge.target.0)
+            }
             SsaTerminator::Branch {
                 then_edge,
                 else_edge,
@@ -1588,134 +1571,4 @@ impl<'a> BlockLowerContext<'a> {
         self.set_cache_dirty(cached_index, false);
         Ok(())
     }
-}
-
-pub(super) fn explicit_cached_cells(
-    program: &SsaProgram,
-) -> Result<collections::Vec<CachedCell>, WasmError> {
-    let pref_map = explicit_cached_cell_pref_map(program);
-    let mut explicit = BTreeMap::<CellId, ExplicitCachedCellEntry>::new();
-    let mut order = 0usize;
-
-    for block in &program.blocks {
-        for inst_idx in 0..block.ops.len() {
-            match block.view(inst_idx, program) {
-                SsaInstView::CellGetCache { cell: slot, dst } => {
-                    record_explicit_cached_cell(
-                        &mut explicit,
-                        &pref_map,
-                        cell_home_in(program, slot)?,
-                        slot,
-                        Some(value_type(program, dst)),
-                        &mut order,
-                    );
-                }
-                SsaInstView::CellSetCache { cell: slot, src } => {
-                    record_explicit_cached_cell(
-                        &mut explicit,
-                        &pref_map,
-                        cell_home_in(program, slot)?,
-                        slot,
-                        Some(value_type(program, src)),
-                        &mut order,
-                    );
-                }
-                SsaInstView::CellEnsureCache { cell: slot }
-                | SsaInstView::CellReserveCache { cell: slot }
-                | SsaInstView::CellDropCache { cell: slot } => {
-                    record_explicit_cached_cell(
-                        &mut explicit,
-                        &pref_map,
-                        cell_home_in(program, slot)?,
-                        slot,
-                        None,
-                        &mut order,
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut entries = explicit.into_values().collect::<collections::Vec<_>>();
-    entries.sort_by_key(|entry| entry.order);
-    Ok(entries.into_iter().map(|entry| entry.cached).collect())
-}
-
-/// A cell's frame home out of the published table (free-function form for
-/// contexts without a `BlockLowerContext`).
-pub(super) fn cell_home_in(program: &SsaProgram, cell: CellId) -> Result<FrameSlot, WasmError> {
-    program
-        .cell_homes
-        .get(cell.0 as usize)
-        .copied()
-        .ok_or_else(|| WasmError::internal("cell has no frame home"))
-}
-
-fn explicit_cached_cell_pref_map(program: &SsaProgram) -> BTreeMap<CellId, CachePrefEntry> {
-    let mut map = BTreeMap::new();
-    for (slot_index, ty) in program.cell_types.iter().copied().enumerate() {
-        map.insert(
-            CellId(slot_index as u16),
-            CachePrefEntry {
-                ty,
-                info: program
-                    .cell_info
-                    .get(slot_index)
-                    .copied()
-                    .unwrap_or_default(),
-            },
-        );
-    }
-    map
-}
-
-fn record_explicit_cached_cell(
-    explicit: &mut BTreeMap<CellId, ExplicitCachedCellEntry>,
-    pref_map: &BTreeMap<CellId, CachePrefEntry>,
-    home: FrameSlot,
-    cell: CellId,
-    ty: Option<ValueType>,
-    order: &mut usize,
-) {
-    let pref = pref_map.get(&cell).copied().unwrap_or(CachePrefEntry {
-        ty: ValueType::I32,
-        info: CellInfo::default(),
-    });
-    let typed = ty.is_some();
-    let value_ty = ty.unwrap_or(pref.ty);
-    let storage_ty = value_type_storage_type(value_ty);
-
-    explicit
-        .entry(cell)
-        .and_modify(|entry| {
-            if typed && !entry.typed {
-                entry.cached.value_ty = value_ty;
-                entry.cached.ty = storage_ty;
-                entry.typed = true;
-            }
-        })
-        .or_insert_with(|| {
-            let entry = ExplicitCachedCellEntry {
-                order: *order,
-                cached: CachedCell {
-                    cell,
-                    home,
-                    value_ty,
-                    ty: storage_ty,
-                    info: pref.info,
-                },
-                typed,
-            };
-            *order += 1;
-            entry
-        });
-}
-
-fn value_type(program: &SsaProgram, value: SsaValue) -> ValueType {
-    program
-        .value_types
-        .get(value.0 as usize)
-        .copied()
-        .unwrap_or(ValueType::I32)
 }

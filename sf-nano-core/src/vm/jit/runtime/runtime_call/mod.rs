@@ -5,5 +5,6 @@ mod entry;
 
 pub(crate) use abi::{
     RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCallTargetKind, RuntimeCallTypeCheckKind,
+    RuntimeCatchClause,
 };
 pub(crate) use entry::call_runtime_entry_ptr;

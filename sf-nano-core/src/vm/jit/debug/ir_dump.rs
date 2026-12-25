@@ -10,27 +10,23 @@ use crate::collections;
 use core::fmt::Write as _;
 use tracked_alloc::{format, string::String};
 
-use crate::{
-    error::WasmError,
-    vm::{
-        jit::arch::common::types::DebugRegion,
-        jit::machine::machine_ir::{
-            MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBranchCond, MachineCallArgs,
-            MachineCallLaneArg, MachineCallTarget, MachineFloatWidth, MachineFunction,
-            MachineInstKind, MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineModule,
-            MachineModuleAbi, MachineParamLoc, MachineRegOwner, MachineSign, MachineStorageType,
-            MachineTerminator, MachineValue,
-        },
-        jit::middle::cell::CellId,
-        jit::middle::frame::FrameSpan,
-        jit::middle::ssa_ir::ir::{
-            DecodedOperand, EntryCacheRequirement, SsaBinding, SsaBlock, SsaCallOp, SsaInst,
-            SsaInstView, SsaOperand, SsaProgram, SsaTerminator,
-        },
+use crate::vm::{
+    jit::arch::common::types::DebugRegion,
+    jit::machine::machine_ir::{
+        MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBranchCond, MachineCallArgs,
+        MachineCallLaneArg, MachineCallTarget, MachineFloatWidth, MachineFunction, MachineInstKind,
+        MachineIntWidth, MachineLoadExtension, MachineMemWidth, MachineModule, MachineModuleAbi,
+        MachineParamLoc, MachineRegOwner, MachineSign, MachineStorageType, MachineTerminator,
+        MachineValue,
+    },
+    jit::middle::cell::CellId,
+    jit::middle::frame::FrameSpan,
+    jit::middle::ssa_ir::ir::{
+        DecodedOperand, EntryCacheRequirement, SsaBinding, SsaBlock, SsaCallOp, SsaInst,
+        SsaInstView, SsaOperand, SsaProgram, SsaTerminator,
     },
 };
 
-#[cfg(any(sf_has_std, test))]
 use std::{
     env,
     fs::{self, File},
@@ -54,15 +50,7 @@ pub(crate) struct DumpFunctionRegions {
 }
 
 pub(crate) fn dump_enabled() -> bool {
-    #[cfg(any(sf_has_std, test))]
-    {
-        env::var_os("SF_NATIVE_DUMP_DIR").is_some()
-    }
-
-    #[cfg(not(any(sf_has_std, test)))]
-    {
-        false
-    }
+    env::var_os("SF_NATIVE_DUMP_DIR").is_some()
 }
 
 /// Write the full native dump (native_index.txt + native_code.bin).
@@ -70,48 +58,6 @@ pub(crate) fn dump_enabled() -> bool {
 /// `code_slices` contains `(func_idx, code_bytes)` for each compiled function.
 /// `debug_regions_by_func` provides per-block code region metadata.
 pub(crate) fn write_module_dump(
-    module_name: &str,
-    function_count: usize,
-    lir_inputs: &[DumpFunctionLir],
-    machine_module: &MachineModule,
-    runtime: &MachineModuleAbi,
-    code_slices: &[(u32, &[u8])],
-    debug_regions_by_func: &[DumpFunctionRegions],
-) -> Result<(), WasmError> {
-    #[cfg(any(sf_has_std, test))]
-    {
-        if !dump_enabled() {
-            return Ok(());
-        }
-        write_dump_impl(
-            module_name,
-            function_count,
-            lir_inputs,
-            machine_module,
-            runtime,
-            code_slices,
-            debug_regions_by_func,
-        )
-        .map_err(|_err| WasmError::internal("failed to write native dump"))
-    }
-
-    #[cfg(not(any(sf_has_std, test)))]
-    {
-        let _ = (
-            module_name,
-            function_count,
-            lir_inputs,
-            machine_module,
-            runtime,
-            code_slices,
-            debug_regions_by_func,
-        );
-        Ok(())
-    }
-}
-
-#[cfg(any(sf_has_std, test))]
-fn write_dump_impl(
     module_name: &str,
     function_count: usize,
     lir_inputs: &[DumpFunctionLir],
@@ -279,6 +225,7 @@ fn render_param_locs(out: &mut String, locs: &[MachineParamLoc]) {
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
                 let _ = write!(out, "p{param_index}=gp{lane}:{ty:?}");
             }
@@ -286,6 +233,7 @@ fn render_param_locs(out: &mut String, locs: &[MachineParamLoc]) {
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => {
                 let _ = write!(out, "p{param_index}=gp{lo_lane}/gp{hi_lane}:i64");
             }
@@ -293,6 +241,7 @@ fn render_param_locs(out: &mut String, locs: &[MachineParamLoc]) {
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
                 let _ = write!(out, "p{param_index}=fpreg{lane}:{ty:?}");
             }
@@ -442,6 +391,7 @@ fn render_call(bop: &SsaCallOp) -> String {
             results.start.0,
             results.start.0 + results.count,
         ),
+        SsaCallOp::Exception(op) => format!("{op:?}"),
         SsaCallOp::CallRef {
             type_idx,
             callee_ref,
@@ -484,6 +434,12 @@ fn render_lir_terminator(term: &SsaTerminator) -> String {
                 entries.iter().map(|e| format!("b{}", e.target.0)).collect();
             format!("br_table v{} [{}]", index.0, targets.join(", "))
         }
+        SsaTerminator::OnThrow { next, handler } => format!(
+            "goto b{} [{}] on_throw b{}",
+            next.target.0,
+            render_lir_bindings(&next.bindings),
+            handler.target.0,
+        ),
         SsaTerminator::Return { results } => match results {
             Some(span) => format!("return fp[{}..{})", span.start.0, span.start.0 + span.count),
             None => "return void".into(),
@@ -671,14 +627,6 @@ fn render_machine_inst(kind: &MachineInstKind) -> String {
         #[cfg(sf_has_simd)]
         MachineInstKind::V128Const { dst, bytes } => {
             format!("v128.const r{} <- {:02x?}", dst.0, bytes)
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { dst, raw, .. } => {
-            format!("v128.from_raw r{} <- {}", dst.0, mval(raw))
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128ToRaw { dst, src } => {
-            format!("v128.to_raw r{} <- {}", dst.0, mval(src))
         }
         MachineInstKind::Load {
             owner,
@@ -1093,7 +1041,9 @@ fn render_machine_inst(kind: &MachineInstKind) -> String {
             lanes
         ),
         #[cfg(sf_has_simd)]
-        MachineInstKind::SimdLoad { opcode, dst, addr } => {
+        MachineInstKind::SimdLoad {
+            opcode, dst, addr, ..
+        } => {
             format!("simd.load[0x{opcode:x}] r{} <- [{}]", dst.0, maddr(addr))
         }
         #[cfg(sf_has_simd)]
@@ -1709,8 +1659,10 @@ fn render_machine_term(term: &MachineTerminator) -> String {
             frame_delta,
             args,
             success,
+            on_throw,
             ..
-        } => match target {
+        } => {
+            let call = match target {
             MachineCallTarget::Direct(callee) => format!(
                 "call f{} frame_delta={} frame_params={} lane_args=[{}] success=b{} [{}]",
                 callee.0,
@@ -1733,7 +1685,12 @@ fn render_machine_term(term: &MachineTerminator) -> String {
                 success.target.0,
                 medge_args(&success.args)
             ),
-        },
+            };
+            match on_throw {
+                Some(edge) => format!("{call} on_throw=b{}", edge.target.0),
+                None => call,
+            }
+        }
         MachineTerminator::TailCall { target, args } => match target {
             MachineCallTarget::Direct(callee) => {
                 format!(

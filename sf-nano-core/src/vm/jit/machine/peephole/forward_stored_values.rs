@@ -7,28 +7,24 @@
 //! narrower load from a wider store.
 //!
 //! Tracking both widths is required on 32-bit GP backends, where an i64
-//! wasm local spill/fill lowers to a *pair* of `U32` store/load ops — the
-//! `U64`-only tracker from earlier versions was structurally blind to this
-//! shape, so the self-reload pattern around gp32 i64 muls survived to the
-//! emitted code. See `docs/jit_cycle_cost_study.md` §"Evidence-based causal
-//! chain for P1".
+//! wasm local spill/fill lowers to a *pair* of `U32` store/load ops.
 
 use crate::collections;
 
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
-    MachineBlock, MachineInstKind, MachineLoadExtension, MachineMemWidth, MachineStorageType,
-    MachineValue, MACHINE_FP_REG,
+    MachineBlock, MachineInst, MachineInstKind, MachineLoadExtension, MachineMemWidth,
+    MachineStorageType, MachineValue, MACHINE_FP_REG,
 };
 
 use super::helpers::{
-    inst_defines, inst_uses_value, kill_tracked_stores_by_reg, rewrite_move_storage_type,
-    store_may_alias, unknown_store_may_alias,
+    inst_defines, inst_uses_value, kill_tracked_stores_by_reg, retain_mut_in,
+    rewrite_move_storage_type, written_memory, WrittenMemory,
 };
 use super::TrackedStore;
 
 #[inline]
-fn is_forwardable_width(width: MachineMemWidth) -> bool {
+pub(super) fn is_forwardable_width(width: MachineMemWidth) -> bool {
     matches!(width, MachineMemWidth::U32 | MachineMemWidth::U64)
 }
 
@@ -37,14 +33,33 @@ pub(super) fn forward_stored_values(
     config: BackendConfig,
     tracked: &mut collections::Vec<TrackedStore>,
 ) {
-    if block.ops.is_empty() {
+    // Only a load behind a store can be forwarded. Most blocks load first and
+    // store last, which leaves nothing to scan.
+    let Some(first_store) = block
+        .ops
+        .iter()
+        .position(|inst| matches!(inst.kind, MachineInstKind::Store { .. }))
+    else {
         return;
-    }
+    };
+    let Some(last_load) = block.ops[first_store..].iter().rposition(|inst| {
+        matches!(
+            inst.kind,
+            MachineInstKind::Load {
+                width,
+                extension: MachineLoadExtension::None,
+                ..
+            } if is_forwardable_width(width)
+        )
+    }) else {
+        return;
+    };
+    let window = first_store..first_store + last_load + 1;
 
-    preserve_frame_value_before_clobber(block, config);
+    preserve_frame_value_before_clobber(&mut block.ops[window.clone()], config);
     tracked.clear();
 
-    block.ops.retain_mut(|inst| {
+    retain_mut_in(&mut block.ops, window, |inst| {
         let mut keep_inst = true;
 
         match &mut inst.kind {
@@ -91,63 +106,22 @@ pub(super) fn forward_stored_values(
 /// and drop entries whose address base or stored register the instruction
 /// redefines.
 #[inline]
-pub(super) fn track_store_effects(
-    kind: &MachineInstKind,
-    tracked: &mut collections::Vec<TrackedStore>,
-) {
+fn track_store_effects(kind: &MachineInstKind, tracked: &mut collections::Vec<TrackedStore>) {
+    match written_memory(kind) {
+        WrittenMemory::Nothing => {}
+        written => tracked.retain(|entry| !written.may_change(entry.addr, entry.width)),
+    }
     match kind {
         MachineInstKind::Store {
-            ty,
-            addr,
-            width,
-            src,
+            addr, width, src, ..
         } => {
-            tracked.retain(|entry| !store_may_alias(entry.addr, entry.width, *addr, *width));
             if is_forwardable_width(*width) {
                 tracked.push(TrackedStore {
                     addr: *addr,
-                    ty: *ty,
                     src: *src,
                     width: *width,
                 });
             }
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => {
-            tracked.clear()
-        }
-        MachineInstKind::IndexedStore { .. }
-        | MachineInstKind::MemoryFill { .. }
-        | MachineInstKind::MemoryCopy { .. }
-        | MachineInstKind::MemoryInit { .. }
-        | MachineInstKind::TableFill { .. }
-        | MachineInstKind::TableCopy { .. }
-        | MachineInstKind::TableInit { .. }
-        | MachineInstKind::TableGrow { .. } => {
-            tracked.retain(|entry| !unknown_store_may_alias(entry.addr.base));
-        }
-        MachineInstKind::CallRuntime(_)
-        | MachineInstKind::RefFunc { .. }
-        | MachineInstKind::RefAsNonNull { .. }
-        | MachineInstKind::RefAbsolutize { .. }
-        | MachineInstKind::RefEq { .. }
-        | MachineInstKind::RefI31 { .. }
-        | MachineInstKind::I31GetS { .. }
-        | MachineInstKind::I31GetU { .. }
-        | MachineInstKind::AnyConvertExtern { .. }
-        | MachineInstKind::ExternConvertAny { .. }
-        | MachineInstKind::RefTest { .. }
-        | MachineInstKind::RefCast { .. }
-        | MachineInstKind::StructNew { .. }
-        | MachineInstKind::StructNewDefault { .. }
-        | MachineInstKind::StructGet { .. }
-        | MachineInstKind::StructSet { .. }
-        | MachineInstKind::ArrayNew { .. }
-        | MachineInstKind::ArrayNewDefault { .. }
-        | MachineInstKind::ArrayGet { .. }
-        | MachineInstKind::ArraySet { .. }
-        | MachineInstKind::ArrayLen { .. } => {
-            tracked.clear();
         }
         _ => {}
     }
@@ -165,8 +139,8 @@ pub(super) fn track_store_effects(
 /// by it. Keep the frame store: traps and later blocks still observe the same
 /// published value. Only native-width GP frame slots have an exact GP-word
 /// move representation on every backend.
-fn preserve_frame_value_before_clobber(block: &mut MachineBlock, config: BackendConfig) {
-    for index in 2..block.ops.len() {
+fn preserve_frame_value_before_clobber(ops: &mut [MachineInst], config: BackendConfig) {
+    for index in 2..ops.len() {
         let MachineInstKind::Load {
             owner,
             ty: MachineStorageType::GpWord,
@@ -174,7 +148,7 @@ fn preserve_frame_value_before_clobber(block: &mut MachineBlock, config: Backend
             addr,
             width,
             extension: MachineLoadExtension::None,
-        } = block.ops[index].kind
+        } = ops[index].kind
         else {
             continue;
         };
@@ -186,11 +160,11 @@ fn preserve_frame_value_before_clobber(block: &mut MachineBlock, config: Backend
             addr: store_addr,
             width: store_width,
             src: MachineValue::Reg(src),
-        } = block.ops[index - 2].kind
+        } = ops[index - 2].kind
         else {
             continue;
         };
-        let arithmetic = &block.ops[index - 1].kind;
+        let arithmetic = &ops[index - 1].kind;
         if addr != store_addr
             || width != store_width
             || src == dst
@@ -208,13 +182,13 @@ fn preserve_frame_value_before_clobber(block: &mut MachineBlock, config: Backend
         {
             continue;
         }
-        block.ops[index].kind = MachineInstKind::Move {
+        ops[index].kind = MachineInstKind::Move {
             owner,
             ty: MachineStorageType::GpWord,
             dst,
             src: MachineValue::Reg(src),
         };
-        block.ops.swap(index - 1, index);
+        ops.swap(index - 1, index);
     }
 }
 
@@ -222,7 +196,7 @@ fn preserve_frame_value_before_clobber(block: &mut MachineBlock, config: Backend
 mod tests {
     use super::*;
     use crate::vm::jit::machine::machine_ir::{
-        MachineAddr, MachineBlockId, MachineInst, MachineIntBinaryOp, MachineIntWidth, MachineReg,
+        MachineAddr, MachineBlockId, MachineIntBinaryOp, MachineIntWidth, MachineReg,
         MachineRegOwner, MachineTerminator,
     };
 
@@ -278,7 +252,7 @@ mod tests {
             let config = BackendConfig::new(bytes, 6, 0, 0);
             let mut block = spill(config);
             let original = block.clone();
-            preserve_frame_value_before_clobber(&mut block, config);
+            preserve_frame_value_before_clobber(&mut block.ops, config);
             assert_eq!(block.ops[0], original.ops[0], "published frame value stays");
             assert_eq!(block.ops[2], original.ops[1], "arithmetic stays unchanged");
             assert!(matches!(
@@ -355,7 +329,7 @@ mod tests {
                 _ => unreachable!(),
             }
             let original = block.clone();
-            preserve_frame_value_before_clobber(&mut block, config);
+            preserve_frame_value_before_clobber(&mut block.ops, config);
             assert_eq!(block, original, "unsafe case {case}");
         }
     }

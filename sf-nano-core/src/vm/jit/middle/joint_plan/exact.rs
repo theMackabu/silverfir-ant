@@ -31,7 +31,7 @@ use crate::{
         jit::backend::BackendConfig,
         jit::middle::{
             cell::{CellId, CellSet},
-            cfg::{CfgBlockId, CfgTerminator, SemanticCfg},
+            cfg::SemanticCfg,
             discipline::{
                 apply_op_discipline, cached_cell_get_can_source_alias, BankBudget, NoEmit, Window,
             },
@@ -142,7 +142,7 @@ pub(crate) fn compute_exact_plan(
     for (block_index, cfg_block) in cfg.blocks.iter().enumerate() {
         let pred_exit = &row_arena[exit_spans[block_index].range()];
         let repair_start = repair_index_arena.len() as u32;
-        for target in terminator_edge_targets(&cfg_block.terminator) {
+        for target in cfg.successors(semantic, cfg_block) {
             let t = target.as_usize();
             let succ_entry = &row_arena[entry_spans[t].range()];
             let succ_requirement = &requirement_arena[req_spans[t].range()];
@@ -297,7 +297,7 @@ fn walk_block(
     };
     let local_types = semantic.local_types.as_slice();
 
-    // Seed exactly as `BlockState::from_entry`: full stack types, the live
+    // Seed exactly as `BlockState::open_block`: full stack types, the live
     // suffix above the spilled prefix, and all-`None` alias tags on that suffix.
     let WalkScratch {
         events,
@@ -365,11 +365,12 @@ fn walk_block(
             SemanticOpKind::Primitive(kind) => {
                 primitive_effect(kind, semantic_index, semantic, window)
             }
-            SemanticOpKind::AllocExnRef { tag_idx, arity } => primitive_effect(
+            SemanticOpKind::AllocExnRef { tag_idx, .. } => primitive_effect(
+                // The effect does not depend on where the payload is.
                 &PrimitiveOpKind::EhAllocExnRef {
                     tag_idx: *tag_idx,
                     payload_slot: 0,
-                    arity: *arity,
+                    payload_slots: 0,
                 },
                 semantic_index,
                 semantic,
@@ -478,10 +479,37 @@ fn walk_block(
                     resident,
                 );
             }
+            SemanticOpKind::RaiseRef | SemanticOpKind::Catch { .. } => {
+                let consumed = u16::from(matches!(op, SemanticOpKind::RaiseRef));
+                events.push(CacheEvent::Call { survivable: false });
+                call_effect(consumed, 0, &[], config, false, plan, window, resident);
+            }
             // Control / branch / return / tail-call ops: the structural prefix
             // already ran; they emit no cached-local op and their stack effect
             // is unobservable at the block boundary.
-            _ => {}
+            SemanticOpKind::Block { .. }
+            | SemanticOpKind::Loop { .. }
+            | SemanticOpKind::If { .. }
+            | SemanticOpKind::Else { .. }
+            | SemanticOpKind::End
+            | SemanticOpKind::TryTable { .. }
+            | SemanticOpKind::Br { .. }
+            | SemanticOpKind::BrIf { .. }
+            | SemanticOpKind::BrOnNull { .. }
+            | SemanticOpKind::BrOnNonNull { .. }
+            | SemanticOpKind::BrOnCast { .. }
+            | SemanticOpKind::BrOnCastFail { .. }
+            | SemanticOpKind::BrTable { .. }
+            | SemanticOpKind::ReturnCallDirect { .. }
+            | SemanticOpKind::ReturnCallIndirect { .. }
+            | SemanticOpKind::ReturnCallRef { .. }
+            | SemanticOpKind::ReturnVoid
+            | SemanticOpKind::ReturnOne
+            | SemanticOpKind::Return { .. }
+            | SemanticOpKind::Throw { .. }
+            | SemanticOpKind::ThrowRef
+            | SemanticOpKind::OnThrow { .. }
+            | SemanticOpKind::StackInFrame { .. } => {}
         }
     }
 
@@ -644,7 +672,8 @@ fn events_first_touch(events: &[CacheEvent], slot: CellId) -> Option<EntryCacheR
             CacheEvent::Set(s) if s == slot => return Some(EntryCacheRequirement::Reserve),
             CacheEvent::Drop(s) if s == slot => return None,
             CacheEvent::Call { .. } => return None,
-            _ => {}
+            // Another slot's event.
+            CacheEvent::Get(_) | CacheEvent::Set(_) | CacheEvent::Drop(_) => {}
         }
     }
     None
@@ -709,21 +738,4 @@ fn replay_hint(seed: &[CellId], events: &[CacheEvent], plan: &FunctionPlan) -> C
         }
     }
     hint
-}
-
-/// The out-edge targets of a semantic terminator in fixed edge order
-/// (Goto | BranchThen, BranchElse | BrTable(idx)).
-fn terminator_edge_targets(terminator: &CfgTerminator) -> collections::Vec<CfgBlockId> {
-    match terminator {
-        CfgTerminator::Goto { edge, .. } => collections::vec![edge.target],
-        CfgTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => collections::vec![then_edge.target, else_edge.target],
-        CfgTerminator::BrTable { edges, .. } => edges.iter().map(|edge| edge.target).collect(),
-        CfgTerminator::Return { .. } | CfgTerminator::TrapUnreachable { .. } => {
-            collections::Vec::new()
-        }
-    }
 }

@@ -4,8 +4,7 @@ use crate::{
     module::type_defs::FunctionType,
     vm::{
         entities::{is_slot_type, slot_to_value, value_to_slot, Caller, HostCallback, MemInst},
-        jit::arch,
-        jit::arch::common::eval::EvalIo,
+        jit::arch::common::eval::{eval as eval_native, EvalIo},
         jit::build,
         jit::runtime::{code::NativeCode, StoreAccess},
         jit::value_encoding::absolutize,
@@ -89,7 +88,7 @@ pub(super) fn eval_slots(
     })??;
 
     if let Some(code) = code {
-        return arch::dispatch_eval(
+        return eval_native(
             access,
             local_index,
             &func_type,
@@ -216,7 +215,7 @@ pub(super) fn eval(
             let mut owner_access = StoreAccess::checked_out(owner);
             eval(&mut owner_access, entry.local_index, args, results)
         }
-        EvalTarget::Local { func_type, code } => arch::dispatch_eval(
+        EvalTarget::Local { func_type, code } => eval_native(
             access,
             local_index,
             &func_type,

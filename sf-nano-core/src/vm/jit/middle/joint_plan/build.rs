@@ -15,11 +15,11 @@ use crate::{
     vm::{
         jit::backend::BackendConfig,
         jit::middle::{
-            budget::gp_value_budget_units,
-            cell::CellId,
+            budget::{count_live_bank_budget_units, gp_value_budget_units},
             cfg::SemanticCfg,
             discipline::{self, BankBudget, StructuralAction},
             frame::FrameLayoutPlan,
+            scratch_lanes::{borrowed_gp_lanes, Operands, MAX_BORROWED_GP_LANES},
         },
         jit::wasm::{
             primitive_op,
@@ -43,19 +43,34 @@ pub(crate) fn build_plan(
     config: BackendConfig,
     is_local_func: &[bool],
 ) -> Result<FunctionPlan, WasmError> {
-    let gp_dynamic_budget = config.allocatable_gp_dynamic_budget();
-    let fp_dynamic_budget = config.fp_dynamic_budget;
-
     // The lightweight pass is the only pass that needs to simulate every
     // semantic op boundary. It keeps full EntryState only at CFG block entries,
     // not at every semantic op.
-    let budget = BankBudget {
-        gp_unit_bytes: config.gp_unit_bytes,
-        gp_live_budget: gp_dynamic_budget,
-        gp_scratch_reserve: config.gp_internal_scratch,
-        fp_live_budget: fp_dynamic_budget,
+    let lightweight_plan = |config: BackendConfig| {
+        let budget = BankBudget {
+            gp_unit_bytes: config.gp_unit_bytes,
+            gp_live_budget: config.allocatable_gp_dynamic_budget(),
+            gp_scratch_reserve: config.gp_internal_scratch,
+            fp_live_budget: config.fp_dynamic_budget,
+        };
+        compute_lightweight_plan(semantic, cfg, budget)
     };
-    let mut lightweight = compute_lightweight_plan(semantic, cfg, budget);
+    let mut lightweight = lightweight_plan(config);
+    // Nothing needs this lane any more, as the frame holds vectors directly. It
+    // stays as a margin for ops that borrow: vector kernels compiled without it
+    // were no faster.
+    let config = if semantic.has_vectors && config.gp_internal_scratch == 0 {
+        let config = config.with_reserved_gp_lane();
+        // One lane less can change how many values a branch carries in lanes.
+        if lightweight.widest_carry_gp >= config.allocatable_gp_dynamic_budget() as usize {
+            lightweight = lightweight_plan(config);
+        }
+        config
+    } else {
+        config
+    };
+    let gp_dynamic_budget = config.allocatable_gp_dynamic_budget();
+    let fp_dynamic_budget = config.fp_dynamic_budget;
     // Lift entry-block peak pressure to cover incoming-param register
     // occupancy. The stack-pressure simulation above tracks the operand
     // stack only; function params arrive in caller-set GP/FP arg lanes and
@@ -86,34 +101,24 @@ pub(crate) fn build_plan(
         is_local_func,
         policy,
     );
-    let block_entry_cached_cells = &solution.block_residents;
     let LightweightPlanOutput {
+        widest_carry_gp: _,
         peak_gp: _,
         peak_fp: _,
         block_entries,
     } = lightweight;
-    // Flatten each block's planned-resident set into one arena; the block keeps
-    // only an (offset, len) span (the a3a7a102 lesson — per-block `Vec` headers
-    // dominate planner memory on multi-thousand-block functions).
-    let mut resident_arena: collections::Vec<CellId> = collections::Vec::new();
     let blocks = block_entries
         .into_iter()
-        .enumerate()
-        .map(|(block_index, entry)| {
-            let residents = block_entry_cached_cells
-                .get(block_index)
-                .map(|r| r.as_slice())
-                .unwrap_or(&[]);
-            let offset = resident_arena.len() as u32;
-            resident_arena.extend_from_slice(residents);
-            BlockPlan {
-                entry,
-                planned_residents: RowSpan {
-                    offset,
-                    len: residents.len() as u32,
-                },
-                ..Default::default()
-            }
+        .zip(solution.block_residents)
+        .zip(&cfg.blocks)
+        .map(|((entry, planned_residents), block)| BlockPlan {
+            entry,
+            planned_residents: if SemanticCfg::is_handler(semantic, block) {
+                RowSpan::default()
+            } else {
+                planned_residents
+            },
+            ..Default::default()
         })
         .collect();
     let mut plan = FunctionPlan {
@@ -122,7 +127,7 @@ pub(crate) fn build_plan(
         gp_scratch_reserve: config.gp_internal_scratch,
         fp_dynamic_budget,
         blocks,
-        resident_arena,
+        resident_arena: solution.resident_arena,
         repair_pool: collections::Vec::new(),
         repair_slot_arena: collections::Vec::new(),
         row_arena: collections::Vec::new(),
@@ -195,13 +200,21 @@ impl PrepareState {
     }
 
     fn mark_unreachable(&mut self) {
-        if let Some(frame) = self.control.last().cloned() {
+        if let Some(frame) = self.control.last() {
             self.height = frame.start_height.saturating_add(frame.results);
             self.spill_depth = self.height;
             self.type_stack.truncate(frame.start_height as usize);
             self.type_stack.extend_from_slice(&frame.result_types);
         }
         self.unreachable = true;
+    }
+
+    fn start_from_frame(&mut self, types: &[ValueType]) {
+        self.height = types.len() as u16;
+        self.spill_depth = self.height;
+        self.type_stack.clear();
+        self.type_stack.extend_from_slice(types);
+        self.unreachable = false;
     }
 
     fn local_type(&self, idx: u16) -> ValueType {
@@ -231,13 +244,12 @@ impl PrepareState {
         }
     }
 
-    /// Count a typed stack range without materializing a temporary type list.
+    /// GP/FP budget units of the live window (everything above `spill_depth`).
     /// The fallback to `i64` matches `types_at` for a malformed/short stack.
-    fn budget_units_at(&self, start: u16, count: u16, gp_unit_bytes: u8) -> (usize, usize) {
-        let start = start as usize;
+    fn live_budget_units(&self, gp_unit_bytes: u8) -> (usize, usize) {
         let mut gp = 0usize;
         let mut fp = 0usize;
-        for index in start..start.saturating_add(count as usize) {
+        for index in self.spill_depth as usize..self.height as usize {
             let ty = self
                 .type_stack
                 .get(index)
@@ -360,7 +372,7 @@ fn apply_semantic_effect(
             });
         }
         SemanticOpKind::Else { .. } => {
-            if let Some(frame) = state.control.last().cloned() {
+            if let Some(frame) = state.control.last() {
                 if frame.entered_unreachable {
                     state.height = frame.start_height;
                     state.spill_depth = state.height;
@@ -503,6 +515,16 @@ fn apply_semantic_effect(
                 push_result_types(&mut state.type_stack, 1, op_index, op_result_types);
             }
         }
+        SemanticOpKind::RaiseRef => {
+            if !state.unreachable {
+                state.height = state.height.saturating_sub(1);
+                state.spill_depth = state.height;
+                state.type_stack.truncate(state.height as usize);
+            }
+        }
+        SemanticOpKind::OnThrow { .. } => {}
+        SemanticOpKind::StackInFrame { types } => state.start_from_frame(types),
+        SemanticOpKind::Catch { .. } => state.mark_unreachable(),
         SemanticOpKind::ReturnVoid
         | SemanticOpKind::ReturnOne
         | SemanticOpKind::Return { .. }
@@ -586,12 +608,26 @@ fn apply_stack_effect_typed(state: &mut PrepareState, pop: u16, push: u16, resul
     }
 }
 
+/// An op's operands as the pressure pass sees them.
+struct CountedOperands;
+
+impl Operands for CountedOperands {
+    /// The pass counts every operand as a lane of its own. An address that is
+    /// really in a local's register leaves that lane for the op to borrow.
+    fn address_stays(&self) -> bool {
+        false
+    }
+}
+
 /// Lightweight stack simulation result.
 ///
 /// Computes peak transient pressure per block and compact per-op entry points
 /// in a single pass, without storing full `EntryState` snapshots per op.
 pub(crate) struct LightweightPlanOutput {
-    /// Per-block peak GP transient pressure in budget units.
+    /// GP units of the widest set of values a branch, loop or `if` carries.
+    pub widest_carry_gp: usize,
+    /// Per-block peak GP transient pressure in budget units, with the lanes ops
+    /// borrow beyond the reserve.
     pub peak_gp: collections::Vec<usize>,
     /// Per-block peak FP transient pressure in budget units.
     pub peak_fp: collections::Vec<usize>,
@@ -666,27 +702,48 @@ pub(crate) fn compute_lightweight_plan(
         0, // no cache slots
     );
 
+    let mut widest_carry_gp = 0usize;
     let mut peak_gp = collections::vec![0usize; cfg.blocks.len()];
     let mut peak_fp = collections::vec![0usize; cfg.blocks.len()];
     let mut block_entries = collections::vec![EntryState::default(); cfg.blocks.len()];
 
+    // Blocks are sorted by range, so one cursor follows the op walk. Ops outside
+    // every block are unreachable; their pressure is charged to block 0.
+    let mut cursor = 0usize;
+    let mut live_units = state.live_budget_units(gp_unit_bytes);
+
     for (op_index, semantic_op) in semantic.ops.iter().enumerate() {
+        while cfg
+            .blocks
+            .get(cursor)
+            .is_some_and(|block| block.range.end <= op_index)
+        {
+            cursor += 1;
+        }
         let block_index = cfg
-            .block_for_semantic_index(op_index)
-            .map(|id| id.as_usize())
-            .unwrap_or(0);
+            .blocks
+            .get(cursor)
+            .filter(|block| block.range.start <= op_index)
+            .map_or(0, |_| cursor);
         let is_block_start = cfg
             .blocks
             .get(block_index)
-            .map(|block| block.range.start == op_index)
-            .unwrap_or(false);
+            .is_some_and(|block| block.range.start == op_index);
         if is_block_start {
+            // Such a block starts with this state rather than going over to it.
+            if let SemanticOpKind::StackInFrame { types } = &semantic_op.kind {
+                state.start_from_frame(types);
+                live_units = state.live_budget_units(gp_unit_bytes);
+            }
             // Capture block entry state with full stack_types for spilled value fills.
             // A block takes no more values in lanes than its edges carry.
             let live = state.height - state.spill_depth.min(state.height);
             let spill =
                 state.height - discipline::carried_in_lanes(&state.type_stack, live, budget);
-            state.spill_depth = spill;
+            if spill != state.spill_depth {
+                state.spill_depth = spill;
+                live_units = state.live_budget_units(gp_unit_bytes);
+            }
             // Invariant that keeps `EntryState::live_types()` (the slice view
             // `stack_types[spill_depth..]`) exact: the type stack is exactly as
             // tall as the height.
@@ -698,9 +755,8 @@ pub(crate) fn compute_lightweight_plan(
             // The first op may push these values to the frame before the
             // pressure is measured below, as a call does, but they arrive in
             // lanes.
-            let (gp, fp) = state.budget_units_at(spill, state.height - spill, gp_unit_bytes);
-            peak_gp[block_index] = peak_gp[block_index].max(gp);
-            peak_fp[block_index] = peak_fp[block_index].max(fp);
+            peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
+            peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
             block_entries[block_index] = EntryState {
                 stack_height: state.height,
                 spill_depth: spill,
@@ -711,31 +767,40 @@ pub(crate) fn compute_lightweight_plan(
         // Apply structural prefix: fill operands, spill at control flow boundaries.
         // Skip ensure_capacity — it depends on cache state and only further reduces
         // the live window, so omitting it gives a conservative upper bound on pressure.
-        let copies = apply_structural_prefix(semantic_op, &mut state, budget);
+        let spill_depth = state.spill_depth;
+        let copies = apply_structural_prefix(semantic_op, &mut state, budget, &mut widest_carry_gp);
 
         // Measure live-window pressure after prefix (= "before" the op executes).
-        let (bg, bf) = state.budget_units_at(
-            state.spill_depth,
-            state.height.saturating_sub(state.spill_depth),
-            gp_unit_bytes,
-        );
-        peak_gp[block_index] = peak_gp[block_index].max(bg + copies.0);
-        peak_fp[block_index] = peak_fp[block_index].max(bf + copies.1);
+        // The prefix moves only the spill depth; if it did not, the window is
+        // still the one measured after the previous op.
+        if state.spill_depth != spill_depth {
+            live_units = state.live_budget_units(gp_unit_bytes);
+        }
+        peak_gp[block_index] = peak_gp[block_index].max(live_units.0 + copies.0);
+        peak_fp[block_index] = peak_fp[block_index].max(live_units.1 + copies.1);
+        let gp_before = live_units.0;
 
         // Apply semantic effect (stack height + type changes).
         apply_semantic_effect(semantic_op, op_index, &semantic.op_result_types, &mut state);
 
         // Measure "after" pressure.
-        let (ag, af) = state.budget_units_at(
-            state.spill_depth,
-            state.height.saturating_sub(state.spill_depth),
-            gp_unit_bytes,
-        );
-        peak_gp[block_index] = peak_gp[block_index].max(ag);
-        peak_fp[block_index] = peak_fp[block_index].max(af);
+        live_units = state.live_budget_units(gp_unit_bytes);
+        peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
+        peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
+
+        // Lanes the op borrows add to the pressure while it runs.
+        let gp_live = gp_before.max(live_units.0);
+        if let SemanticOpKind::Primitive(kind) = &semantic_op.kind {
+            if gp_live + MAX_BORROWED_GP_LANES > peak_gp[block_index] {
+                let borrowed = borrowed_gp_lanes(kind, &CountedOperands)
+                    .saturating_sub(usize::from(budget.gp_scratch_reserve));
+                peak_gp[block_index] = peak_gp[block_index].max(gp_live + borrowed);
+            }
+        }
     }
 
     LightweightPlanOutput {
+        widest_carry_gp,
         peak_gp,
         peak_fp,
         block_entries,
@@ -753,6 +818,7 @@ fn apply_structural_prefix(
     op: &SemanticOp,
     state: &mut PrepareState,
     budget: BankBudget,
+    widest_carry_gp: &mut usize,
 ) -> (usize, usize) {
     if matches!(
         &op.kind,
@@ -765,7 +831,11 @@ fn apply_structural_prefix(
         StructuralAction::PrimitiveFill { pop, .. } => measure_fill(state, pop),
         StructuralAction::FillCarriedSpillRest { carried, consumed } => {
             let top = state.type_stack.len().saturating_sub(consumed as usize);
-            let in_lanes = discipline::carried_in_lanes(&state.type_stack[..top], carried, budget);
+            let types = &state.type_stack[..top];
+            let in_lanes = discipline::carried_in_lanes(types, carried, budget);
+            let all = &types[top.saturating_sub(carried as usize)..];
+            let (gp, _) = count_live_bank_budget_units(all, budget.gp_unit_bytes);
+            *widest_carry_gp = (*widest_carry_gp).max(gp);
             measure_fill(state, in_lanes + consumed);
             measure_spill_except_top(state, in_lanes + consumed);
             if in_lanes < carried && !state.unreachable {
@@ -812,7 +882,7 @@ fn measure_spill_except_top(state: &mut PrepareState, keep_top: u16) {
 /// `else`: fill the enclosing frame's result arity, control-stack aware. Unlike
 /// the other fills, this ignores `state.unreachable` — the frame checks guard it.
 fn measure_else_fill(state: &mut PrepareState) {
-    if let Some(frame_state) = state.control.last().cloned() {
+    if let Some(frame_state) = state.control.last() {
         if frame_state.entered_unreachable || matches!(frame_state.kind, ControlFrameKind::Function)
         {
             return;

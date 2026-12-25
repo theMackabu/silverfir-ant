@@ -6,7 +6,6 @@ use crate::constants::MAX_TABLE_ELEMENTS;
 
 use alloc::rc::Rc as AllocRc;
 use core::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
-use core::ops::Range;
 use tracked_alloc::rc::Rc;
 
 use crate::error::WasmError;
@@ -17,15 +16,6 @@ use crate::value_type::ValueType;
 use crate::vm::jit::runtime::guard_pages::GuardPageMemory;
 use crate::vm::tag::TagIdentity;
 use crate::vm::value::{RefValue, Value};
-
-/// Where an active segment of `len` items goes in a table or memory of `size`,
-/// if it fits. The offset is the guest's and can be any number, so its sum with
-/// the length may overflow.
-pub(crate) fn segment_range(offset: u64, len: usize, size: usize) -> Option<Range<usize>> {
-    let start = usize::try_from(offset).ok()?;
-    let end = start.checked_add(len)?;
-    (end <= size).then_some(start..end)
-}
 
 /// A non-capturing host function pointer.
 ///
@@ -349,9 +339,7 @@ impl<'a> Caller<'a> {
     /// params; a mistyped throw surfaces to wasm as
     /// `WasmError::trap("host threw mistyped exception")`.
     ///
-    /// The interpreter can catch host throws with `try_table`. The JIT
-    /// currently propagates host throws to the embedder even when the caller
-    /// has a matching handler; catching them across a call is not implemented.
+    /// The guest can catch it with a `try_table` around the call.
     #[inline]
     pub fn throw(tag: TagIdentity, args: impl Into<collections::Vec<crate::Value>>) -> WasmError {
         WasmError {
@@ -589,22 +577,27 @@ impl MemInst {
     }
 }
 
+/// A vector fills two words, any other value the first one.
+const GLOBAL_WORDS: usize = if cfg!(sf_has_simd) { 2 } else { 1 };
+
 #[derive(Debug)]
 pub(crate) struct GlobalCell {
-    raw: UnsafeCell<u64>,
+    raw: UnsafeCell<[u64; GLOBAL_WORDS]>,
 }
 
 impl GlobalCell {
     #[inline]
     fn new(raw: u64) -> Self {
+        let mut words = [0; GLOBAL_WORDS];
+        words[0] = raw;
         Self {
-            raw: UnsafeCell::new(raw),
+            raw: UnsafeCell::new(words),
         }
     }
 
     #[inline]
     pub(crate) fn raw_ptr(&self) -> *mut u64 {
-        self.raw.get()
+        self.raw.get().cast()
     }
 }
 

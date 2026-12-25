@@ -21,6 +21,7 @@ fn prepare_accepts_v128_locals() {
         results: 0,
         local_count: 1,
         max_stack_height: 0,
+        has_vectors: true,
         ops: collections::Vec::new(),
         local_types: collections::vec![ValueType::V128],
         result_types: collections::Vec::new(),
@@ -47,6 +48,7 @@ fn prepare_accepts_v128_primitives() {
         results: 1,
         local_count: 0,
         max_stack_height: 1,
+        has_vectors: true,
         ops: collections::vec![
             SemanticOp {
                 kind: SemanticOpKind::Primitive(PrimitiveOpKind::V128Const { value: [0; 16] }),

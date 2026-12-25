@@ -86,8 +86,16 @@ impl<'a> Arm32Backend<'a> {
                 args,
                 results,
                 success,
+                on_throw,
             } => {
-                self.emit_call(target, *frame_delta, args, results, success)?;
+                self.emit_call(
+                    target,
+                    *frame_delta,
+                    args,
+                    results,
+                    success,
+                    on_throw.as_deref(),
+                )?;
             }
 
             MachineTerminator::TailCall { target, args } => {
@@ -106,19 +114,19 @@ impl<'a> Arm32Backend<'a> {
                     return Ok(());
                 }
 
-                // Clamp index to entries.len()-1
-                let index_hw = prepare_gp(&mut self.core.text, &self.gp_scratch, *index)?.detach();
+                // The smaller of the index and the last entry, in a scratch
+                // register: the edges may still carry the index itself.
+                let slot = self.gp_scratch.scoped_alloc().detach();
                 let max_idx = (entries.len() - 1) as u32;
                 {
-                    let clamp = self.gp_scratch.scoped_alloc();
-                    emit_load_u32_into(&mut self.core.text, *clamp, max_idx);
-                    self.core.text.emit_u32(enc::cmp_reg(*index_hw, *clamp));
-                    // If index > max, use max (conditional move)
+                    let index_hw = prepare_gp(&mut self.core.text, &self.gp_scratch, *index)?;
+                    emit_load_u32_into(&mut self.core.text, *slot, max_idx);
+                    self.core.text.emit_u32(enc::cmp_reg(*index_hw, *slot));
                     super::inst::emit_mov_reg_cond_into(
                         &mut self.core.text,
-                        Cond::Hi,
+                        Cond::Ls,
+                        *slot,
                         *index_hw,
-                        *clamp,
                     );
                 }
 
@@ -136,13 +144,13 @@ impl<'a> Arm32Backend<'a> {
                 // when Rd=PC and shift != 0), so we use a compare-and-branch
                 // chain instead. O(N) vs A32's O(1), fine for wasm br_tables
                 // which are almost always small; the clamp above still bounds
-                // `index` to 0..=N-1 so the final branch can be unconditional.
+                // it to 0..=N-1 so the final branch can be unconditional.
                 #[cfg(not(sf_arm32_isa_thumb))]
                 {
                     self.core.text.emit_u32(enc::add_reg_lsl_imm(
                         Arm32Reg::R15,
                         Arm32Reg::R15,
-                        *index_hw,
+                        *slot,
                         2,
                     ));
                     self.core.text.emit_u32(enc::nop());
@@ -164,11 +172,11 @@ impl<'a> Arm32Backend<'a> {
                         } else {
                             let idx = i as u32;
                             if let Some((imm8, rot)) = enc::encode_arm_imm(idx) {
-                                self.core.text.emit_u32(enc::cmp_imm(*index_hw, imm8, rot));
+                                self.core.text.emit_u32(enc::cmp_imm(*slot, imm8, rot));
                             } else {
                                 let s = self.gp_scratch.scoped_alloc();
                                 super::inst::emit_load_u32_into(&mut self.core.text, *s, idx);
-                                self.core.text.emit_u32(enc::cmp_reg(*index_hw, *s));
+                                self.core.text.emit_u32(enc::cmp_reg(*slot, *s));
                             }
                             self.emit_branch(BranchFixupKind::BCond(Cond::Eq), label_id);
                         }

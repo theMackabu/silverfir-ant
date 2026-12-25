@@ -77,23 +77,6 @@ pub(crate) enum MachineInstKind {
         dst: MachineReg,
         bytes: [u8; 16],
     },
-    /// Convert one canonical raw v128 handle into a native vector register.
-    ///
-    /// The raw handle is the engine's canonical 8-byte frame/global/ABI form.
-    #[cfg(sf_has_simd)]
-    V128FromRaw {
-        owner: MachineRegOwner,
-        dst: MachineReg,
-        raw: MachineValue,
-    },
-    /// Convert one native vector register into the canonical raw v128 handle.
-    ///
-    /// The result is a GP-word handle suitable for frame/global/ABI storage.
-    #[cfg(sf_has_simd)]
-    V128ToRaw {
-        dst: MachineReg,
-        src: MachineValue,
-    },
     Load {
         /// Semantic owner for the value defined in `dst`.
         ///
@@ -394,6 +377,7 @@ pub(crate) enum MachineInstKind {
     /// SIMD memory load into a native vector register.
     #[cfg(sf_has_simd)]
     SimdLoad {
+        owner: MachineRegOwner,
         opcode: u32,
         dst: MachineReg,
         addr: MachineAddr,
@@ -690,8 +674,6 @@ impl MachineInstKind {
     pub(crate) const fn def_owner(&self) -> Option<MachineRegOwner> {
         match self {
             Self::Move { owner, .. } | Self::Load { owner, .. } => Some(*owner),
-            #[cfg(sf_has_simd)]
-            Self::V128FromRaw { owner, .. } => Some(*owner),
             Self::FloatConst { .. }
             | Self::IndexedLoad { .. }
             | Self::IntUnary { .. }
@@ -740,7 +722,6 @@ impl MachineInstKind {
             | Self::ArrayGet { .. } => Some(MachineRegOwner::LinearValue),
             #[cfg(sf_has_simd)]
             Self::V128Const { .. }
-            | Self::V128ToRaw { .. }
             | Self::SimdUnary { .. }
             | Self::SimdBinary { .. }
             | Self::SimdTernary { .. }
@@ -748,8 +729,9 @@ impl MachineInstKind {
             | Self::SimdExtractLane { .. }
             | Self::SimdReplaceLane { .. }
             | Self::SimdShuffle { .. }
-            | Self::SimdLoad { .. }
             | Self::SimdLoadLane { .. } => Some(MachineRegOwner::LinearValue),
+            #[cfg(sf_has_simd)]
+            Self::SimdLoad { owner, .. } => Some(*owner),
             Self::ArrayLen { .. } => Some(MachineRegOwner::LinearValue),
             Self::Store { .. }
             | Self::IndexedStore { .. }
@@ -828,8 +810,6 @@ impl MachineInstKind {
             | Self::ReinterpretI64PairToF64 { dst, .. } => f(*dst),
             #[cfg(sf_has_simd)]
             Self::V128Const { dst, .. }
-            | Self::V128FromRaw { dst, .. }
-            | Self::V128ToRaw { dst, .. }
             | Self::SimdUnary { dst, .. }
             | Self::SimdBinary { dst, .. }
             | Self::SimdTernary { dst, .. }

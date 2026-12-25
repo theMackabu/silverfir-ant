@@ -129,9 +129,7 @@ impl RefValue {
         if self.is_null() {
             return usize::MAX;
         }
-        if self.is_pooled() {
-            self.0 & Self::host_payload_mask()
-        } else if self.is_special() {
+        if self.is_pooled() || self.is_special() {
             self.0 & Self::host_payload_mask()
         } else {
             self.0 & Self::payload_mask()

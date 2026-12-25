@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::{
+    abi::FP_MERGE_SOURCE,
     backend::{FpLiteralFixup, X86_64Backend},
     enc::{self, Cc},
     fusion::map_int_cond,
@@ -33,8 +34,6 @@ impl<'a> X86_64Backend<'a> {
                 ..
             }
             | MachineInstKind::V128Const { .. }
-            | MachineInstKind::V128FromRaw { .. }
-            | MachineInstKind::V128ToRaw { .. }
             | MachineInstKind::SimdUnary { .. }
             | MachineInstKind::SimdBinary { .. }
             | MachineInstKind::SimdTernary { .. }
@@ -904,7 +903,7 @@ impl<'a> X86_64Backend<'a> {
                 let scratch0 = self.gp_scratch.scoped_alloc().detach();
                 let scratch1 = self.gp_scratch.scoped_alloc().detach();
                 let idx = match extend {
-                    MachineIndexExtend::None => index_x86,
+                    MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index_x86,
                     MachineIndexExtend::ZeroExtend32 => {
                         let idx = if base_x86 == *scratch0 {
                             *scratch1
@@ -960,7 +959,7 @@ impl<'a> X86_64Backend<'a> {
                 let base = self.map_gp_reg(*base)?;
                 let index = self.map_gp_reg(*index)?;
                 let index = match extend {
-                    MachineIndexExtend::None => index,
+                    MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index,
                     MachineIndexExtend::ZeroExtend32 => {
                         enc::mov_rr_32(&mut self.core.text, *scratch, index);
                         *scratch
@@ -1510,7 +1509,7 @@ impl<'a> X86_64Backend<'a> {
             }
             3 | 5 | 9 => {
                 let scale2 = (constant - 1).trailing_zeros() as u8;
-                enc::lea_self_scaled(&mut self.core.text, w64, dst, src, scale2);
+                enc::lea_scaled_sum(&mut self.core.text, w64, dst, src, src, scale2);
             }
             c => {
                 // `mul_immediate` admits a 64-bit non-power-of-two only when
@@ -1696,6 +1695,15 @@ impl<'a> X86_64Backend<'a> {
         // backend registers, so claim ownership explicitly before touching them.
         let rax = self.gp_scratch.claim_rax().detach();
         let rdx = self.gp_scratch.claim_rdx().detach();
+
+        if let (MachineValue::Reg(lhs), MachineValue::Imm64(divisor)) = (lhs, rhs) {
+            if !self.core.is_fp_reg(lhs) && lhs != MACHINE_MEM0_SIZE_REG {
+                let lhs = self.map_gp_reg(lhs)?;
+                if self.try_lower_div_rem_const(width, op, dst, lhs, divisor)? {
+                    return Ok(());
+                }
+            }
+        }
 
         let lhs_gp = self.materialize_value(*rax, lhs)?;
         if lhs_gp != *rax {
@@ -2016,7 +2024,7 @@ impl<'a> X86_64Backend<'a> {
         Ok(())
     }
 
-    // ── Shifted-register binary (decomposed to shift + op) ──────────────────
+    // ── Shifted-register binary (scaled LEA, or shift + op) ──────────────────
 
     fn lower_int_binary_shifted(
         &mut self,
@@ -2028,11 +2036,16 @@ impl<'a> X86_64Backend<'a> {
         shift: MachineShiftOp,
         amount: u8,
     ) -> Result<(), WasmError> {
-        // Decompose: dst = lhs OP (rhs SHIFT amount)
-        // Step 1: shift rhs into scratch
         let dst = self.map_gp_reg(dst)?;
         let lhs = self.map_gp_reg(lhs)?;
         let rhs = self.map_gp_reg(rhs)?;
+        if op == MachineIntBinaryOp::Add && shift == MachineShiftOp::Lsl && amount <= 3 {
+            let w64 = width == MachineIntWidth::I64;
+            enc::lea_scaled_sum(&mut self.core.text, w64, dst, lhs, rhs, amount);
+            return Ok(());
+        }
+        // Decompose: dst = lhs OP (rhs SHIFT amount)
+        // Step 1: shift rhs into scratch
         let scratch = self.gp_scratch.scoped_alloc().detach();
         if *scratch != rhs {
             self.emit_gp_move_width(width, *scratch, rhs);
@@ -2473,7 +2486,7 @@ impl<'a> X86_64Backend<'a> {
                 // CVTSI2SS xmm, r32
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F32, *fp1 as u8)?;
-                enc::cvtsi2ss_r32(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F32, false, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
             }
             MachineConvertOp::F32ConvertI32U => {
@@ -2481,13 +2494,13 @@ impl<'a> X86_64Backend<'a> {
                 enc::mov_rr_32(&mut self.core.text, *gp0, src_gp);
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F32, *fp1 as u8)?;
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, *gp0);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
             }
             MachineConvertOp::F32ConvertI64S => {
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F32, *fp1 as u8)?;
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
             }
             MachineConvertOp::F32ConvertI64U => {
@@ -2500,7 +2513,7 @@ impl<'a> X86_64Backend<'a> {
                 let large = self.core.new_label();
                 self.emit_jcc(Cc::S, large); // JS = sign flag set = bit 63 is 1
                                              // Small path: fits in i64
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, src_gp);
                 let done = self.core.new_label();
                 self.emit_jmp(done);
                 // Large path: bit 63 set
@@ -2510,7 +2523,7 @@ impl<'a> X86_64Backend<'a> {
                 enc::shr_imm_64(&mut self.core.text, *gp0, 1); // src >> 1
                 enc::and_ri_32(&mut self.core.text, *gp1, 1); // src & 1 (preserve LSB)
                 enc::or_rr_64(&mut self.core.text, *gp0, *gp1); // (src >> 1) | (src & 1)
-                enc::cvtsi2ss_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F32, true, dst_fp, *gp0);
                 enc::addss(&mut self.core.text, dst_fp, dst_fp); // double it
                 self.core.bind_label(done);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F32, dst_fp)?;
@@ -2518,20 +2531,20 @@ impl<'a> X86_64Backend<'a> {
             MachineConvertOp::F64ConvertI32S => {
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F64, *fp1 as u8)?;
-                enc::cvtsi2sd_r32(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F64, false, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
             }
             MachineConvertOp::F64ConvertI32U => {
                 enc::mov_rr_32(&mut self.core.text, *gp0, src_gp);
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F64, *fp1 as u8)?;
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, *gp0);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
             }
             MachineConvertOp::F64ConvertI64S => {
                 let dst_fp =
                     self.prepare_int_to_float_dst(dst, MachineFloatWidth::F64, *fp1 as u8)?;
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, src_gp);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
             }
             MachineConvertOp::F64ConvertI64U => {
@@ -2540,7 +2553,7 @@ impl<'a> X86_64Backend<'a> {
                 enc::test_rr_64(&mut self.core.text, src_gp, src_gp);
                 let large = self.core.new_label();
                 self.emit_jcc(Cc::S, large);
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, src_gp);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, src_gp);
                 let done = self.core.new_label();
                 self.emit_jmp(done);
                 self.core.bind_label(large);
@@ -2549,7 +2562,7 @@ impl<'a> X86_64Backend<'a> {
                 enc::shr_imm_64(&mut self.core.text, *gp0, 1);
                 enc::and_ri_32(&mut self.core.text, *gp1, 1);
                 enc::or_rr_64(&mut self.core.text, *gp0, *gp1);
-                enc::cvtsi2sd_r64(&mut self.core.text, dst_fp, *gp0);
+                self.emit_int_to_float(MachineFloatWidth::F64, true, dst_fp, *gp0);
                 enc::addsd(&mut self.core.text, dst_fp, dst_fp);
                 self.core.bind_label(done);
                 self.store_fp_result_if_gp(dst, MachineFloatWidth::F64, dst_fp)?;
@@ -2915,7 +2928,9 @@ impl<'a> X86_64Backend<'a> {
                 // inline minsd/addsd which both clobber dst) doesn't
                 // destroy the rhs value before we use it.
                 let actual_rhs = if result_fp == rhs_fp as u8 && result_fp != lhs_fp as u8 {
-                    let scratch = *fp1 as u8;
+                    // Keep a possibly slow operand out of `FP_MERGE_SOURCE`
+                    // unless lhs already occupies the other scratch.
+                    let scratch = if lhs_fp == *fp0 { *fp1 } else { *fp0 } as u8;
                     match width {
                         MachineFloatWidth::F32 => {
                             enc::movaps_rr(&mut self.core.text, scratch, rhs_fp as u8)
@@ -3111,6 +3126,22 @@ impl<'a> X86_64Backend<'a> {
         Ok(dst_fp)
     }
 
+    /// Convert the signed integer in `src`, 64-bit if `wide`, into `dst`.
+    fn emit_int_to_float(&mut self, width: MachineFloatWidth, wide: bool, dst: u8, src: X86Reg) {
+        let double = width == MachineFloatWidth::F64;
+        let text = &mut self.core.text;
+        if super::cpu::has_avx() && !super::cpu::clear_int_to_float_dst() {
+            enc::vex_cvtsi2f(text, double, wide, dst, FP_MERGE_SOURCE as u8, src);
+            return;
+        }
+        match (double, wide) {
+            (false, false) => enc::cvtsi2ss_r32(text, dst, src),
+            (false, true) => enc::cvtsi2ss_r64(text, dst, src),
+            (true, false) => enc::cvtsi2sd_r32(text, dst, src),
+            (true, true) => enc::cvtsi2sd_r64(text, dst, src),
+        }
+    }
+
     /// If dst is a GP register, move float result from XMM to GP.
     fn store_fp_result_if_gp(
         &mut self,
@@ -3131,27 +3162,17 @@ impl<'a> X86_64Backend<'a> {
     /// Save caller-clobbered GP dynamic registers to the system stack before a
     /// C helper call.
     pub(super) fn save_caller_clobbered_gp_dynamic(&mut self) {
-        // Push the caller-clobbered dynamic GP subset. `RAX` and `RDX` are
-        // backend-owned on x86_64, not dynamic.
-        enc::push(&mut self.core.text, X86Reg::RSI);
-        enc::push(&mut self.core.text, X86Reg::RDI);
-        enc::push(&mut self.core.text, X86Reg::R8);
-        enc::push(&mut self.core.text, X86Reg::R9);
-        enc::push(&mut self.core.text, X86Reg::R10);
-        enc::push(&mut self.core.text, X86Reg::R11);
-        enc::push(&mut self.core.text, X86Reg::RCX);
+        for &reg in super::abi::CALLER_CLOBBERED_GP_DYNAMIC {
+            enc::push(&mut self.core.text, reg);
+        }
     }
 
     /// Restore caller-clobbered GP dynamic registers from the system stack
     /// after a C helper call.
     pub(super) fn restore_caller_clobbered_gp_dynamic(&mut self) {
-        enc::pop(&mut self.core.text, X86Reg::RCX);
-        enc::pop(&mut self.core.text, X86Reg::R11);
-        enc::pop(&mut self.core.text, X86Reg::R10);
-        enc::pop(&mut self.core.text, X86Reg::R9);
-        enc::pop(&mut self.core.text, X86Reg::R8);
-        enc::pop(&mut self.core.text, X86Reg::RDI);
-        enc::pop(&mut self.core.text, X86Reg::RSI);
+        for &reg in super::abi::CALLER_CLOBBERED_GP_DYNAMIC.iter().rev() {
+            enc::pop(&mut self.core.text, reg);
+        }
     }
 
     /// Indexed load through one [base + index + disp] instruction. A
@@ -3172,7 +3193,7 @@ impl<'a> X86_64Backend<'a> {
         let base_x86 = self.map_gp_reg(base)?;
         let index_x86 = self.map_gp_reg(index)?;
         match index_extend {
-            MachineIndexExtend::None => {
+            MachineIndexExtend::None | MachineIndexExtend::ProvenClean => {
                 self.lower_load_from_idx(dst, base_x86, index_x86, offset, width, extension)
             }
             MachineIndexExtend::ZeroExtend32 => {
@@ -3206,7 +3227,7 @@ impl<'a> X86_64Backend<'a> {
         // Freed on drop at end of function, like scratch0/scratch1.
         let mut extra_scratch = None;
         let (idx, materialize_scratch) = match index_extend {
-            MachineIndexExtend::None => {
+            MachineIndexExtend::None | MachineIndexExtend::ProvenClean => {
                 // The index register carries the address as-is; either
                 // scratch may materialize the source, away from the base.
                 let materialize = if base_x86 == *scratch0 {

@@ -5,7 +5,6 @@
 //! policy-focused helper modules.
 
 use crate::{
-    collections,
     error::WasmError,
     vm::{
         jit::backend::BackendConfig,
@@ -32,27 +31,27 @@ use super::{
 
 /// Planner facade used by `rewrite/`.
 #[derive(Clone, Debug)]
-pub(crate) struct JointPlanner {
+pub(crate) struct JointPlanner<'a> {
     plan: FunctionPlan,
-    /// Module-fact copy: which function indices are local JIT bodies. A direct
+    /// Module fact: which function indices are local JIT bodies. A direct
     /// call to one is survivable — preserved-class nominated residents ride it
     /// out in their callee-saved registers.
-    is_local_func: collections::Vec<bool>,
+    is_local_func: &'a [bool],
 }
 
-impl JointPlanner {
+impl<'a> JointPlanner<'a> {
     pub(crate) fn build(
         semantic: &SemanticProgram,
         cfg: &SemanticCfg,
         frame: FrameLayoutPlan,
         config: BackendConfig,
-        is_local_func: &[bool],
+        is_local_func: &'a [bool],
     ) -> Result<Self, WasmError> {
         let plan = build::build_plan(semantic, cfg, frame, config, is_local_func)?;
         validate::validate_plan(cfg, &plan)?;
         Ok(Self {
             plan,
-            is_local_func: is_local_func.iter().copied().collect(),
+            is_local_func,
         })
     }
 

@@ -1,3 +1,5 @@
+#[cfg(any(debug_assertions, test))]
+use crate::collections;
 use crate::error::WasmError;
 use crate::vm::jit::backend::BackendConfig;
 
@@ -5,11 +7,11 @@ use crate::vm::jit::backend::BackendConfig;
 use super::machine_ir::is_fp_reg;
 #[cfg(any(debug_assertions, test))]
 use super::machine_ir::{
-    is_dynamic_reg, is_gp_reg, MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBlock,
-    MachineCallArgs, MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineCompareKind,
-    MachineConstId, MachineEdge, MachineFloatWidth, MachineFuncId, MachineInst, MachineReg,
-    MachineRegOwner, MachineResultDst, MachineResultSrc, MachineReturnValue, MachineSign,
-    MachineTrapKind, MachineValue, MACHINE_FP_REG,
+    is_dynamic_reg, is_gp_reg, is_preserved_dynamic_reg, MachineAddr, MachineArgSrc,
+    MachineArgSrcPair, MachineBlock, MachineCallArgs, MachineCallLaneArg, MachineCallResults,
+    MachineCallTarget, MachineCompareKind, MachineConstId, MachineEdge, MachineFloatWidth,
+    MachineFuncId, MachineInst, MachineReg, MachineRegOwner, MachineResultDst, MachineResultSrc,
+    MachineReturnValue, MachineSign, MachineTrapKind, MachineValue, MACHINE_FP_REG,
 };
 use super::machine_ir::{
     MachineBlockId, MachineBlockParam, MachineBranchCond, MachineConvertOp, MachineInstKind,
@@ -94,13 +96,83 @@ impl MachineProgram {
             self.validate_term(&block.terminator, index, config)?;
         }
 
-        Ok(())
+        self.validate_call_success_edges(config)
     }
 
     #[cfg(not(any(debug_assertions, test)))]
     #[inline]
     pub(crate) fn validate(&self, _config: BackendConfig) -> Result<(), WasmError> {
         Ok(())
+    }
+
+    /// Backends emit no moves on a call's success edge, so every argument must
+    /// already be in the register of its parameter, and that register must
+    /// survive the call: it holds a result or the callee preserves it. The
+    /// continuation reads nothing else, since that would be left over from the
+    /// callee or the host.
+    /// Peephole passes rewrite edges, so this is also checked after them.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn validate_call_success_edges(
+        &self,
+        config: BackendConfig,
+    ) -> Result<(), WasmError> {
+        for block in &self.blocks {
+            let MachineTerminator::Call {
+                results, success, ..
+            } = &block.terminator
+            else {
+                continue;
+            };
+            let continuation = &self.blocks[success.target.as_usize()];
+            let params = &continuation.params;
+            let in_place = params.len() == success.args.len()
+                && params.iter().zip(&success.args).all(|(param, arg)| {
+                    matches!(arg, MachineValue::Reg(reg) | MachineValue::ReservedReg(reg)
+                        if *reg == param.reg)
+                });
+            if !in_place {
+                return Err(WasmError::internal(
+                    "machine call success edge needs a register move",
+                ));
+            }
+            let survive = params.iter().all(|param| {
+                helpers::call_results_define_reg(results, param.reg)
+                    || is_preserved_dynamic_reg(param.reg, config)
+            });
+            if !survive {
+                return Err(WasmError::internal(
+                    "machine call success edge reads a register the call clobbers",
+                ));
+            }
+            if Self::reads_undeclared_reg(continuation, config) {
+                return Err(WasmError::internal(
+                    "machine call continuation reads a register it does not declare",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `block` reads a dynamic register that is not one of its
+    /// parameters before writing it.
+    #[cfg(any(debug_assertions, test))]
+    fn reads_undeclared_reg(block: &MachineBlock, config: BackendConfig) -> bool {
+        let mut known = collections::vec![false; config.total_reg_count() as usize];
+        for param in &block.params {
+            known[param.reg.0 as usize] = true;
+        }
+        let mut undeclared = false;
+        for inst in &block.ops {
+            helpers::visit_inst_source_regs(&inst.kind, |reg| {
+                undeclared |= is_dynamic_reg(reg, config) && !known[reg.0 as usize];
+            });
+            inst.kind
+                .for_each_defined_reg(|reg| known[reg.0 as usize] = true);
+        }
+        helpers::visit_terminator_source_regs(&block.terminator, |reg| {
+            undeclared |= is_dynamic_reg(reg, config) && !known[reg.0 as usize];
+        });
+        undeclared
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -152,18 +224,6 @@ impl MachineProgram {
             MachineInstKind::V128Const { dst, .. } => {
                 self.validate_reg(*dst, config)?;
                 self.validate_reg_storage_type(*dst, MachineStorageType::V128, config)?;
-            }
-            #[cfg(sf_has_simd)]
-            MachineInstKind::V128FromRaw { dst, raw, .. } => {
-                self.validate_reg(*dst, config)?;
-                self.validate_reg_storage_type(*dst, MachineStorageType::V128, config)?;
-                self.validate_typed_value(*raw, MachineStorageType::GpWord, config)?;
-            }
-            #[cfg(sf_has_simd)]
-            MachineInstKind::V128ToRaw { dst, src } => {
-                self.validate_reg(*dst, config)?;
-                self.validate_reg_storage_type(*dst, MachineStorageType::GpWord, config)?;
-                self.validate_typed_value(*src, MachineStorageType::V128, config)?;
             }
             MachineInstKind::Load { ty, dst, addr, .. } => {
                 self.validate_reg(*dst, config)?;
@@ -854,12 +914,22 @@ impl MachineProgram {
                 args,
                 results,
                 success,
+                on_throw,
                 ..
             } => {
                 self.validate_call_target(target, config)?;
                 self.validate_call_args(args, config)?;
                 self.validate_call_results(results, config)?;
-                self.validate_edge(success, source_block, config)
+                self.validate_edge(success, source_block, config)?;
+                let Some(edge) = on_throw else {
+                    return Ok(());
+                };
+                if !edge.args.is_empty() {
+                    return Err(WasmError::internal(
+                        "machine exception edge passes values in registers",
+                    ));
+                }
+                self.validate_edge(edge, source_block, config)
             }
             MachineTerminator::TailCall { target, args } => {
                 self.validate_call_target(target, config)?;
@@ -1071,22 +1141,6 @@ impl MachineProgram {
                     ));
                 }
                 Ok(())
-            }
-            MachineValue::Imm64(_) => Ok(()),
-        }
-    }
-
-    #[cfg(all(any(debug_assertions, test), sf_has_simd))]
-    fn validate_typed_value(
-        &self,
-        value: MachineValue,
-        ty: MachineStorageType,
-        config: BackendConfig,
-    ) -> ValidateResult {
-        match value {
-            MachineValue::Reg(reg) | MachineValue::ReservedReg(reg) => {
-                self.validate_reg(reg, config)?;
-                self.validate_reg_storage_type(reg, ty, config)
             }
             MachineValue::Imm64(_) => Ok(()),
         }
@@ -1338,7 +1392,20 @@ impl MachineModule {
                 } => {
                     self.validate_func_id(func, block_idx, callee)?;
                 }
-                _ => {}
+                MachineTerminator::Call {
+                    target: MachineCallTarget::Indirect { .. },
+                    ..
+                }
+                | MachineTerminator::TailCall {
+                    target: MachineCallTarget::Indirect { .. },
+                    ..
+                }
+                | MachineTerminator::Jump(_)
+                | MachineTerminator::Branch { .. }
+                | MachineTerminator::JumpTable { .. }
+                | MachineTerminator::Return
+                | MachineTerminator::ReturnScalar { .. }
+                | MachineTerminator::Trap { .. } => {}
             }
         }
         Ok(())

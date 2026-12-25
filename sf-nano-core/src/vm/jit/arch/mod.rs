@@ -3,15 +3,14 @@ use tracked_alloc::rc::Rc;
 
 use crate::{
     error::WasmError,
-    module::{entities::FunctionSpec, type_defs::FunctionType},
+    module::entities::FunctionSpec,
     vm::{
         jit::backend::BackendConfig,
         jit::entities::ModuleInst,
         jit::machine::machine_ir::{MachineFuncId, MachineFunction},
         jit::runtime::{
-            code::{CodegenModuleView, CompiledNativeModule, NativeCode, NativeRootEntry},
+            code::{CodegenModuleView, CompiledNativeModule, NativeRootEntry},
             code_buf::CodeBuffer,
-            StoreAccess,
         },
     },
 };
@@ -380,45 +379,5 @@ pub(crate) fn dispatch_emit_nop_padding(buf: &mut CodeBuffer, bytes: usize) {
         <riscv64::backend::Riscv64Backend as common::backend::ArchBackend>::emit_nop_padding(
             buf, bytes,
         )
-    }
-}
-
-/// Dispatch a JIT-compiled function through the arch-appropriate eval entry.
-///
-/// Single place in the crate that decides which backend's `eval` implementation
-/// runs. Callers (`runtime::native_eval`) pass the active backend enum and stay
-/// free of `sf_backend_*` cfgs.
-#[inline]
-pub(crate) fn dispatch_eval(
-    access: &mut StoreAccess<'_>,
-    local_index: u32,
-    func_type: &FunctionType,
-    code: &NativeCode,
-    io: common::eval::EvalIo<'_>,
-) -> Result<(), WasmError> {
-    let backend_name = active_native_backend_name();
-    #[cfg(sf_backend_arm64)]
-    {
-        common::eval::eval(access, local_index, func_type, code, io, backend_name)
-    }
-    #[cfg(sf_backend_armv7a)]
-    {
-        common::eval::eval(access, local_index, func_type, code, io, backend_name)
-    }
-    #[cfg(sf_backend_thumbm)]
-    {
-        common::eval::eval(access, local_index, func_type, code, io, backend_name)
-    }
-    #[cfg(sf_backend_x64)]
-    {
-        common::eval::eval(access, local_index, func_type, code, io, backend_name)
-    }
-    #[cfg(sf_backend_riscv32)]
-    {
-        common::eval::eval(access, local_index, func_type, code, io, backend_name)
-    }
-    #[cfg(sf_backend_riscv64)]
-    {
-        common::eval::eval(access, local_index, func_type, code, io, backend_name)
     }
 }

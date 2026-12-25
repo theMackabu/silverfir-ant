@@ -218,16 +218,6 @@ fn exceptions_are_caught_next_to_the_limit() {
                     let result = instance.invoke("run", &[Value::I32(depth)]);
                     result.ok().map(|values| values[0] == Value::I32(depth + 1))
                 };
-                // The JIT does not catch what a called function throws. At any
-                // depth, that must end in an error.
-                if tier.as_str() == "jit" {
-                    for depth in (0..20).map(|n| 1 << n) {
-                        for depth in depth..depth + 20 {
-                            assert_eq!(run(depth), None, "{kib} {depth}");
-                        }
-                    }
-                    continue;
-                }
                 let (mut fits, mut overflows) = (1, 1 << 20);
                 while overflows - fits > 1 {
                     let middle = (fits + overflows) / 2;

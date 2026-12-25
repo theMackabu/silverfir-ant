@@ -98,9 +98,10 @@ pub(super) fn prefer_bextr() -> bool {
     tuning() & PREFER_BEXTR != 0
 }
 
-/// Intel needs the dependency break before legacy CVTSI2SS/SD. On AMD the
-/// extra XORPS instead costs throughput; retain the original conversion.
-/// Scalar upper lanes are unobservable, so both forms have the same semantics.
+/// Clear the destination before the SSE CVTSI2SS/SD, which otherwise waits
+/// for its previous value. Measured as a large gain on Intel. On AMD the extra
+/// instruction cost throughput, so there the VEX form breaks the dependency
+/// instead when AVX is available. Upper lanes are unobservable either way.
 pub(super) fn clear_int_to_float_dst() -> bool {
     tuning() & CLEAR_INT_TO_FLOAT_DST != 0
 }

@@ -52,8 +52,8 @@ use crate::{
 };
 
 /// Runtime escape state for a single wasm invocation. Thrown wasm exceptions
-/// are carried separately from host-level `WasmError` traps so future
-/// catch-dispatcher blocks can discriminate at the call boundary.
+/// are carried separately from host-level `WasmError` traps, which no
+/// handler catches.
 #[derive(Debug, Default)]
 pub(crate) enum PendingEscape {
     #[default]
@@ -65,17 +65,19 @@ pub(crate) enum PendingEscape {
 
 impl PendingEscape {
     #[inline]
-    pub(crate) fn into_error(self, world: usize) -> Option<WasmError> {
-        match self {
-            Self::None => None,
-            Self::Throw { exn, tag } => Some(WasmError {
-                repr: crate::error::ErrorRepr::Exception {
-                    exn: crate::RefValue::from_vm(exn, world),
-                    tag,
-                    module_tag_name: None,
-                },
-            }),
-        }
+    pub(crate) fn into_error(self, store: &JitInstance) -> Option<WasmError> {
+        let Self::Throw { exn, tag } = self else {
+            return None;
+        };
+        store.keep_exn(exn);
+        let world = store.instance_backref().self_id().world();
+        Some(WasmError {
+            repr: crate::error::ErrorRepr::Exception {
+                exn: crate::RefValue::from_vm(exn, world),
+                tag,
+                module_tag_name: None,
+            },
+        })
     }
 }
 
@@ -136,7 +138,7 @@ pub(crate) struct NativeContext {
     pub(crate) current_module: *const ModuleInst,
     pub(crate) error: Option<WasmError>,
     /// Pending wasm exception / trap in transit between runtime-call entry
-    /// and the catch-dispatcher block (or the function escape path).
+    /// and the handler that catches it (or the function escape path).
     pub(crate) pending_escape: PendingEscape,
     /// End of the guarded wasm-stack reservation. Only used by the
     /// guard-page signal handler to classify stack overflow faults.
@@ -156,6 +158,9 @@ pub(crate) struct NativeContext {
     synced_module_revision: Option<u64>,
     synced_epoch: Option<usize>,
     dispatch_gp_unit_bytes: u8,
+    /// For JIT code to read: whether the last runtime call that catches left
+    /// `pending_escape` set, or the number of the clause that has caught.
+    pub(crate) exception_answer: u32,
     stack: Option<NativeStack>,
     stack_top: *mut u64,
     /// Host stack with which guests may use all of the wasm stack, once known.
@@ -854,6 +859,7 @@ impl NativeContextBox {
                 synced_module_revision: None,
                 synced_epoch: None,
                 dispatch_gp_unit_bytes: core::mem::size_of::<usize>() as u8,
+                exception_answer: 0,
                 stack: None,
                 stack_top: core::ptr::null_mut(),
                 ample_host_stack: usize::MAX,
@@ -1056,8 +1062,6 @@ mod tests {
             instance_backref,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         ))
     }
 
@@ -1112,7 +1116,7 @@ mod tests {
         });
         let mut store = test_store(module);
         for func_idx in 0..store.module().functions.len() {
-            let _ = store.register_local_function(func_idx);
+            store.register_local_function(func_idx);
         }
         let n_globals = store.module().globals.len();
         let ctx = NativeContext::new(
@@ -1157,7 +1161,7 @@ mod tests {
 
         let mut live_store = store_with_registry(module, &registry);
         for func_idx in 0..live_store.module().functions.len() {
-            let _ = live_store.register_local_function(func_idx);
+            live_store.register_local_function(func_idx);
         }
         let local_zero_encoded = FUNCADDR_TOP
             - live_store
@@ -1182,7 +1186,7 @@ mod tests {
             func_type,
             callback: crate::vm::entities::HostCallback::new(host_noop),
         });
-        let _ = live_store.register_local_function(late_host_index);
+        live_store.register_local_function(late_host_index);
         let late_host_encoded = FUNCADDR_TOP
             - live_store
                 .funcaddr_for_local_index(late_host_index)
@@ -1241,7 +1245,7 @@ mod tests {
         });
         let mut store = test_store(module);
         for func_idx in 0..store.module().functions.len() {
-            let _ = store.register_local_function(func_idx);
+            store.register_local_function(func_idx);
         }
         let n_globals = store.module().globals.len();
         let ctx = NativeContext::new(

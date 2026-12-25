@@ -16,8 +16,8 @@ use crate::{
         jit::middle::{
             budget::gp_value_budget_units,
             cell::CellId,
-            cfg::{CfgTerminator, SemanticCfg},
-            joint_plan::facts::BlockCellSummary,
+            cfg::{block_returns, block_traps, CfgBlock, SemanticCfg},
+            joint_plan::facts::{BlockCellSummary, RowSpan},
         },
         jit::wasm::semantic_ir::{SemanticOpKind, SemanticProgram},
     },
@@ -50,12 +50,33 @@ impl BankEnvelope<'_> {
             .unwrap_or(0)
     }
 
-    fn peak_blocks(&self, node: &RegionNode, peak: usize) -> collections::Vec<usize> {
+    /// What holding `units` more units of `slot` costs in the region's blocks
+    /// that cannot host `need` resident units: the slot's own benefit there,
+    /// plus a spill and a reload around each of them.
+    fn tight_block_cost(
+        &self,
+        node: &RegionNode,
+        slot: usize,
+        units: usize,
+        need: usize,
+        block_local_summaries: &[BlockCellSummary],
+        block_weights: &[f64],
+        params: &Algorithm4Params,
+    ) -> f64 {
+        let crossings = 2.0 * units as f64 * params.edge_cost_scale;
         node.owned_blocks
             .iter()
-            .copied()
-            .filter(|&b| self.peaks[b] == peak)
-            .collect()
+            .filter(|&&block| self.peaks[block] + need > self.budget)
+            .map(|&block| {
+                let accesses: f64 = block_local_summaries[block]
+                    .slot_scores
+                    .iter()
+                    .filter(|score| score.slot.0 as usize == slot)
+                    .map(|score| f64::from(score.access_count))
+                    .sum();
+                block_weights[block] * (accesses + crossings)
+            })
+            .sum()
     }
 
     /// The first region the capacity raise considers. Loop regions start
@@ -203,8 +224,6 @@ struct CellMeta {
 struct RegionNode {
     children: collections::Vec<usize>,
     depth: usize,
-    start_index: usize,
-    end_index: usize,
     owned_blocks: collections::Vec<usize>,
     entry_freq: f64,
     exit_freq: f64,
@@ -239,12 +258,6 @@ struct SlotDp {
     force_value: collections::Vec<[[f64; 2]; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StructuredFrame {
-    Loop(usize),
-    Other,
-}
-
 impl SlotDp {
     fn new(region_count: usize) -> Self {
         Self {
@@ -261,7 +274,9 @@ impl SlotDp {
 /// The residency solver's output: per-block resident sets plus the
 /// function-scope preserved-class nomination the residency was priced with.
 pub(super) struct ResidencySolution {
-    pub block_residents: collections::Vec<collections::Vec<CellId>>,
+    /// Each block's resident row, as a span into `resident_arena`.
+    pub block_residents: collections::Vec<RowSpan>,
+    pub resident_arena: collections::Vec<CellId>,
     pub preferred_preserved: collections::Vec<bool>,
 }
 
@@ -280,7 +295,8 @@ pub(super) fn solve_public_cache_sets(
     let local_count = semantic.local_count as usize;
     if cfg.blocks.is_empty() || local_count == 0 {
         return ResidencySolution {
-            block_residents: collections::vec![collections::Vec::new(); cfg.blocks.len()],
+            block_residents: collections::vec![RowSpan::default(); cfg.blocks.len()],
+            resident_arena: collections::Vec::new(),
             preferred_preserved: collections::vec![false; local_count],
         };
     }
@@ -411,34 +427,42 @@ pub(super) fn solve_public_cache_sets(
             );
         }
     }
-    let mut block_residents: collections::Vec<collections::Vec<CellId>> = cfg
-        .blocks
+    let region_residents = selected
         .iter()
-        .enumerate()
-        .map(|(block_index, _)| {
-            let owner = regions.owner_by_block[block_index];
-            let mut slots = collections::Vec::new();
-            for (slot_index, is_selected) in selected[owner].iter().copied().enumerate() {
-                if is_selected {
-                    slots.push(CellId(slot_index as u16));
-                }
-            }
-            slots
+        .map(|cells| {
+            cells
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, is_selected)| is_selected.then_some(CellId(slot as u16)))
+                .collect::<collections::Vec<_>>()
         })
-        .collect();
-    for (envelope, raised) in envelopes.iter().zip(raised) {
-        if raised {
-            clamp_block_residents(
-                &mut block_residents,
-                &regions,
-                &benefit,
-                &cell_meta,
-                *envelope,
-            );
+        .collect::<collections::Vec<_>>();
+    let mut resident_arena = collections::Vec::new();
+    let mut block_residents = collections::Vec::with_capacity(cfg.blocks.len());
+    let mut row = collections::Vec::new();
+    for (block_index, &owner) in regions.owner_by_block.iter().enumerate() {
+        row.clear();
+        row.extend_from_slice(&region_residents[owner]);
+        for (envelope, raised) in envelopes.iter().zip(raised) {
+            if raised {
+                clamp_block_residents(
+                    &mut row,
+                    envelope.peaks[block_index],
+                    &benefit[owner],
+                    &cell_meta,
+                    *envelope,
+                );
+            }
         }
+        block_residents.push(RowSpan {
+            offset: resident_arena.len() as u32,
+            len: row.len() as u32,
+        });
+        resident_arena.extend_from_slice(&row);
     }
     ResidencySolution {
         block_residents,
+        resident_arena,
         preferred_preserved,
     }
 }
@@ -457,9 +481,10 @@ pub(super) fn solve_public_cache_sets(
 /// lowest-value residents ONLY in the specific blocks whose transient
 /// peak cannot host them — the rewrite layer's edge repair reconciles
 /// the per-block difference. An extra resident is only worth admitting
-/// when its benefit outside the peak blocks exceeds the per-execution
-/// spill/reload crossings around them; the greedy accepts extras
-/// individually on that account.
+/// when its benefit outside the blocks too tight to host it exceeds the
+/// per-execution spill/reload crossings around them; the greedy accepts
+/// extras individually on that account. Each further extra finds more blocks
+/// too tight, so a few deep blocks do not hold back a region of shallow ones.
 ///
 /// Both banks take the same account over their loop regions, and the FP
 /// bank also over the function root (see `first_raised_region`): c-ray's
@@ -480,19 +505,8 @@ fn raise_starved_capacities(
         let node = &regions.nodes[region_id];
         let peak = envelope.region_peak(node);
         let capacity = envelope.budget.saturating_sub(peak);
-        let peak_blocks = envelope.peak_blocks(node, peak);
-        if peak_blocks.is_empty() || peak_blocks.len() == node.owned_blocks.len() {
-            continue;
-        }
-        let second_peak = node
-            .owned_blocks
-            .iter()
-            .map(|&b| envelope.peaks[b])
-            .filter(|&p| p < peak)
-            .max()
-            .unwrap_or(0);
-        let new_capacity = envelope.budget.saturating_sub(second_peak);
-        if new_capacity <= capacity {
+        // Every block as deep as the worst one: any extra is tight everywhere.
+        if node.owned_blocks.iter().all(|&b| envelope.peaks[b] == peak) {
             continue;
         }
         let is_candidate = |slot: usize, value: f64| {
@@ -519,32 +533,29 @@ fn raise_starved_capacities(
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
         // Walk candidates in benefit order past the current capacity and
         // admit each extra only if it pays for its own crossings.
-        let crossing_weight: f64 = peak_blocks.iter().map(|&b| block_weights[b]).sum();
         let mut units_used = 0usize;
         let mut accepted_units = 0usize;
         for &(slot, value) in &ranked {
             let units = cell_meta[slot].units;
-            if units_used + units <= capacity {
-                units_used += units;
+            let need = units_used + units;
+            if need <= capacity {
+                units_used = need;
                 continue;
             }
-            if units_used + units > new_capacity {
+            if need > envelope.budget {
                 continue;
             }
-            let benefit_in_peaks: f64 = peak_blocks
-                .iter()
-                .map(|&b| {
-                    block_local_summaries[b]
-                        .slot_scores
-                        .iter()
-                        .filter(|score| score.slot.0 as usize == slot)
-                        .map(|score| block_weights[b] * f64::from(score.access_count))
-                        .sum::<f64>()
-                })
-                .sum();
-            let crossings = 2.0 * crossing_weight * units as f64 * params.edge_cost_scale;
-            if value - benefit_in_peaks > crossings {
-                units_used += units;
+            let cost = envelope.tight_block_cost(
+                node,
+                slot,
+                units,
+                need,
+                block_local_summaries,
+                block_weights,
+                params,
+            );
+            if value > cost {
+                units_used = need;
                 accepted_units += units;
             }
         }
@@ -558,12 +569,12 @@ fn raise_starved_capacities(
 
 /// Deselect raised extras that the solved plan cannot afford.
 ///
-/// The DP prices call taxes but not the peak-block crossings a raised
+/// The DP prices call taxes but not the tight-block crossings a raised
 /// capacity implies, so it can admit a different extra than the raise
 /// account evaluated. With the final selection known, the check is
 /// exact: in every region whose selected units of the bank overflow some
 /// owned block's envelope, the overflow set (lowest-benefit selected
-/// slots) must each pay for their peak-block crossings; those that
+/// slots) must each pay for their tight-block crossings; those that
 /// cannot are deselected region-wide (spectralnorm measured -3.2%
 /// without this).
 fn verify_raised_extras(
@@ -591,31 +602,26 @@ fn verify_raised_extras(
         if total_units <= room {
             continue;
         }
-        let peak_blocks = envelope.peak_blocks(node, peak);
-        let crossing_weight: f64 = peak_blocks.iter().map(|&b| block_weights[b]).sum();
         chosen.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal));
-        let mut overflow = total_units.saturating_sub(room);
+        let mut need = total_units;
         for &(slot, value) in &chosen {
-            if overflow == 0 {
+            if need <= room {
                 break;
             }
             let units = cell_meta[slot].units;
-            let benefit_in_peaks: f64 = peak_blocks
-                .iter()
-                .map(|&b| {
-                    block_local_summaries[b]
-                        .slot_scores
-                        .iter()
-                        .filter(|score| score.slot.0 as usize == slot)
-                        .map(|score| block_weights[b] * f64::from(score.access_count))
-                        .sum::<f64>()
-                })
-                .sum();
-            let crossings = 2.0 * crossing_weight * units as f64 * params.edge_cost_scale;
-            if value - benefit_in_peaks <= crossings {
+            let cost = envelope.tight_block_cost(
+                node,
+                slot,
+                units,
+                need,
+                block_local_summaries,
+                block_weights,
+                params,
+            );
+            if value <= cost {
                 selected[region_id][slot] = false;
             }
-            overflow = overflow.saturating_sub(units);
+            need = need.saturating_sub(units);
         }
     }
 }
@@ -625,37 +631,34 @@ fn verify_raised_extras(
 /// whose peak exceeds their region's assumption shed their lowest-benefit
 /// residents locally. Edge repair materializes the reload on re-entry.
 fn clamp_block_residents(
-    residents: &mut [collections::Vec<CellId>],
-    regions: &RegionTree,
-    benefit: &[collections::Vec<f64>],
+    slots: &mut collections::Vec<CellId>,
+    block_peak: usize,
+    region_benefit: &[f64],
     cell_meta: &[CellMeta],
     envelope: BankEnvelope<'_>,
 ) {
-    for (block_index, slots) in residents.iter_mut().enumerate() {
-        let region_id = regions.owner_by_block[block_index];
-        let allowed = envelope.budget.saturating_sub(envelope.peaks[block_index]);
-        let in_bank = |cell: &CellId| cell_meta[cell.0 as usize].bank == envelope.bank;
-        let mut units: usize = slots
+    let allowed = envelope.budget.saturating_sub(block_peak);
+    let in_bank = |cell: &CellId| cell_meta[cell.0 as usize].bank == envelope.bank;
+    let mut units: usize = slots
+        .iter()
+        .filter(|cell| in_bank(cell))
+        .map(|cell| cell_meta[cell.0 as usize].units)
+        .sum();
+    while units > allowed {
+        let Some((drop_index, _)) = slots
             .iter()
-            .filter(|cell| in_bank(cell))
-            .map(|cell| cell_meta[cell.0 as usize].units)
-            .sum();
-        while units > allowed {
-            let Some((drop_index, _)) = slots
-                .iter()
-                .enumerate()
-                .filter(|(_, cell)| in_bank(cell))
-                .min_by(|a, b| {
-                    let va = benefit[region_id][a.1 .0 as usize];
-                    let vb = benefit[region_id][b.1 .0 as usize];
-                    va.partial_cmp(&vb).unwrap_or(core::cmp::Ordering::Equal)
-                })
-            else {
-                break;
-            };
-            units -= cell_meta[slots[drop_index].0 as usize].units;
-            slots.remove(drop_index);
-        }
+            .enumerate()
+            .filter(|(_, cell)| in_bank(cell))
+            .min_by(|a, b| {
+                let va = region_benefit[a.1 .0 as usize];
+                let vb = region_benefit[b.1 .0 as usize];
+                va.partial_cmp(&vb).unwrap_or(core::cmp::Ordering::Equal)
+            })
+        else {
+            break;
+        };
+        units -= cell_meta[slots[drop_index].0 as usize].units;
+        slots.remove(drop_index);
     }
 }
 
@@ -936,14 +939,20 @@ fn build_region_tree(
     params: &Algorithm4Params,
 ) -> RegionTree {
     let mut nodes = collections::vec![RegionNode {
-        depth: 0,
-        start_index: 0,
-        end_index: semantic.ops.len(),
         entry_freq: 1.0,
         exit_freq: 1.0,
         ..RegionNode::default()
     }];
-    let mut stack = collections::Vec::<StructuredFrame>::new();
+    // The innermost open loop's region, and the region each open scope restores
+    // when it ends.
+    let mut current = 0usize;
+    let mut outer = collections::Vec::<usize>::new();
+
+    // Blocks are sorted by range, so one walk over the ops also reaches every
+    // block's anchor in order.
+    let mut owner_by_block = collections::Vec::with_capacity(cfg.blocks.len());
+    let mut blocks = cfg.blocks.iter();
+    let mut anchor = blocks.next().map(|block| region_anchor(semantic, block));
 
     let loops = (semantic.ops.iter())
         .filter(|op| matches!(op.kind, SemanticOpKind::Loop { .. }))
@@ -952,60 +961,56 @@ fn build_region_tree(
 
     for (index, op) in semantic.ops.iter().enumerate() {
         match op.kind {
-            SemanticOpKind::Loop { .. } if !split_loops => stack.push(StructuredFrame::Other),
+            SemanticOpKind::Loop { .. } if !split_loops => outer.push(current),
             SemanticOpKind::Loop { .. } => {
-                let parent = current_parent_region(&stack);
                 let region_id = nodes.len();
                 nodes.push(RegionNode {
-                    depth: nodes[parent].depth + 1,
-                    start_index: index,
-                    end_index: semantic.ops.len(),
+                    depth: nodes[current].depth + 1,
                     ..RegionNode::default()
                 });
-                nodes[parent].children.push(region_id);
-                stack.push(StructuredFrame::Loop(region_id));
+                nodes[current].children.push(region_id);
+                outer.push(current);
+                current = region_id;
             }
-            SemanticOpKind::Block { .. } | SemanticOpKind::If { .. } => {
-                stack.push(StructuredFrame::Other);
-            }
-            SemanticOpKind::End => {
-                if let Some(frame) = stack.pop() {
-                    if let StructuredFrame::Loop(region_id) = frame {
-                        nodes[region_id].end_index = index;
-                    }
-                }
-            }
-            SemanticOpKind::Else { .. } => {}
-            _ => {}
+            SemanticOpKind::Block { .. }
+            | SemanticOpKind::If { .. }
+            | SemanticOpKind::TryTable { .. } => outer.push(current),
+            SemanticOpKind::End => current = outer.pop().unwrap_or(current),
+            // These open and close no scope.
+            SemanticOpKind::Primitive(_)
+            | SemanticOpKind::LocalGet { .. }
+            | SemanticOpKind::LocalSet { .. }
+            | SemanticOpKind::LocalTee { .. }
+            | SemanticOpKind::Else { .. }
+            | SemanticOpKind::Br { .. }
+            | SemanticOpKind::BrIf { .. }
+            | SemanticOpKind::BrOnNull { .. }
+            | SemanticOpKind::BrOnNonNull { .. }
+            | SemanticOpKind::BrOnCast { .. }
+            | SemanticOpKind::BrOnCastFail { .. }
+            | SemanticOpKind::BrTable { .. }
+            | SemanticOpKind::CallDirect { .. }
+            | SemanticOpKind::CallIndirect { .. }
+            | SemanticOpKind::CallRef { .. }
+            | SemanticOpKind::ReturnCallDirect { .. }
+            | SemanticOpKind::ReturnCallIndirect { .. }
+            | SemanticOpKind::ReturnCallRef { .. }
+            | SemanticOpKind::ReturnVoid
+            | SemanticOpKind::ReturnOne
+            | SemanticOpKind::Return { .. }
+            | SemanticOpKind::Throw { .. }
+            | SemanticOpKind::ThrowRef
+            | SemanticOpKind::AllocExnRef { .. }
+            | SemanticOpKind::RaiseRef
+            | SemanticOpKind::OnThrow { .. }
+            | SemanticOpKind::StackInFrame { .. }
+            | SemanticOpKind::Catch { .. } => {}
         }
-    }
-
-    let mut owner_by_block = collections::vec![0usize; cfg.blocks.len()];
-    for (block_index, block) in cfg.blocks.iter().enumerate() {
-        let start_index = block
-            .range
-            .clone()
-            .find(|&semantic_index| {
-                !matches!(
-                    semantic.ops[semantic_index].kind,
-                    SemanticOpKind::Block { .. } | SemanticOpKind::Loop { .. }
-                )
-            })
-            .unwrap_or(block.range.start);
-        let mut owner = 0usize;
-        let mut best_depth = 0usize;
-        for region_id in 1..nodes.len() {
-            let region = &nodes[region_id];
-            if start_index >= region.start_index
-                && start_index < region.end_index
-                && region.depth >= best_depth
-            {
-                owner = region_id;
-                best_depth = region.depth;
-            }
+        if anchor == Some(index) {
+            nodes[current].owned_blocks.push(owner_by_block.len());
+            owner_by_block.push(current);
+            anchor = blocks.next().map(|block| region_anchor(semantic, block));
         }
-        owner_by_block[block_index] = owner;
-        nodes[owner].owned_blocks.push(block_index);
     }
 
     for region_id in 1..nodes.len() {
@@ -1021,15 +1026,21 @@ fn build_region_tree(
     }
 }
 
-fn current_parent_region(stack: &[StructuredFrame]) -> usize {
-    stack
-        .iter()
-        .rev()
-        .find_map(|frame| match *frame {
-            StructuredFrame::Loop(region_id) => Some(region_id),
-            StructuredFrame::Other => None,
+/// The op whose region owns `block`: the first one that does not open a scope,
+/// so a block that enters a loop belongs to that loop.
+fn region_anchor(semantic: &SemanticProgram, block: &CfgBlock) -> usize {
+    block
+        .range
+        .clone()
+        .find(|&semantic_index| {
+            !matches!(
+                semantic.ops[semantic_index].kind,
+                SemanticOpKind::Block { .. }
+                    | SemanticOpKind::Loop { .. }
+                    | SemanticOpKind::TryTable { .. }
+            )
         })
-        .unwrap_or(0)
+        .unwrap_or(block.range.start)
 }
 
 fn build_cell_meta(
@@ -1099,10 +1110,20 @@ fn compute_block_call_counts(
         // resident locals. Pricing these panic/bounds-check slow paths as if
         // every loop iteration crossed the call systematically evicts the hot
         // loop locals they guard.
-        if matches!(block.terminator, CfgTerminator::TrapUnreachable { .. }) {
+        if block_traps(semantic, block) {
             continue;
         }
-        for semantic_index in block.range.clone() {
+        // Likewise once a returning block has read its last local, as in
+        // `return error(x)`: no resident is needed after such a call.
+        let mut counted = block.range.clone();
+        if block_returns(semantic, block) {
+            let last_read = counted
+                .clone()
+                .rev()
+                .find(|&index| matches!(semantic.ops[index].kind, SemanticOpKind::LocalGet { .. }));
+            counted.end = last_read.unwrap_or(counted.start);
+        }
+        for semantic_index in counted {
             match semantic.ops[semantic_index].kind {
                 SemanticOpKind::CallDirect { callee, .. }
                     if is_local_func.get(callee as usize).copied().unwrap_or(false) =>
@@ -1114,7 +1135,38 @@ fn compute_block_call_counts(
                 | SemanticOpKind::CallRef { .. } => {
                     barrier[block_index] += 1;
                 }
-                _ => {}
+                // No resident is needed after a tail call, and the others
+                // call nothing.
+                SemanticOpKind::ReturnCallDirect { .. }
+                | SemanticOpKind::ReturnCallIndirect { .. }
+                | SemanticOpKind::ReturnCallRef { .. }
+                | SemanticOpKind::Primitive(_)
+                | SemanticOpKind::LocalGet { .. }
+                | SemanticOpKind::LocalSet { .. }
+                | SemanticOpKind::LocalTee { .. }
+                | SemanticOpKind::Block { .. }
+                | SemanticOpKind::Loop { .. }
+                | SemanticOpKind::If { .. }
+                | SemanticOpKind::Else { .. }
+                | SemanticOpKind::End
+                | SemanticOpKind::TryTable { .. }
+                | SemanticOpKind::Br { .. }
+                | SemanticOpKind::BrIf { .. }
+                | SemanticOpKind::BrOnNull { .. }
+                | SemanticOpKind::BrOnNonNull { .. }
+                | SemanticOpKind::BrOnCast { .. }
+                | SemanticOpKind::BrOnCastFail { .. }
+                | SemanticOpKind::BrTable { .. }
+                | SemanticOpKind::ReturnVoid
+                | SemanticOpKind::ReturnOne
+                | SemanticOpKind::Return { .. }
+                | SemanticOpKind::Throw { .. }
+                | SemanticOpKind::ThrowRef
+                | SemanticOpKind::AllocExnRef { .. }
+                | SemanticOpKind::RaiseRef
+                | SemanticOpKind::OnThrow { .. }
+                | SemanticOpKind::StackInFrame { .. }
+                | SemanticOpKind::Catch { .. } => {}
             }
         }
     }
@@ -1127,6 +1179,7 @@ fn compute_block_call_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::jit::middle::joint_plan::facts::CellScore;
 
     #[test]
     fn feasible_extraction_backtracks_the_best_capacity_choice() {
@@ -1196,6 +1249,68 @@ mod tests {
         assert!(
             selected.iter().all(|region| region[2] && !region[1]),
             "the one-slot plan should carry the higher-value local2, not reconstruct the weaker local1; selected={selected:?}"
+        );
+    }
+
+    #[test]
+    fn raise_looks_past_every_deep_block_that_pays() {
+        // Twenty shallow blocks, and one block at each of two deeper levels.
+        let mut peaks = collections::vec![1usize; 22];
+        peaks[20] = 5;
+        peaks[21] = 6;
+        let mut regions = RegionTree {
+            nodes: collections::vec![
+                RegionNode::default(),
+                RegionNode {
+                    owned_blocks: (0..22).collect(),
+                    gp_capacity: 2,
+                    ..RegionNode::default()
+                },
+            ],
+            owner_by_block: collections::vec![1; 22],
+        };
+        let meta = collections::vec![
+            CellMeta {
+                bank: Bank::Gp,
+                units: 1,
+                is_ref: false,
+            };
+            5
+        ];
+        // Four cells read in each shallow block, and one read only once.
+        let summary = |cells: core::ops::Range<u16>| BlockCellSummary {
+            slot_scores: cells
+                .map(|cell| CellScore {
+                    slot: CellId(cell),
+                    access_count: 1,
+                })
+                .collect(),
+        };
+        let mut summaries = collections::vec![summary(0..4); 20];
+        summaries[0] = summary(0..5);
+        summaries.resize(22, BlockCellSummary::default());
+        let benefit = collections::vec![
+            collections::vec![0.0; 5],
+            collections::vec![20.0, 20.0, 20.0, 20.0, 1.0],
+        ];
+        let envelope = BankEnvelope {
+            bank: Bank::Gp,
+            peaks: &peaks,
+            budget: 8,
+        };
+
+        assert!(raise_starved_capacities(
+            &mut regions,
+            &meta,
+            &benefit,
+            &summaries,
+            &[1.0; 22],
+            envelope,
+            &Algorithm4Params::default(),
+        ));
+        assert_eq!(
+            regions.nodes[1].gp_capacity, 4,
+            "both deep blocks are passed for cells that pay, not for the fifth"
         );
     }
 
@@ -1306,37 +1421,127 @@ mod tests {
     }
 
     #[test]
-    fn calls_on_statically_trapping_paths_do_not_tax_cache_residency() {
+    fn try_table_scope_does_not_end_the_loop_around_it() {
         use crate::vm::{
-            jit::middle::cfg::{CfgBlock, CfgBlockFlags, CfgBlockId},
-            jit::wasm::semantic_ir::SemanticOp,
+            jit::middle::cfg::build_semantic_cfg,
+            jit::wasm::{common::SemanticTarget, semantic_ir::SemanticOp},
         };
 
         let semantic = SemanticProgram {
-            ops: collections::vec![SemanticOp {
-                kind: SemanticOpKind::CallDirect {
-                    callee: 0,
+            local_count: 1,
+            local_types: collections::vec![ValueType::I32],
+            ops: [
+                SemanticOpKind::Loop {
                     params: 0,
                     results: 0,
                 },
-            }],
+                SemanticOpKind::TryTable {
+                    params: 0,
+                    results: 0,
+                    catches: collections::Vec::new(),
+                },
+                SemanticOpKind::End,
+                SemanticOpKind::LocalGet { idx: 0 },
+                SemanticOpKind::BrIf {
+                    stack_drop: 0,
+                    arity: 0,
+                    target: SemanticTarget::new(3),
+                },
+                SemanticOpKind::End,
+                SemanticOpKind::ReturnVoid,
+            ]
+            .into_iter()
+            .map(|kind| SemanticOp { kind })
+            .collect(),
+            ..SemanticProgram::default()
+        };
+        let cfg = build_semantic_cfg(&semantic);
+        let regions = build_region_tree(&semantic, &cfg, &Algorithm4Params::default());
+        let owner =
+            |op| regions.owner_by_block[cfg.block_for_semantic_index(op).unwrap().as_usize()];
+
+        assert_eq!(owner(3), 1, "after the try_table, still in the loop");
+        assert_eq!(owner(6), 0, "after the loop");
+    }
+
+    /// Survivable and barrier calls counted in one block holding `ops`, where
+    /// function 0 is local and function 1 is imported.
+    fn block_calls(ops: &[SemanticOpKind]) -> (u32, u32) {
+        use crate::vm::jit::{middle::cfg::CfgBlockId, wasm::semantic_ir::SemanticOp};
+
+        let semantic = SemanticProgram {
+            ops: ops
+                .iter()
+                .cloned()
+                .map(|kind| SemanticOp { kind })
+                .collect(),
             ..SemanticProgram::default()
         };
         let cfg = SemanticCfg {
             entry: CfgBlockId(0),
             blocks: collections::vec![CfgBlock {
                 id: CfgBlockId(0),
-                range: 0..1,
-                preds: collections::Vec::new(),
-                succs: collections::Vec::new(),
-                terminator: CfgTerminator::TrapUnreachable { op_index: 0 },
-                flags: CfgBlockFlags::default(),
+                range: 0..ops.len(),
             }],
         };
+        let counts = compute_block_call_counts(&semantic, &cfg, &[true, false]);
+        (counts.survivable[0], counts.barrier[0])
+    }
 
-        let counts = compute_block_call_counts(&semantic, &cfg, &[true]);
+    const fn call(callee: u32) -> SemanticOpKind {
+        SemanticOpKind::CallDirect {
+            callee,
+            params: 1,
+            results: 1,
+        }
+    }
 
-        assert_eq!(counts.survivable, collections::vec![0]);
-        assert_eq!(counts.barrier, collections::vec![0]);
+    const READ: SemanticOpKind = SemanticOpKind::LocalGet { idx: 0 };
+    const TAIL_CALL: SemanticOpKind = SemanticOpKind::ReturnCallDirect {
+        callee: 0,
+        params: 1,
+        results: 1,
+    };
+
+    #[test]
+    fn calls_on_statically_trapping_paths_do_not_tax_cache_residency() {
+        use crate::vm::jit::wasm::primitive_op::PrimitiveOpKind;
+
+        assert_eq!(
+            block_calls(&[call(0), PrimitiveOpKind::Unreachable.into()]),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn calls_after_the_last_local_read_of_a_returning_block_are_free() {
+        for exit in [
+            SemanticOpKind::ReturnVoid,
+            SemanticOpKind::ReturnOne,
+            SemanticOpKind::Return { arity: 2 },
+            TAIL_CALL,
+        ] {
+            assert_eq!(block_calls(&[READ, call(0), exit.clone()]), (0, 0));
+            assert_eq!(block_calls(&[READ, call(1), exit.clone()]), (0, 0));
+            assert_eq!(block_calls(&[call(0), call(1), exit.clone()]), (0, 0));
+            // A local read after the call still needs its resident.
+            assert_eq!(block_calls(&[call(0), READ, exit.clone()]), (1, 0));
+            // Only the calls after the last read are free.
+            assert_eq!(
+                block_calls(&[READ, call(0), call(1), READ, call(0), exit]),
+                (1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn calls_in_blocks_that_continue_are_counted() {
+        let branch = SemanticOpKind::Br {
+            stack_drop: 0,
+            arity: 0,
+            target: crate::vm::jit::wasm::common::SemanticTarget::new(0),
+        };
+        assert_eq!(block_calls(&[READ, call(0), branch]), (1, 0));
+        assert_eq!(block_calls(&[READ, call(0), call(1)]), (1, 1));
     }
 }

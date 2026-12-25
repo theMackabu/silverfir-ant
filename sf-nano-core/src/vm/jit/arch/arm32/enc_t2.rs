@@ -170,6 +170,9 @@ fn encode_thumb_modified_imm(value: u32) -> Option<u32> {
 /// as `imm3:imm2`, with `imm3` in halfword 1 bits [14:12] and `imm2` in
 /// bits [7:6]. `shift_type` occupies bits [5:4] (00=LSL, 01=LSR, 10=ASR,
 /// 11=ROR) — matching the `shift_type` the arm32 callers already pass.
+///
+/// A shift by 0 leaves the register as it is, whatever its type. Only LSL
+/// encodes that: for LSR and ASR a 0 stands for 32, and for ROR it means RRX.
 fn thumb32_dp_reg_shifted(
     opcode4: u16,
     s: bool,
@@ -187,7 +190,11 @@ fn thumb32_dp_reg_shifted(
     let s_bit: u16 = if s { 1 } else { 0 };
     let imm3 = ((shift_imm >> 2) & 0x7) as u16;
     let imm2 = (shift_imm & 0x3) as u16;
-    let ty = (shift_type & 0x3) as u16;
+    let ty = if shift_imm == 0 {
+        0
+    } else {
+        (shift_type & 0x3) as u16
+    };
     let h0 = 0xEA00u16 | (opcode4 << 5) | (s_bit << 4) | rn;
     let h1 = (imm3 << 12) | (rd << 8) | (imm2 << 6) | (ty << 4) | rm;
     thumb32(h0, h1)

@@ -8,15 +8,19 @@ use crate::{
         jit::arch::backend_config,
         jit::entities::FunctionInst,
         jit::instance::JitInstance,
+        jit::middle::frame::slots_of,
         jit::runtime::{
             self,
-            common::{internal_error, run_frame_call_with_status, trap_error, NativeCallStatus},
+            common::{
+                decode_metadata, internal_error, run_frame_call_with_status, trap_error,
+                NativeCallStatus,
+            },
             context::{NativeContext, PendingEscape},
+            frame_values::FrameValues,
+            preserved::{raise_exception_ref, take_exception},
             StoreAccess,
         },
-        jit::value_encoding::{
-            localize, try_machine_raw_to_value_in_store, value_to_machine_raw_in_store,
-        },
+        jit::value_encoding::localize,
         link::{value_matches_type, RefTypeOwner},
         tag::TagIdentity,
         value::{machine_raw_to_ref, RefValue, Value},
@@ -28,6 +32,7 @@ use crate::vm::entities::Caller;
 
 use super::abi::{
     RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCallTargetKind, RuntimeCallTypeCheckKind,
+    RuntimeCatchClause,
 };
 
 /// Uniform entrypoint used by MachineIR runtime calls.
@@ -49,7 +54,9 @@ unsafe extern "C" fn runtime_call_entry(
     frame: *mut u64,
     metadata: *const u8,
 ) -> u32 {
-    run_frame_call_with_status(ctx, frame, metadata, invoke_runtime_call)
+    run_frame_call_with_status(ctx, frame, metadata, |ctx, frame, meta| {
+        invoke_runtime_call(ctx, frame, meta, metadata)
+    })
 }
 
 #[inline]
@@ -91,14 +98,18 @@ fn region_slot(
         .ok_or_else(|| internal_error("runtime-call frame slot overflow"))
 }
 
+/// # Safety
+///
+/// `region` must lie in the live frame at `frame` and have the slots of every
+/// value then read or written.
 #[inline]
-unsafe fn region_read(
-    frame: *mut u64,
-    region: RuntimeCallFrameRegion,
-    index: u16,
-    label: &'static str,
-) -> Result<u64, WasmError> {
-    Ok(unsafe { frame_read(frame, region_slot(region, index, label)?) })
+unsafe fn region_values(frame: *mut u64, region: RuntimeCallFrameRegion) -> FrameValues {
+    unsafe {
+        FrameValues::new(
+            frame.add(usize::from(region.base_slot)),
+            active_gp_unit_bytes(),
+        )
+    }
 }
 
 #[inline]
@@ -115,13 +126,30 @@ unsafe fn region_write(
     Ok(())
 }
 
+/// `metadata` is where `meta` has been read from.
 fn invoke_runtime_call(
     ctx: *mut NativeContext,
     frame: *mut u64,
     meta: &RuntimeCallMeta,
+    metadata: *const u8,
 ) -> Result<NativeCallStatus, WasmError> {
     let frame_end = frame.wrapping_add(meta.frame_slots as usize);
-    match meta.target_kind()? {
+    let status = match meta.target_kind()? {
+        RuntimeCallTargetKind::RaiseException => {
+            let raw = unsafe { frame_read(frame, meta.func_idx_source as u16) };
+            raise_exception_ref(
+                unsafe { &mut *ctx },
+                machine_raw_to_ref(raw, active_gp_unit_bytes()),
+            )?;
+            NativeCallStatus::Thrown
+        }
+        RuntimeCallTargetKind::TakeException => {
+            let first = metadata.wrapping_add(size_of::<RuntimeCallMeta>());
+            return take_exception(unsafe { &mut *ctx }, frame, meta, |index| {
+                let clause = first.wrapping_add(index * size_of::<RuntimeCatchClause>());
+                unsafe { decode_metadata(clause) }.copied()
+            });
+        }
         RuntimeCallTargetKind::Immediate => call_runtime_by_local_index(
             ctx,
             frame,
@@ -129,7 +157,7 @@ fn invoke_runtime_call(
             meta.func_idx_source,
             meta.args,
             meta.results,
-        ),
+        )?,
         RuntimeCallTargetKind::FrameSlot => {
             let func_idx_slot = u16::try_from(meta.func_idx_source)
                 .map_err(|_| internal_error("runtime-call func_idx source slot exceeds u16"))?;
@@ -145,9 +173,16 @@ fn invoke_runtime_call(
                 meta.type_check_kind()?,
                 meta.args,
                 meta.results,
-            )
+            )?
         }
+    };
+    if meta.catches == 0 {
+        return Ok(status);
     }
+    unsafe {
+        (*ctx).exception_answer = u32::from(status == NativeCallStatus::Thrown);
+    }
+    Ok(NativeCallStatus::Ok)
 }
 
 fn call_runtime_by_local_index(
@@ -204,13 +239,13 @@ fn call_host_slots(
 
     require_region_slots(
         args_region,
-        func_type.params().len() as u16,
-        "runtime-call args span does not match function arity",
+        slots_of(func_type.params()),
+        "runtime-call args span does not match function type",
     )?;
     require_region_slots(
         results_region,
-        func_type.results().len() as u16,
-        "runtime-call result span does not match function arity",
+        slots_of(func_type.results()),
+        "runtime-call result span does not match function type",
     )?;
 
     let args = unsafe {
@@ -226,6 +261,9 @@ fn call_host_slots(
     ctx.resume_from_call(stack_top);
     match outcome {
         Ok(()) => {}
+        Err(WasmError {
+            repr: crate::error::ErrorRepr::Exception { exn, tag, .. },
+        }) => return pass_on_exception(ctx, exn, tag).map(Some),
         Err(WasmError {
             repr:
                 crate::error::ErrorRepr::HostThrow { .. }
@@ -412,13 +450,13 @@ fn invoke_runtime_target(
 
     require_region_slots(
         args_region,
-        func_type.params().len() as u16,
-        "runtime-call args span does not match function arity",
+        slots_of(func_type.params()),
+        "runtime-call args span does not match function type",
     )?;
     require_region_slots(
         results_region,
-        func_type.results().len() as u16,
-        "runtime-call result span does not match function arity",
+        slots_of(func_type.results()),
+        "runtime-call result span does not match function type",
     )?;
 
     let mut args = crate::value::ValueBuffer::new(func_type.params().len(), Value::default());
@@ -426,17 +464,10 @@ fn invoke_runtime_target(
         let frame_owner = unsafe { &*ctx }
             .store()
             .ok_or_else(|| internal_error("runtime-call context is missing frame owner"))?;
-        let gp_unit_bytes = active_gp_unit_bytes();
-        for (index, (slot, ty)) in args.iter_mut().zip(func_type.params()).enumerate() {
-            let raw = unsafe {
-                region_read(
-                    frame,
-                    args_region,
-                    index as u16,
-                    "runtime-call arg slot is out of bounds",
-                )?
-            };
-            *slot = try_machine_raw_to_value_in_store(raw, *ty, gp_unit_bytes, frame_owner)?;
+        // Safety: the region lies in the caller's frame and fits the types.
+        let mut values = unsafe { region_values(frame, args_region) };
+        for (slot, ty) in args.iter_mut().zip(func_type.params()) {
+            *slot = values.read(*ty, frame_owner)?;
         }
     }
     let mut ret_vals = crate::value::ValueBuffer::new(func_type.results().len(), Value::default());
@@ -460,6 +491,9 @@ fn invoke_runtime_target(
             ctx.pending_escape = PendingEscape::Throw { exn: handle, tag };
             return Ok(NativeCallStatus::Thrown);
         }
+        Err(WasmError {
+            repr: crate::error::ErrorRepr::Exception { exn, tag, .. },
+        }) => return pass_on_exception(ctx, exn, tag),
         Err(other) => return Err(other),
     };
 
@@ -469,21 +503,34 @@ fn invoke_runtime_target(
         let frame_owner = ctx
             .store_mut()
             .ok_or_else(|| internal_error("runtime-call context is missing frame owner"))?;
-        for (index, value) in ret_vals.iter().copied().enumerate() {
-            let raw = value_to_machine_raw_in_store(value, active_gp_unit_bytes(), frame_owner);
-            unsafe {
-                region_write(
-                    frame,
-                    results_region,
-                    index as u16,
-                    raw,
-                    "runtime-call result slot is out of bounds",
-                )?;
-            }
+        // Safety: as for the arguments.
+        let mut values = unsafe { region_values(frame, results_region) };
+        for (value, ty) in ret_vals.iter().zip(func_type.results()) {
+            values.write(*value, *ty, frame_owner);
         }
     }
 
     Ok(NativeCallStatus::Ok)
+}
+
+/// Another instance, or a nested call the host made, let an exception out. It
+/// keeps its identity on the way through.
+fn pass_on_exception(
+    ctx: &mut NativeContext,
+    exn: crate::RefValue,
+    tag: TagIdentity,
+) -> Result<NativeCallStatus, WasmError> {
+    let store = ctx
+        .store()
+        .ok_or_else(|| internal_error("runtime-call context is missing store"))?;
+    if exn.world != store.instance_backref().self_id().world() {
+        return Err(trap_error("exception belongs to a different runtime world"));
+    }
+    if store.exn_tag(exn.raw) != Some(tag) {
+        return Err(trap_error("invalid exception reference"));
+    }
+    ctx.pending_escape = PendingEscape::Throw { exn: exn.raw, tag };
+    Ok(NativeCallStatus::Thrown)
 }
 
 /// Validate a host-throw payload against the tag signature. A mismatch means
@@ -540,8 +587,6 @@ mod tests {
             instance,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         ));
         registry.instance_table().occupy_jit(id, store).unwrap();
         let token = registry.instance_table().checkout(id).unwrap();
@@ -614,6 +659,7 @@ mod tests {
                 slots: 1,
             },
             frame_slots: 3,
+            catches: 0,
         };
         let mut frame = [7, 5, 99];
 
@@ -681,6 +727,7 @@ mod tests {
                 slots: 1,
             },
             frame_slots: 3,
+            catches: 0,
         };
         let mut frame = [7, 5, 0];
 

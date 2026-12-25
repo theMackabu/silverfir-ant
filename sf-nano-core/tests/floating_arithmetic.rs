@@ -117,6 +117,133 @@ fn scalar_arithmetic_preserves_live_operands_and_ieee_results() {
     }
 }
 
+/// Nested expressions keep their exact value whatever order their terms are
+/// computed in, a local written midway is read at the right time, and an
+/// out-of-bounds load still traps.
+#[test]
+fn nested_expressions_keep_their_value_and_side_effects() {
+    let wasm = wat::parse_str(
+        r#"(module
+            (memory (export "m") 1)
+            (func (export "nested") (param $a f64) (param $b f64) (param $c f64) (param $d f64)
+                (result f64)
+                (f64.add (f64.mul (local.get $a) (local.get $a))
+                    (f64.add (f64.mul (local.get $b) (local.get $c))
+                        (f64.sub (f64.mul (local.get $c) (local.get $d))
+                            (f64.add (local.get $a)
+                                (f64.mul (local.get $d)
+                                    (f64.sub (local.get $a) (local.get $b))))))))
+            (func (export "written") (param $a f64) (param $b f64) (result f64)
+                (f64.add (local.get $a)
+                    (f64.mul (local.tee $a (local.get $b))
+                        (f64.add (local.get $a) (local.get $b)))))
+            (func (export "loaded") (param $a f64) (param $p i32) (result f64)
+                (f64.add (local.get $a)
+                    (f64.mul (f64.load (local.get $p)) (local.get $a)))))"#,
+    )
+    .unwrap();
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+    let values = [0.1, -0.0, 1e300, -3.7, f64::MIN_POSITIVE, 1e16];
+    for a in values {
+        for b in values {
+            for (c, d) in [(0.3, 7.0), (1e16, -1.0), (-0.0, 0.0)] {
+                let args = [a, b, c, d].map(Value::F64);
+                let expected = a * a + (b * c + (c * d - (a + d * (a - b))));
+                assert_eq!(
+                    instance.invoke("nested", &args).unwrap(),
+                    [Value::F64(expected)]
+                );
+            }
+            assert_eq!(
+                instance
+                    .invoke("written", &[Value::F64(a), Value::F64(b)])
+                    .unwrap(),
+                [Value::F64(a + b * (b + b))]
+            );
+        }
+        assert_eq!(
+            instance
+                .invoke("loaded", &[Value::F64(a), Value::I32(8)])
+                .unwrap(),
+            [Value::F64(a + 0.0 * a)]
+        );
+    }
+    assert!(instance
+        .invoke("loaded", &[Value::F64(1.0), Value::I32(-8)])
+        .is_err());
+}
+
+/// Every integer-to-float conversion rounds as Rust's does, whatever the
+/// result register held before. The unsigned 64-bit ones halve large inputs.
+#[test]
+fn integer_conversions_round_correctly_over_a_stale_register() {
+    let mut module = String::from("(module");
+    for float in ["f32", "f64"] {
+        for int in ["i32", "i64"] {
+            for sign in ["s", "u"] {
+                module.push_str(&format!(
+                    r#"(func (export "{float}_{int}_{sign}") (param $x {int}) (param $y {float})
+                        (result {float} {float})
+                        ({float}.div (local.get $y) (local.get $y))
+                        ({float}.convert_{int}_{sign} (local.get $x)))"#
+                ));
+            }
+        }
+    }
+    module.push(')');
+    let wasm = wat::parse_str(module).unwrap();
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+    let mut call = |name: &str, x: Value| {
+        let stale = if name.starts_with("f32") {
+            Value::F32(3.0)
+        } else {
+            Value::F64(3.0)
+        };
+        instance.invoke(name, &[x, stale]).unwrap()[1].clone()
+    };
+    let mut inputs = vec![0u64, 1, 0x0100_0001, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    for shift in [24, 53, 63] {
+        let edge = 1u64 << shift;
+        inputs.extend([
+            edge - 1,
+            edge,
+            edge + 1,
+            edge | edge >> 24,
+            edge | edge >> 53,
+        ]);
+    }
+    // Halfway cases of the halving path, where a lost low bit rounds wrongly.
+    inputs.extend([0x8000_0080_0000_0001, 0x8000_0000_0000_0401, u64::MAX]);
+    for bits in inputs {
+        let (x32, x64) = (Value::I32(bits as i32), Value::I64(bits as i64));
+        assert_eq!(
+            call("f32_i32_s", x32.clone()),
+            Value::F32(bits as i32 as f32)
+        );
+        assert_eq!(
+            call("f32_i32_u", x32.clone()),
+            Value::F32(bits as u32 as f32)
+        );
+        assert_eq!(
+            call("f64_i32_s", x32.clone()),
+            Value::F64(bits as i32 as f64)
+        );
+        assert_eq!(call("f64_i32_u", x32), Value::F64(bits as u32 as f64));
+        assert_eq!(
+            call("f32_i64_s", x64.clone()),
+            Value::F32(bits as i64 as f32)
+        );
+        assert_eq!(call("f32_i64_u", x64.clone()), Value::F32(bits as f32));
+        assert_eq!(
+            call("f64_i64_s", x64.clone()),
+            Value::F64(bits as i64 as f64)
+        );
+        assert_eq!(call("f64_i64_u", x64), Value::F64(bits as f64));
+    }
+}
+
 /// The sign operand may share a register with the result or with the magnitude.
 #[test]
 fn copysign_keeps_the_sign_of_a_computed_operand() {

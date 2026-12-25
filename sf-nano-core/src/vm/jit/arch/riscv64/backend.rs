@@ -29,8 +29,8 @@ use crate::{
             MACHINE_FP_REG, MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
         },
         jit::runtime::{
-            code::NativeRootEntry, code_buf::CodeBuffer, context::ctx_offset,
-            runtime_call::call_runtime_entry_ptr, trap::raise_trap,
+            code::NativeRootEntry, code_buf::CodeBuffer, common::NativeCallStatus,
+            context::ctx_offset, runtime_call::call_runtime_entry_ptr, trap::raise_trap,
         },
     },
 };
@@ -304,6 +304,16 @@ impl<'a> ArchBackend<'a> for Riscv64Backend<'a> {
 
     fn lower_trap(&mut self, kind: MachineTrapKind) {
         self.lower_trap_dispatch(kind);
+    }
+
+    fn lower_catch_stub(&mut self, handler: usize) {
+        {
+            let thrown = self.gp_scratch.scoped_alloc().detach();
+            self.emit_addi(*thrown, abi::zero_reg(), NativeCallStatus::Thrown as i32);
+            self.emit_branch_to(enc::Cond::Eq, abi::C_RET0, *thrown, handler);
+        }
+        let body_local_error_label = self.core.body_local_error_label;
+        self.emit_jal(abi::zero_reg(), body_local_error_label);
     }
 
     fn lower_unconditional_branch(&mut self, label: usize) {
@@ -1906,7 +1916,8 @@ impl<'a> Riscv64Backend<'a> {
         let index = self.map_gp_reg(index)?;
         let addr = self.gp_scratch.scoped_alloc().detach();
         match index_extend {
-            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None => {
+            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None
+            | crate::vm::jit::machine::machine_ir::MachineIndexExtend::ProvenClean => {
                 self.emit_mv(*addr, index)
             }
             crate::vm::jit::machine::machine_ir::MachineIndexExtend::ZeroExtend32 => {
@@ -1959,7 +1970,8 @@ impl<'a> Riscv64Backend<'a> {
         let index = self.map_gp_reg(index)?;
         let addr = self.gp_scratch.scoped_alloc().detach();
         match index_extend {
-            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None => {
+            crate::vm::jit::machine::machine_ir::MachineIndexExtend::None
+            | crate::vm::jit::machine::machine_ir::MachineIndexExtend::ProvenClean => {
                 self.emit_mv(*addr, index)
             }
             crate::vm::jit::machine::machine_ir::MachineIndexExtend::ZeroExtend32 => {
@@ -3538,7 +3550,16 @@ impl<'a> Riscv64Backend<'a> {
                 args,
                 results,
                 success,
-            } => self.lower_call(target, *frame_delta, args, results, success, fallthrough),
+                on_throw,
+            } => self.lower_call(
+                target,
+                *frame_delta,
+                args,
+                results,
+                success,
+                on_throw.as_deref(),
+                fallthrough,
+            ),
             MachineTerminator::TailCall { target, args } => self.lower_tail_call(target, args),
         }
     }
@@ -3616,10 +3637,11 @@ impl<'a> Riscv64Backend<'a> {
         args: &MachineCallArgs,
         results: &MachineCallResults,
         success: &crate::vm::jit::machine::machine_ir::MachineEdge,
+        on_throw: Option<&crate::vm::jit::machine::machine_ir::MachineEdge>,
         fallthrough: Option<MachineBlockId>,
     ) -> Result<(), WasmError> {
         let fp = abi::map_fixed_reg(MACHINE_FP_REG);
-        let body_local_error_label = self.core.body_local_error_label;
+        let failed_label = self.core.failed_call_label(on_throw);
         let continuation_label = self.core.block_label(success.target)?;
         let continuation_is_fallthrough = fallthrough == Some(success.target);
 
@@ -3657,12 +3679,7 @@ impl<'a> Riscv64Backend<'a> {
             }
         }
 
-        self.emit_branch_to(
-            enc::Cond::Ne,
-            abi::C_RET0,
-            abi::zero_reg(),
-            body_local_error_label,
-        );
+        self.emit_branch_to(enc::Cond::Ne, abi::C_RET0, abi::zero_reg(), failed_label);
         if !continuation_is_fallthrough {
             self.emit_jal(abi::zero_reg(), continuation_label);
         }
@@ -3674,8 +3691,6 @@ impl<'a> Riscv64Backend<'a> {
         target: &MachineCallTarget,
         args: &MachineCallArgs,
     ) -> Result<(), WasmError> {
-        let fp = abi::map_fixed_reg(MACHINE_FP_REG);
-
         emit_call_arg_lanes::<Self>(self, args)?;
 
         match target {
@@ -3684,7 +3699,6 @@ impl<'a> Riscv64Backend<'a> {
                     .gp_scratch
                     .scoped_alloc_excluding(abi::link_reg())
                     .detach();
-                let _ = fp;
                 self.emit_ld(abi::link_reg(), abi::stack_reg(), BODY_LINK_RA_OFFSET);
                 self.emit_restore_host_platform_regs(0);
                 self.emit_addi(abi::stack_reg(), abi::stack_reg(), BODY_LINK_FRAME_SIZE);
@@ -3697,7 +3711,6 @@ impl<'a> Riscv64Backend<'a> {
                     .scoped_alloc_excluding(abi::link_reg())
                     .detach();
                 self.emit_mv(*target, callee_entry);
-                let _ = fp;
                 self.emit_ld(abi::link_reg(), abi::stack_reg(), BODY_LINK_RA_OFFSET);
                 self.emit_restore_host_platform_regs(0);
                 self.emit_addi(abi::stack_reg(), abi::stack_reg(), BODY_LINK_FRAME_SIZE);

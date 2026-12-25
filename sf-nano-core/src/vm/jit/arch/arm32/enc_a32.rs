@@ -140,6 +140,9 @@ fn dp_reg_shift(
 }
 
 /// Data-processing with immediate shift: <op> Rd, Rn, Rm, <shift> #imm5
+///
+/// A shift by 0 leaves `Rm` as it is, whatever its type. Only LSL encodes that:
+/// for LSR and ASR a 0 stands for 32, and for ROR it means RRX.
 fn dp_imm_shift(
     cond: Cond,
     opcode: u32,
@@ -150,6 +153,8 @@ fn dp_imm_shift(
     shift_type: u32,
     shift_imm: u32,
 ) -> u32 {
+    debug_assert!(shift_imm < 32, "shift amount out of range");
+    let shift_type = if shift_imm == 0 { 0b00 } else { shift_type };
     cond_bits(cond)
         | (opcode << 21)
         | if s { 1 << 20 } else { 0 }

@@ -17,7 +17,7 @@ use crate::{
             budget::gp_value_budget_units,
             cell::{CellId, CellSet},
             discipline::{self, BankBudget, DisciplineDriver, Window},
-            frame::{FrameLayoutPlan, FrameSlot},
+            frame::{value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
             joint_plan::TransientContract,
             ssa_ir::ir::{SsaInst, SsaOperand, SsaValue},
         },
@@ -73,19 +73,20 @@ struct EmitDriver<'a> {
 
 impl DisciplineDriver for EmitDriver<'_> {
     fn on_spill(&mut self, base_slot: FrameSlot, count: usize) {
-        let spilled = self.live.drain(..count).collect::<collections::Vec<_>>();
-        for (offset, src) in spilled.into_iter().enumerate() {
-            self.ops
-                .push(SsaInst::spill(base_slot.advance(offset as u16), src));
+        let mut slot = base_slot;
+        for src in self.live.drain(..count) {
+            self.ops.push(SsaInst::spill(slot, src));
+            slot = slot.advance(value_slots(self.values.value_type(src)));
         }
     }
 
     fn on_fill(&mut self, base_slot: FrameSlot, types: &[ValueType]) {
         let mut reloaded = collections::Vec::with_capacity(types.len());
-        for (offset, ty) in types.iter().copied().enumerate() {
+        let mut slot = base_slot;
+        for ty in types.iter().copied() {
             let dst = self.values.fresh_typed(ty);
-            self.ops
-                .push(SsaInst::fill(base_slot.advance(offset as u16), dst));
+            self.ops.push(SsaInst::fill(slot, dst));
+            slot = slot.advance(value_slots(ty));
             reloaded.push(dst);
         }
         let mut new_live = reloaded;
@@ -143,40 +144,48 @@ pub(super) struct BlockState {
 }
 
 impl BlockState {
-    pub(super) fn from_entry(
-        entry: TransientContract<'_>,
-        full_stack_types: &[ValueType],
-        params: &[SsaValue],
+    pub(super) fn new(
         gp_unit_bytes: u8,
         gp_live_budget: u8,
         gp_scratch_reserve: u8,
         fp_live_budget: u8,
-    ) -> Result<Self, WasmError> {
-        debug_assert!(
-            full_stack_types.len() >= entry.stack_height as usize,
-            "from_entry: stack_types.len()={} < stack_height={}",
-            full_stack_types.len(),
-            entry.stack_height,
-        );
-        let window = Window::new(
-            entry.stack_height,
-            entry.spill_depth,
-            full_stack_types.to_vec().into(),
-            entry.live_types.to_vec().into(),
-            collections::vec![None; params.len()],
-        );
-        let state = Self {
+    ) -> Self {
+        Self {
             gp_unit_bytes,
             gp_live_budget,
             gp_scratch_reserve,
             fp_live_budget,
-            window,
-            live: params.to_vec().into(),
+            window: Window::default(),
+            live: collections::Vec::new(),
             ops: collections::Vec::new(),
             extra_args: collections::Vec::new(),
-        };
-        state.ensure_live_fit("block entry")?;
-        Ok(state)
+        }
+    }
+
+    /// Start a block at its planned entry, keeping the storage of earlier ones.
+    pub(super) fn open_block(
+        &mut self,
+        entry: TransientContract<'_>,
+        full_stack_types: &[ValueType],
+        params: &[SsaValue],
+    ) -> Result<(), WasmError> {
+        debug_assert!(
+            full_stack_types.len() >= entry.stack_height as usize,
+            "open_block: stack_types.len()={} < stack_height={}",
+            full_stack_types.len(),
+            entry.stack_height,
+        );
+        self.window.reset_without_aliases(
+            entry.stack_height,
+            entry.spill_depth,
+            full_stack_types,
+            entry.live_types,
+        );
+        self.live.clear();
+        self.live.extend_from_slice(params);
+        self.ops.clear();
+        self.extra_args.clear();
+        self.ensure_live_fit("block entry")
     }
 
     pub(super) fn height(&self) -> u16 {
@@ -273,21 +282,23 @@ impl BlockState {
         result: SsaValue,
         result_type: ValueType,
     ) -> Result<(), WasmError> {
-        self.push_result_with_alias(result, result_type, None)
+        self.push_unchecked(result, result_type, None);
+        self.ensure_live_fit("value push")
     }
 
-    pub(super) fn push_result_with_alias(
+    /// Push a result whose caller checks the live window together with the
+    /// resident cache, which is stricter than [`Self::push_result`]'s check.
+    pub(super) fn push_unchecked(
         &mut self,
         result: SsaValue,
         result_type: ValueType,
         result_alias: Option<CellId>,
-    ) -> Result<(), WasmError> {
+    ) {
         self.live.push(result);
         self.window.push_core(
             core::slice::from_ref(&result_type),
             core::slice::from_ref(&result_alias),
         );
-        self.ensure_live_fit("value push")
     }
 
     pub(super) fn value_at_stack_index(&self, stack_index: u16) -> Option<SsaValue> {
@@ -301,16 +312,46 @@ impl BlockState {
             .ok_or_else(|| WasmError::internal("carried value has no type"))
     }
 
+    /// Where the operand at `first + index` lands when the operands from
+    /// `first` on move down to `start`, as a taken branch moves its payload.
+    pub(super) fn moved_slot(
+        &self,
+        frame: FrameLayoutPlan,
+        first: u16,
+        index: u16,
+        start: FrameSlot,
+    ) -> FrameSlot {
+        let from = self.operand_slot(frame, first);
+        start.advance(self.operand_slot(frame, first + index).0 - from.0)
+    }
+
+    /// The frame slot of the operand at `stack_index`, or of the next one to be
+    /// pushed if that is the height.
+    pub(super) fn operand_slot(&self, frame: FrameLayoutPlan, stack_index: u16) -> FrameSlot {
+        self.window.operand_slot(frame, stack_index)
+    }
+
+    /// The slots of the `count` operands from `stack_index` on.
+    pub(super) fn operand_span(
+        &self,
+        frame: FrameLayoutPlan,
+        stack_index: u16,
+        count: u16,
+    ) -> FrameSpan {
+        let start = self.operand_slot(frame, stack_index);
+        let end = self.operand_slot(frame, stack_index.saturating_add(count));
+        FrameSpan::new(start, end.0 - start.0)
+    }
+
     pub(super) fn type_at_stack_index(&self, stack_index: u16) -> Option<ValueType> {
         self.window.type_at_stack_index(stack_index)
     }
 
-    pub(super) fn live_aliases(&self) -> &[Option<CellId>] {
-        self.window.live_aliases()
-    }
-
-    pub(super) fn live_types(&self) -> &[ValueType] {
-        self.window.live_types()
+    /// Budget units of the live values that hold their own register instead of
+    /// aliasing a resident cell.
+    pub(super) fn live_units_beside(&self, resident_cache: &CellSet) -> (usize, usize) {
+        self.window
+            .effective_live_units(resident_cache, self.gp_unit_bytes)
     }
 
     // -- Discipline transitions (engine-owned; emit driver realizes values) ---

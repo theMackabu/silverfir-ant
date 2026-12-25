@@ -11,7 +11,7 @@ the MachineIR representation alone.
 
 ### MachineIR representation
 
-The shared peephole (`peephole.rs::fuse_indexed_memory`) fuses address
+The shared peephole (`machine/peephole/fuse_indexed_memory.rs`) fuses address
 computation sequences into `IndexedLoad` / `IndexedStore`:
 
 ```

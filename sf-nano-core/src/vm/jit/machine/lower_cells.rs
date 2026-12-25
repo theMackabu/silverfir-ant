@@ -48,24 +48,6 @@ impl<'a> BlockLowerContext<'a> {
         Ok(())
     }
 
-    /// Save the dirty vector cells and keep them cached.
-    #[cfg(sf_has_simd)]
-    pub(super) fn save_dirty_vector_cells(&mut self) -> Result<(), WasmError> {
-        for index in 0..self.cached_cells().len() {
-            if !self.is_cache_live(index) || !self.is_cache_dirty(index) {
-                continue;
-            }
-            let cached = self.bound_cached_cell(index).ok_or_else(|| {
-                WasmError::internal("cached local binding missing during vector save")
-            })?;
-            if cached.ty == MachineStorageType::V128 {
-                self.emit_save_bound_cached_cell(&cached)?;
-                self.set_cache_dirty(index, false);
-            }
-        }
-        Ok(())
-    }
-
     /// Prepare cached locals for a compiled local call. The plan nominates
     /// non-ref caches to survive the call. One in a preserved lane continues
     /// there on the success edge; a dirty one is published first, so the frame
@@ -114,6 +96,23 @@ impl<'a> BlockLowerContext<'a> {
         }
 
         Ok(at_call)
+    }
+
+    /// Frees one GP lane before a direct call by saving a cache that the call
+    /// drops anyway.
+    pub(super) fn drop_cell_the_call_discards(&mut self) -> Result<(), WasmError> {
+        for index in 0..self.cached_cells().len() {
+            let Some(cached) = self.bound_cached_cell(index) else {
+                continue;
+            };
+            if self.is_cache_live(index)
+                && !self.is_fp_reg(cached.reg)
+                && !self.plan_carries_cached_cell_across_local_call(index, &cached)
+            {
+                return self.emit_drop_cached_cell(index);
+            }
+        }
+        Ok(())
     }
 
     /// Loads the caches a call dropped although the plan keeps them resident.

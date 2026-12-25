@@ -5,7 +5,7 @@ use crate::collections;
 use crate::vm::jit::wasm::{
     common::{BrTableEntry, SemanticTarget},
     primitive_op::PrimitiveOpKind,
-    semantic_ir::{SemanticOp, SemanticOpKind, SemanticProgram},
+    semantic_ir::{HandlerClause, SemanticOp, SemanticOpKind, SemanticProgram},
 };
 
 /// Explicit CFG block id used before final SSA block emission.
@@ -19,61 +19,11 @@ impl CfgBlockId {
     }
 }
 
-/// One CFG edge between explicit blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CfgEdge {
-    pub target: CfgBlockId,
-    pub is_backedge: bool,
-}
-
-/// A predecessor edge recorded on a block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CfgPredecessor {
-    pub block: CfgBlockId,
-    pub is_backedge: bool,
-}
-
-/// A block terminator in semantic CFG space.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CfgTerminator {
-    Goto {
-        op_index: usize,
-        edge: CfgEdge,
-    },
-    Branch {
-        op_index: usize,
-        then_edge: CfgEdge,
-        else_edge: CfgEdge,
-    },
-    BrTable {
-        op_index: usize,
-        edges: collections::Vec<CfgEdge>,
-    },
-    Return {
-        op_index: usize,
-    },
-    TrapUnreachable {
-        op_index: usize,
-    },
-}
-
-/// Simple flags derived from CFG structure.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CfgBlockFlags {
-    pub is_entry: bool,
-    pub is_merge: bool,
-    pub is_loop_header: bool,
-}
-
-/// One explicit semantic CFG block.
+/// One explicit semantic CFG block. Its last op decides its successors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CfgBlock {
     pub id: CfgBlockId,
     pub range: core::ops::Range<usize>,
-    pub preds: collections::Vec<CfgPredecessor>,
-    pub succs: collections::Vec<CfgEdge>,
-    pub terminator: CfgTerminator,
-    pub flags: CfgBlockFlags,
 }
 
 /// Explicit semantic CFG used by the new middle-end pipeline.
@@ -99,6 +49,46 @@ impl SemanticCfg {
             .get(lo)
             .and_then(|block| block.range.contains(&semantic_index).then_some(block.id))
     }
+
+    /// Whether `block` belongs to an exception handler. An exception enters it
+    /// straight from a callee, so nothing it needs may be in a register.
+    pub(crate) fn is_handler(semantic: &SemanticProgram, block: &CfgBlock) -> bool {
+        matches!(
+            semantic.ops[block.range.start].kind,
+            SemanticOpKind::StackInFrame { .. }
+        )
+    }
+
+    /// `block`'s successors in terminator edge order
+    /// (Goto | BranchThen, BranchElse | BrTable(idx)).
+    pub(crate) fn successors(
+        &self,
+        semantic: &SemanticProgram,
+        block: &CfgBlock,
+    ) -> collections::Vec<CfgBlockId> {
+        let last = block.range.end - 1;
+        let mut out = collections::Vec::new();
+        for_each_semantic_successor(last, semantic.ops.len(), &semantic.ops[last], |target| {
+            out.extend(self.block_for_semantic_index(target.index().as_usize()));
+        });
+        out
+    }
+}
+
+/// Whether `block` ends in an op that never transfers control onward.
+pub(crate) fn block_traps(semantic: &SemanticProgram, block: &CfgBlock) -> bool {
+    matches!(
+        control_kind(&semantic.ops[block.range.end - 1].kind),
+        ControlKind::Trap
+    )
+}
+
+/// Whether `block` ends by leaving the function, tail calls included.
+pub(crate) fn block_returns(semantic: &SemanticProgram, block: &CfgBlock) -> bool {
+    matches!(
+        control_kind(&semantic.ops[block.range.end - 1].kind),
+        ControlKind::Return
+    )
 }
 
 pub(crate) fn build_semantic_cfg(semantic: &SemanticProgram) -> SemanticCfg {
@@ -106,35 +96,14 @@ pub(crate) fn build_semantic_cfg(semantic: &SemanticProgram) -> SemanticCfg {
         return SemanticCfg::default();
     }
 
-    let ranges = retain_reachable_blocks(semantic, build_block_ranges(semantic));
-    let semantic_to_block = build_semantic_to_block_map(semantic.ops.len(), &ranges);
-    let mut blocks = collections::Vec::with_capacity(ranges.len());
-
-    for (block_index, range) in ranges.iter().cloned().enumerate() {
-        let block_id = CfgBlockId(block_index as u32);
-        let last_op_index = range.end - 1;
-        let (terminator, succs) = build_terminator(
-            block_id,
-            last_op_index,
-            &semantic.ops[last_op_index],
-            semantic,
-            &semantic_to_block,
-        );
-        blocks.push(CfgBlock {
-            id: block_id,
+    let blocks = retain_reachable_blocks(semantic, build_block_ranges(semantic))
+        .into_iter()
+        .enumerate()
+        .map(|(block_index, range)| CfgBlock {
+            id: CfgBlockId(block_index as u32),
             range,
-            preds: collections::Vec::new(),
-            succs,
-            terminator,
-            flags: CfgBlockFlags {
-                is_entry: block_index == 0,
-                ..CfgBlockFlags::default()
-            },
-        });
-    }
-
-    populate_predecessors(&mut blocks);
-    populate_flags(&mut blocks);
+        })
+        .collect();
 
     SemanticCfg {
         entry: CfgBlockId(0),
@@ -243,8 +212,8 @@ enum FallthroughEdge {
 /// How a semantic op transfers control out of its block.
 ///
 /// This is the single source of truth for a semantic op's control behavior.
-/// Successor enumeration, block-leader detection, and terminator construction
-/// are all derived from it so they cannot disagree.
+/// Successor enumeration and block-leader detection are both derived from it
+/// so they cannot disagree.
 enum ControlKind<'a> {
     /// Terminates the block with no successors (`unreachable`, `throw`).
     Trap,
@@ -260,6 +229,11 @@ enum ControlKind<'a> {
     },
     /// Multi-way table branch.
     Table(&'a [BrTableEntry]),
+    /// Goes to the clause that catches, or else to `otherwise`.
+    Catch {
+        clauses: &'a [HandlerClause],
+        otherwise: Option<SemanticTarget>,
+    },
     /// Falls through to the next op (or nowhere when it is the last op).
     Fallthrough,
 }
@@ -282,6 +256,10 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
             target: *target,
             fallthrough: FallthroughEdge::Else,
         },
+        SemanticOpKind::OnThrow { handler } => ControlKind::Branch {
+            target: *handler,
+            fallthrough: FallthroughEdge::Then,
+        },
         SemanticOpKind::BrOnNonNull { target, .. }
         | SemanticOpKind::BrOnCastFail { target, .. } => ControlKind::Branch {
             target: *target,
@@ -293,126 +271,32 @@ fn control_kind(kind: &SemanticOpKind) -> ControlKind<'_> {
             fallthrough: FallthroughEdge::Then,
         },
         SemanticOpKind::Else { end_target } => ControlKind::Goto(*end_target),
-        _ => ControlKind::Fallthrough,
+        SemanticOpKind::Catch { clauses, otherwise } => ControlKind::Catch {
+            clauses,
+            otherwise: *otherwise,
+        },
+        // Whatever a call lets out leaves the function, unless an `OnThrow`
+        // follows. A `RaiseRef` has the branch to its handler behind it.
+        SemanticOpKind::Primitive(_)
+        | SemanticOpKind::LocalGet { .. }
+        | SemanticOpKind::LocalSet { .. }
+        | SemanticOpKind::LocalTee { .. }
+        | SemanticOpKind::Block { .. }
+        | SemanticOpKind::Loop { .. }
+        | SemanticOpKind::End
+        | SemanticOpKind::TryTable { .. }
+        | SemanticOpKind::CallDirect { .. }
+        | SemanticOpKind::CallIndirect { .. }
+        | SemanticOpKind::CallRef { .. }
+        | SemanticOpKind::AllocExnRef { .. }
+        | SemanticOpKind::RaiseRef
+        | SemanticOpKind::StackInFrame { .. } => ControlKind::Fallthrough,
     }
 }
 
 /// The next semantic op, when the current op is not the last one.
 fn semantic_fallthrough(index: usize, len: usize) -> Option<SemanticTarget> {
     (index + 1 < len).then(|| SemanticTarget::new(index + 1))
-}
-
-fn build_terminator(
-    source: CfgBlockId,
-    op_index: usize,
-    op: &SemanticOp,
-    semantic: &SemanticProgram,
-    semantic_to_block: &[CfgBlockId],
-) -> (CfgTerminator, collections::Vec<CfgEdge>) {
-    let len = semantic.ops.len();
-    let fallthrough_edge =
-        || semantic_fallthrough(op_index, len).map(|t| map_edge(source, t, semantic_to_block));
-
-    match control_kind(&op.kind) {
-        ControlKind::Trap => (
-            CfgTerminator::TrapUnreachable { op_index },
-            collections::Vec::new(),
-        ),
-        ControlKind::Return => (CfgTerminator::Return { op_index }, collections::Vec::new()),
-        ControlKind::Goto(target) => {
-            let edge = map_edge(source, target, semantic_to_block);
-            (
-                CfgTerminator::Goto { op_index, edge },
-                collections::vec![edge],
-            )
-        }
-        ControlKind::Branch {
-            target,
-            fallthrough,
-        } => {
-            let target_edge = map_edge(source, target, semantic_to_block);
-            let (then_edge, else_edge) = match fallthrough {
-                FallthroughEdge::Then => (fallthrough_edge().unwrap_or(target_edge), target_edge),
-                FallthroughEdge::Else => (target_edge, fallthrough_edge().unwrap_or(target_edge)),
-            };
-            (
-                CfgTerminator::Branch {
-                    op_index,
-                    then_edge,
-                    else_edge,
-                },
-                dedup_edges(collections::vec![then_edge, else_edge]),
-            )
-        }
-        ControlKind::Table(entries) => {
-            let edges = entries
-                .iter()
-                .map(|entry| map_edge(source, entry.target, semantic_to_block))
-                .collect::<collections::Vec<_>>();
-            (
-                CfgTerminator::BrTable {
-                    op_index,
-                    edges: edges.clone(),
-                },
-                dedup_edges(edges),
-            )
-        }
-        ControlKind::Fallthrough => {
-            let edge = fallthrough_edge().unwrap_or(CfgEdge {
-                target: source,
-                is_backedge: false,
-            });
-            (
-                CfgTerminator::Goto { op_index, edge },
-                collections::vec![edge],
-            )
-        }
-    }
-}
-
-fn map_edge(
-    source: CfgBlockId,
-    target: SemanticTarget,
-    semantic_to_block: &[CfgBlockId],
-) -> CfgEdge {
-    let target_block = semantic_to_block[target.index().as_usize()];
-    CfgEdge {
-        target: target_block,
-        is_backedge: target_block.as_usize() <= source.as_usize(),
-    }
-}
-
-fn dedup_edges(edges: collections::Vec<CfgEdge>) -> collections::Vec<CfgEdge> {
-    let mut out: collections::Vec<CfgEdge> = collections::Vec::with_capacity(edges.len());
-    for edge in edges {
-        if !out.iter().any(|existing| existing.target == edge.target) {
-            out.push(edge);
-        }
-    }
-    out
-}
-
-fn populate_predecessors(blocks: &mut [CfgBlock]) {
-    for source in 0..blocks.len() {
-        let succs = blocks[source].succs.clone();
-        for succ in succs {
-            let target = succ.target.as_usize();
-            let pred = CfgPredecessor {
-                block: CfgBlockId(source as u32),
-                is_backedge: succ.is_backedge,
-            };
-            if !blocks[target].preds.contains(&pred) {
-                blocks[target].preds.push(pred);
-            }
-        }
-    }
-}
-
-fn populate_flags(blocks: &mut [CfgBlock]) {
-    for block in blocks {
-        block.flags.is_merge = block.preds.len() > 1;
-        block.flags.is_loop_header = block.preds.iter().any(|pred| pred.is_backedge);
-    }
 }
 
 fn for_each_semantic_successor(
@@ -446,6 +330,14 @@ fn for_each_semantic_successor(
                 f(entry.target);
             }
         }
+        ControlKind::Catch { clauses, otherwise } => {
+            for clause in clauses {
+                f(clause.target);
+            }
+            if let Some(target) = otherwise {
+                f(target);
+            }
+        }
         ControlKind::Fallthrough => {
             if let Some(ft) = semantic_fallthrough(index, len) {
                 f(ft);
@@ -468,7 +360,7 @@ mod tests {
     use crate::vm::jit::wasm::semantic_ir::{SemanticOp, SemanticOpKind, SemanticProgram};
 
     #[test]
-    fn builds_cfg_for_loop_and_marks_backedge_header() {
+    fn builds_cfg_for_loop_with_its_backedge() {
         let semantic = SemanticProgram {
             local_count: 3,
             ops: collections::vec![
@@ -520,7 +412,11 @@ mod tests {
         let cfg = build_semantic_cfg(&semantic);
 
         assert_eq!(cfg.blocks.len(), 4);
-        assert!(cfg.blocks[1].flags.is_loop_header);
-        assert!(cfg.blocks[2].succs.iter().any(|edge| edge.is_backedge));
+        let successors = |block: usize| cfg.successors(&semantic, &cfg.blocks[block]);
+        assert_eq!(
+            successors(1),
+            collections::vec![CfgBlockId(3), CfgBlockId(2)]
+        );
+        assert_eq!(successors(2), collections::vec![CfgBlockId(1)]);
     }
 }

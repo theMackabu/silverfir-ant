@@ -577,6 +577,9 @@ impl Drop for InstanceLease {
 pub(crate) struct ExnInstance {
     pub(crate) tag: TagIdentity,
     pub(crate) fields: collections::Vec<Value>,
+    /// Whether anybody was ever given a reference to it. Until then only the
+    /// throw knows it, and it can go once it is caught.
+    referenced: Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -664,67 +667,6 @@ impl SharedFunctionRegistry {
 }
 
 pub(crate) type SharedRefRegistry = Rc<RefCell<collections::Vec<RefRegistryEntry>>>;
-
-#[cfg(all(sf_jit, sf_has_simd))]
-// Shared out-of-line storage for v128 payloads.
-//
-// Much of nano's storage ABI still assumes that one value fits in one 64-bit
-// raw slot (locals/frame slots/globals). SIMD values do not fit that model, so
-// the current bring-up stores each 16-byte v128 payload here and passes around
-// the registry index as the raw `u64` handle.
-//
-// The registry lives alongside the other cross-store registries so linked
-// stores can resolve the same raw handle back to the original bytes.
-#[derive(Clone)]
-pub(crate) struct SharedSimdRegistry(Rc<RefCell<collections::Vec<[u8; 16]>>>);
-
-#[cfg(all(sf_jit, sf_has_simd))]
-impl SharedSimdRegistry {
-    #[inline]
-    pub(crate) fn new() -> Self {
-        // Reserve index 0 for the all-zero vector so the common default value
-        // already has a stable raw handle without a first-use allocation.
-        Self(Rc::new(RefCell::new(collections::vec![[0; 16]])))
-    }
-
-    #[inline]
-    /// Interns a full v128 payload and returns its raw-handle slot index.
-    ///
-    /// This registry is append-only for the lifetime of its owners, and dedup
-    /// is currently a linear scan. That keeps bring-up simple, but it means
-    /// unique SIMD values grow memory monotonically and repeated inserts become
-    /// O(n). TODO: replace this with a reclaimed/deduplicated representation
-    /// once the native SIMD backend surface settles.
-    pub(crate) fn intern(&self, value: [u8; 16]) -> u64 {
-        if let Some((index, _)) = self
-            .0
-            .borrow()
-            .iter()
-            .enumerate()
-            .find(|(_, existing)| **existing == value)
-        {
-            return index as u64;
-        }
-        let mut registry = self.0.borrow_mut();
-        let index = registry.len();
-        registry.push(value);
-        index as u64
-    }
-
-    #[inline]
-    /// Resolves a raw-handle slot index back to the original v128 bytes.
-    pub(crate) fn get(&self, raw: u64) -> Option<[u8; 16]> {
-        self.0.borrow().get(raw as usize).copied()
-    }
-}
-
-#[cfg(all(sf_jit, sf_has_simd))]
-impl Default for SharedSimdRegistry {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) enum RefRegistryEntry {
@@ -1115,18 +1057,43 @@ pub(crate) fn alloc_exn_in(
     let idx = {
         let mut registry = refs.borrow_mut();
         let idx = registry.len();
-        registry.push(RefRegistryEntry::Exn(Rc::new(ExnInstance { tag, fields })));
+        registry.push(RefRegistryEntry::Exn(Rc::new(ExnInstance {
+            tag,
+            fields,
+            referenced: Cell::new(false),
+        })));
         idx
     };
     RefValue::from_pool_index(idx)
 }
 
+/// Call this before a reference to an exception goes to a guest or the host.
+/// The exception then stays as long as its world: a reference can be stored
+/// anywhere, by the host too, and nobody counts them.
+pub(crate) fn keep_exn_in(refs: &SharedRefRegistry, handle: RefValue) {
+    let registry = refs.borrow();
+    let entry = handle.pooled_index().and_then(|idx| registry.get(idx));
+    if let Some(exn) = entry.and_then(RefRegistryEntry::exn) {
+        exn.referenced.set(true);
+    }
+}
+
+/// Drop an exception that was caught, unless there may be a reference to it.
+pub(crate) fn drop_caught_exn_in(refs: &SharedRefRegistry, handle: RefValue) {
+    let mut registry = refs.borrow_mut();
+    // Nothing is registered between a throw and its catch, so this is the last
+    // entry, and removing it does not move another one.
+    let is_last = handle.pooled_index() == registry.len().checked_sub(1);
+    let last = registry.last().and_then(RefRegistryEntry::exn);
+    if is_last && last.is_some_and(|exn| !exn.referenced.get()) {
+        registry.pop();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LinkArenas {
     pub(crate) functions: SharedFunctionRegistry,
-    refs: SharedRefRegistry,
-    #[cfg(all(sf_jit, sf_has_simd))]
-    simd: SharedSimdRegistry,
+    pub(crate) refs: SharedRefRegistry,
 }
 
 impl LinkArenas {
@@ -1135,16 +1102,7 @@ impl LinkArenas {
         Self {
             functions: SharedFunctionRegistry::new(),
             refs: Rc::new(RefCell::new(collections::Vec::new())),
-            #[cfg(all(sf_jit, sf_has_simd))]
-            simd: SharedSimdRegistry::new(),
         }
-    }
-
-    /// Allocate a backend-neutral exception object in the shared reference
-    /// registry.
-    #[cfg(sf_interp)]
-    pub(crate) fn alloc_exn(&self, tag: TagIdentity, fields: collections::Vec<Value>) -> RefValue {
-        alloc_exn_in(&self.refs, tag, fields)
     }
 
     pub(crate) fn resolve_exn(&self, handle: RefValue) -> Option<Rc<ExnInstance>> {
@@ -1309,12 +1267,6 @@ impl LinkRegistry {
     pub(crate) fn ref_registry_shared(&self) -> SharedRefRegistry {
         Rc::clone(&self.arenas.refs)
     }
-
-    #[inline]
-    #[cfg(all(sf_jit, sf_has_simd))]
-    pub(crate) fn simd_registry_shared(&self) -> SharedSimdRegistry {
-        self.arenas.simd.clone()
-    }
 }
 
 #[cfg(all(test, sf_interp))]
@@ -1328,7 +1280,7 @@ mod tests {
         let fields = collections::vec![Value::I32(7), Value::I64(11)];
 
         let arenas = registry.arenas();
-        let handle = arenas.alloc_exn(tag, fields.clone());
+        let handle = alloc_exn_in(&arenas.refs, tag, fields.clone());
         let resolved = arenas.resolve_exn(handle).expect("shared exception");
 
         assert_eq!(resolved.tag, tag);
@@ -1362,8 +1314,6 @@ mod instance_table_tests {
             handle,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         ))
     }
 
@@ -1847,8 +1797,6 @@ mod instance_table_tests {
             handle,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         ));
         table
             .occupy_jit(old, store)

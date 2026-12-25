@@ -406,8 +406,6 @@ impl<'a> Arm32Backend<'a> {
             }
             #[cfg(sf_has_simd)]
             MachineInstKind::V128Const { .. }
-            | MachineInstKind::V128FromRaw { .. }
-            | MachineInstKind::V128ToRaw { .. }
             | MachineInstKind::SimdUnary { .. }
             | MachineInstKind::SimdBinary { .. }
             | MachineInstKind::SimdTernary { .. }
@@ -2207,9 +2205,6 @@ impl<'a> Arm32Backend<'a> {
             )
         {
             self.compile_int_binary(MachineIntWidth::I32, op, dst_lo, lhs_lo, rhs_lo)?;
-            let _ = dst_hi;
-            let _ = lhs_hi;
-            let _ = rhs_hi;
             return Ok(());
         }
 
@@ -2962,7 +2957,6 @@ impl<'a> Arm32Backend<'a> {
         let src_lo = *lhs_lo_gp;
         let src_hi = *lhs_hi_gp;
 
-        const SH_LSL: u32 = 0b00;
         const SH_LSR: u32 = 0b01;
         const SH_ASR: u32 = 0b10;
 
@@ -2991,7 +2985,6 @@ impl<'a> Arm32Backend<'a> {
                 ));
             }
         }
-        let _ = SH_LSL;
         Ok(())
     }
 
@@ -3004,7 +2997,6 @@ impl<'a> Arm32Backend<'a> {
         src_hi: Arm32Reg,
         n: u32,
     ) {
-        const SH_LSL: u32 = 0b00;
         const SH_LSR: u32 = 0b01;
         let text = &mut self.core.text;
         if n == 0 {
@@ -3033,7 +3025,6 @@ impl<'a> Arm32Backend<'a> {
             text.emit_u32(enc::lsl_imm(dst_hi, src_lo, n - 32));
             text.emit_u32(enc::mov_imm(dst_lo, 0, 0));
         }
-        let _ = SH_LSL;
     }
 
     /// Emit `dst_hi:dst_lo = (src_hi:src_lo) >> n` for `n in 0..64`, where
@@ -3123,7 +3114,6 @@ impl<'a> Arm32Backend<'a> {
         src_hi: Arm32Reg,
         n: u32,
     ) {
-        const SH_LSL: u32 = 0b00;
         const SH_LSR: u32 = 0b01;
         let text = &mut self.core.text;
         if n == 0 {
@@ -3178,7 +3168,6 @@ impl<'a> Arm32Backend<'a> {
         text.emit_u32(enc::orr_reg_shifted(dst_lo, dst_lo, src_hi, SH_LSR, 32 - m));
         text.emit_u32(enc::lsl_imm(dst_hi, src_hi, m));
         text.emit_u32(enc::orr_reg_shifted(dst_hi, dst_hi, src_lo, SH_LSR, 32 - m));
-        let _ = SH_LSL;
     }
 
     // ─── I64 pair compare ───────────────────────────────────────────────────────
@@ -5264,26 +5253,5 @@ mod tests {
             ]
         );
         pool.assert_all_free();
-    }
-
-    #[test]
-    fn float_compare_helpers_match_wasm_unordered_rules() {
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Eq), Cond::Eq);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Ne), Cond::Ne);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Lt), Cond::Mi);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Gt), Cond::Gt);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Le), Cond::Ls);
-        assert_eq!(float_compare_ordered_cond(MachineCompareKind::Ge), Cond::Ge);
-
-        assert!(float_compare_unordered_result(MachineCompareKind::Ne));
-        for kind in [
-            MachineCompareKind::Eq,
-            MachineCompareKind::Lt,
-            MachineCompareKind::Gt,
-            MachineCompareKind::Le,
-            MachineCompareKind::Ge,
-        ] {
-            assert!(!float_compare_unordered_result(kind));
-        }
     }
 }

@@ -117,6 +117,9 @@ fn collect_edge_slots(
 ) {
     match terminator {
         SsaTerminator::Goto(edge) => edge_slots.push((EdgeSlot::Goto, edge.target)),
+        // Nothing is cached any more on the way to the handler, whatever the
+        // call kept for the other edge, and the handler expects nothing.
+        SsaTerminator::OnThrow { next, .. } => edge_slots.push((EdgeSlot::Goto, next.target)),
         SsaTerminator::Branch {
             then_edge,
             else_edge,
@@ -327,7 +330,9 @@ fn materialize_repair_block(
 
 fn retarget_edge(terminator: &mut SsaTerminator, slot: EdgeSlot, repair_id: SsaTarget) {
     match (terminator, slot) {
-        (SsaTerminator::Goto(edge), EdgeSlot::Goto) => edge.target = repair_id,
+        (SsaTerminator::Goto(edge) | SsaTerminator::OnThrow { next: edge, .. }, EdgeSlot::Goto) => {
+            edge.target = repair_id
+        }
         (SsaTerminator::Branch { then_edge, .. }, EdgeSlot::BranchThen) => {
             then_edge.target = repair_id
         }

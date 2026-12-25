@@ -21,8 +21,8 @@ use super::{
 };
 
 use crate::collections;
-use crate::vm::jit::arch::common::helpers::is_fallthrough_edge;
 use crate::vm::jit::arch::common::helpers::trap_code;
+use crate::vm::jit::arch::common::helpers::{is_fallthrough_edge, is_identity_edge};
 use crate::vm::jit::arch::common::pipeline::{emit_call_arg_lanes, emit_parallel_moves};
 use crate::vm::jit::arch::common::template::{
     decode_template_chain_next, encode_template_chain_next, TemplateBranchSense,
@@ -85,7 +85,7 @@ impl<'a> X86_64Backend<'a> {
                 let base = self.map_gp_reg(*base)?;
                 let index = self.map_gp_reg(*index)?;
                 let index = match extend {
-                    MachineIndexExtend::None => index,
+                    MachineIndexExtend::None | MachineIndexExtend::ProvenClean => index,
                     MachineIndexExtend::ZeroExtend32 => {
                         enc::mov_rr_32(&mut self.core.text, *scratch, index);
                         *scratch
@@ -170,7 +170,16 @@ impl<'a> X86_64Backend<'a> {
                 args,
                 results,
                 success,
-            } => self.lower_call(target, *frame_delta, args, results, success, fallthrough),
+                on_throw,
+            } => self.lower_call(
+                target,
+                *frame_delta,
+                args,
+                results,
+                success,
+                on_throw.as_deref(),
+                fallthrough,
+            ),
             MachineTerminator::TailCall { target, args } => self.lower_tail_call(target, args),
         }
     }
@@ -186,7 +195,7 @@ impl<'a> X86_64Backend<'a> {
     ) -> Result<(), WasmError> {
         let blocks = self.core.mir_blocks()?;
         // Identity edges emit no moves. This mirrors `emit_edge`.
-        if !self.core.is_identity_edge(blocks, edge.target, &edge.args) {
+        if !is_identity_edge(blocks, edge.target, &edge.args) {
             let block = blocks
                 .get(edge.target.as_usize())
                 .ok_or_else(|| WasmError::internal("jump edge target block is out of range"))?;
@@ -655,9 +664,10 @@ impl<'a> X86_64Backend<'a> {
         args: &MachineCallArgs,
         results: &MachineCallResults,
         success: &MachineEdge,
+        on_throw: Option<&MachineEdge>,
         fallthrough: Option<MachineBlockId>,
     ) -> Result<(), WasmError> {
-        let body_local_error_label = self.core.body_local_error_label;
+        let failed_label = self.core.failed_call_label(on_throw);
         let continuation_label = self.core.block_label(success.target)?;
         let continuation_is_fallthrough = fallthrough == Some(success.target);
 
@@ -691,7 +701,7 @@ impl<'a> X86_64Backend<'a> {
         // C_RET0 holds 0 (success) or trap kind (error). Status check
         // propagates to body_local_error_label.
         enc::test_rr_64(&mut self.core.text, super::abi::C_RET0, super::abi::C_RET0);
-        self.emit_jcc(Cc::NE, body_local_error_label);
+        self.emit_jcc(Cc::NE, failed_label);
 
         self.lower_call_result_placement(frame_delta, results)?;
 
@@ -822,8 +832,6 @@ impl<'a> X86_64Backend<'a> {
         target: &MachineCallTarget,
         args: &MachineCallArgs,
     ) -> Result<(), WasmError> {
-        let fp_reg = map_fixed_reg(MACHINE_FP_REG);
-
         emit_call_arg_lanes::<Self>(self, args)?;
 
         match target {
@@ -856,7 +864,6 @@ impl<'a> X86_64Backend<'a> {
 
         // Tail-call arguments have already been repacked to the current frame
         // prefix, so the callee reuses the current MACHINE_FP_REG value.
-        let _ = fp_reg;
         Ok(())
     }
 
@@ -978,7 +985,9 @@ impl<'a> X86_64Backend<'a> {
         }
 
         // Clamp index to (entries.len() - 1) using 32-bit unsigned compare,
-        // unless a dominating branch already bounds it.
+        // unless a dominating branch already bounds it. A branch here would do
+        // too, but the CPU could speculate past it and jump through a word
+        // beyond the table, as it still can past the dominating one.
         if !in_range {
             self.materialize_u64(*table_scratch, (entries.len() - 1) as u64);
             enc::cmp_rr_32(&mut self.core.text, *index_scratch, *table_scratch);

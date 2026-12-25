@@ -18,7 +18,10 @@ use crate::{
             MachineValue, MACHINE_CTX_REG, MACHINE_FP_REG, MACHINE_MEM0_BASE_REG,
             MACHINE_MEM0_SIZE_REG,
         },
-        jit::runtime::{code::NativeRootEntry, code_buf::CodeBuffer, context::ctx_offset},
+        jit::runtime::{
+            code::NativeRootEntry, code_buf::CodeBuffer, common::NativeCallStatus,
+            context::ctx_offset,
+        },
     },
 };
 
@@ -730,8 +733,6 @@ fn arm64_inst_lowers_to_inline_native_call(kind: &MachineInstKind) -> bool {
         | MachineInstKind::ArrayInitData { .. }
         | MachineInstKind::ArrayInitElem { .. }
         | MachineInstKind::ArrayLen { .. } => true,
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { .. } | MachineInstKind::V128ToRaw { .. } => true,
         _ => false,
     }
 }
@@ -1048,7 +1049,7 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
                 inst.kind,
                 MachineInstKind::IndexedLoad {
                     base: MACHINE_MEM0_BASE_REG,
-                    index_extend: MachineIndexExtend::None,
+                    index_extend: MachineIndexExtend::None | MachineIndexExtend::ProvenClean,
                     offset: 0,
                     width: MachineMemWidth::U64,
                     extension: MachineLoadExtension::None,
@@ -1197,6 +1198,16 @@ impl<'a> ArchBackend<'a> for Arm64Backend<'a> {
 
     fn lower_trap(&mut self, kind: MachineTrapKind) {
         self.lower_trap_dispatch(kind);
+    }
+
+    fn lower_catch_stub(&mut self, handler: usize) {
+        self.core.text.emit_u32(enc::cmp_imm_32(
+            abi::C_RET0,
+            NativeCallStatus::Thrown as u32,
+        ));
+        self.lower_b_cond(enc::Cond::Eq, handler);
+        let body_local_error_label = self.core.body_local_error_label;
+        self.lower_b(body_local_error_label);
     }
 
     fn lower_unconditional_branch(&mut self, label: usize) {
@@ -1487,6 +1498,7 @@ mod tests {
                     terminator: MachineTerminator::Return,
                 }],
             },
+            holds_no_refs: false,
             preserved_clobbers: collections::Vec::new(),
         };
         let view = TestCodegenModule {

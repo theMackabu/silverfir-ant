@@ -15,21 +15,20 @@ use crate::{
     vm::{
         jit::backend::BackendConfig,
         jit::middle::{
-            budget::gp_value_budget_units,
             cell::{CellId, CellSet},
             cfg::{CfgBlockId, SemanticCfg},
             discipline,
-            frame::{FrameLayoutPlan, FrameSlot, FrameSpan},
+            frame::{slots_of, span_slots, value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
             joint_plan::{
                 init_locals::locals_reads_before_write, CellAccessDecision, CellAccessQuery,
                 JointPlanner,
             },
             ssa_ir::{
                 ir::{
-                    entry_cache_requirements, CellInfo, EntryCacheRequirement, SsaBinding,
-                    SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaCallOperandLoc, SsaEdge,
-                    SsaInst, SsaOp, SsaOperand, SsaProgram, SsaScalarResultLoc, SsaTerminator,
-                    SsaValue,
+                    entry_cache_requirements, CatchClause, CellInfo, EntryCacheRequirement,
+                    ExceptionOp, SsaBinding, SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp,
+                    SsaCallOperandLoc, SsaEdge, SsaInst, SsaOp, SsaOperand, SsaProgram,
+                    SsaScalarResultLoc, SsaTerminator, SsaValue,
                 },
                 target::SsaTarget,
             },
@@ -46,50 +45,6 @@ use super::{
     edge::{insert_boundary_repair_blocks, PlanRepairs},
     state::{make_block_params, BlockState, ValueAlloc},
 };
-
-pub(crate) struct RewriteCfg {
-    entry: CfgBlockId,
-    blocks: collections::Vec<RewriteCfgBlock>,
-}
-
-struct RewriteCfgBlock {
-    id: CfgBlockId,
-    range: core::ops::Range<usize>,
-}
-
-impl RewriteCfg {
-    pub(crate) fn from_semantic_cfg(cfg: &SemanticCfg) -> Self {
-        let mut blocks = cfg
-            .blocks
-            .iter()
-            .map(|block| RewriteCfgBlock {
-                id: block.id,
-                range: block.range.clone(),
-            })
-            .collect::<collections::Vec<_>>();
-        blocks.shrink_to_fit();
-        Self {
-            entry: cfg.entry,
-            blocks,
-        }
-    }
-
-    fn block_for_semantic_index(&self, semantic_index: usize) -> Option<CfgBlockId> {
-        let mut lo = 0usize;
-        let mut hi = self.blocks.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.blocks[mid].range.end <= semantic_index {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        self.blocks
-            .get(lo)
-            .and_then(|block| block.range.contains(&semantic_index).then_some(block.id))
-    }
-}
 
 /// Scratch accumulator for the program-level pools during rewrite.
 ///
@@ -126,7 +81,9 @@ impl PrimitiveHasher {
 impl Hasher for PrimitiveHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        // The index takes its slot from the low bits. A product carries nothing
+        // down to them, and most f64 constants differ only in their high bits.
+        self.0 ^ (self.0 >> 32)
     }
 
     #[inline]
@@ -238,7 +195,7 @@ fn insert_primitive_index(index: &mut [u32], pool_idx: u32, hash: u64) {
 
 pub(crate) fn rewrite_function(
     mut semantic: SemanticProgram,
-    cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     planner: JointPlanner,
     frame: FrameLayoutPlan,
     config: BackendConfig,
@@ -248,9 +205,7 @@ pub(crate) fn rewrite_function(
         let cell_types = core::mem::take(&mut semantic.local_types);
         let result_types = core::mem::take(&mut semantic.result_types);
         drop(semantic);
-        let cell_homes = (0..cell_types.len() as u16)
-            .map(|i| frame.local_slot(i))
-            .collect();
+        let cell_homes = frame.local_homes(&cell_types).collect();
         return Ok(SsaProgram {
             entry: SsaTarget(0),
             blocks: collections::Vec::new(),
@@ -293,22 +248,23 @@ pub(crate) fn rewrite_function(
     let mut extra_block_cached_slots = collections::Vec::new();
     let mut extra_block_requirement_spans = collections::Vec::new();
     let mut extra_block_exit_cached_slots = collections::Vec::new();
+    // Reused by every block; finished blocks are copied out at their exact size.
+    let mut state = BlockState::new(
+        setup.gp_unit_bytes,
+        setup.gp_dynamic_budget,
+        setup.gp_scratch_reserve,
+        setup.fp_dynamic_budget,
+    );
+    let mut resident_cache = CellSet::default();
+    let mut materialized_cache = CellSet::default();
     for (block_index, cfg_block) in cfg.blocks.iter().enumerate() {
         let block_entry = planner.block_open(cfg_block.id);
         let params = block_params[block_index].clone();
-        let state = BlockState::from_entry(
-            block_entry.transient,
-            block_entry.stack_types,
-            &params,
-            setup.gp_unit_bytes,
-            setup.gp_dynamic_budget,
-            setup.gp_scratch_reserve,
-            setup.fp_dynamic_budget,
-        )?;
+        state.open_block(block_entry.transient, block_entry.stack_types, &params)?;
         let lowered = lower_block_range(
             cfg_block.id,
             cfg_block.range.clone(),
-            state,
+            &mut state,
             &semantic,
             &planner,
             frame,
@@ -318,6 +274,8 @@ pub(crate) fn rewrite_function(
             // we trim unused entry residents and replay only the compact cache
             // op stream to publish the realized entry/exit rows.
             planner.planned_residents(cfg_block.id),
+            &mut resident_cache,
+            &mut materialized_cache,
             &mut values,
             &mut builder,
             original_block_count,
@@ -326,11 +284,20 @@ pub(crate) fn rewrite_function(
         )?;
         let (entry_slots, entry_requirement_span) = filter_block_entry_cached_cells(
             planner.planned_residents(cfg_block.id),
-            &lowered.hint_exit_cached_cells,
-            &lowered.ops,
+            // Admission hint used to decide which untouched planned residents
+            // were actually carried through. Unlike the resident set, this
+            // intentionally ignores evictions.
+            materialized_cache.as_slice(),
+            &state.ops,
             &mut block_entry_requirement_arena,
         );
-        let exit_slots = lowered.actual_exit_cached_cells;
+        // The resident set maintained by the authoritative lowering walk. Any
+        // planned entry cell trimmed above was necessarily killed by a call or
+        // an emitted eviction, so no second replay is needed.
+        let exit_slots = resident_cache
+            .iter()
+            .copied()
+            .collect::<collections::Vec<_>>();
         // The no-output exact walker remains a debug oracle. Release builds do
         // not execute it; these rows are empty there and the branch folds away.
         if cfg!(debug_assertions) {
@@ -348,15 +315,13 @@ pub(crate) fn rewrite_function(
         block_entry_cached_cells.push(entry_slots);
         block_entry_requirement_spans.push(entry_requirement_span);
         block_exit_cached_slots.push(exit_slots);
-        let mut block = SsaBlock {
+        blocks.push(SsaBlock {
             id: SsaTarget(block_index as u32),
             params,
-            ops: lowered.ops,
-            extra_args: lowered.extra_args,
+            ops: state.ops.iter().copied().collect(),
+            extra_args: state.extra_args.iter().copied().collect(),
             terminator: lowered.terminator,
-        };
-        shrink_ssa_block_storage(&mut block);
-        blocks.push(block);
+        });
         debug_assert_eq!(
             lowered.extra_blocks.len(),
             lowered.extra_block_cached_slots.len()
@@ -396,9 +361,7 @@ pub(crate) fn rewrite_function(
     let result_types = core::mem::take(&mut semantic.result_types);
     drop(semantic);
 
-    let cell_homes = (0..cell_types.len() as u16)
-        .map(|i| frame.local_slot(i))
-        .collect();
+    let cell_homes = frame.local_homes(&cell_types).collect();
     let mut program = SsaProgram {
         entry: SsaTarget(cfg.entry.0),
         cell_types,
@@ -509,18 +472,9 @@ fn filter_block_entry_cached_cells(
     (cells, start..requirement_arena.len())
 }
 
-struct LoweredBlock {
-    ops: collections::Vec<SsaInst>,
-    extra_args: collections::Vec<SsaOperand>,
-    terminator: SsaTerminator,
-    actual_exit_cached_cells: collections::Vec<CellId>,
-    hint_exit_cached_cells: collections::Vec<CellId>,
-    extra_blocks: collections::Vec<SsaBlock>,
-    extra_block_cached_slots: collections::Vec<collections::Vec<CellId>>,
-    extra_block_exit_cached_slots: collections::Vec<collections::Vec<CellId>>,
-}
-
 /// Lower one CFG block exactly once from the planner-chosen entry state.
+///
+/// The block's ops stay in `state`, and the two cache sets hold its exit rows.
 ///
 /// The intended long-term algorithm is:
 /// 1. start from the tentative entry boundary
@@ -530,24 +484,26 @@ struct LoweredBlock {
 fn lower_block_range(
     block_id: CfgBlockId,
     semantic_range: core::ops::Range<usize>,
-    mut state: BlockState,
+    state: &mut BlockState,
     semantic: &SemanticProgram,
     planner: &JointPlanner,
     frame: FrameLayoutPlan,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     entry_cached_cells: &[CellId],
+    resident_cache: &mut CellSet,
+    materialized_cache: &mut CellSet,
     values: &mut ValueAlloc,
     builder: &mut ProgramBuilder,
     original_block_count: usize,
     extra_blocks_len: usize,
     config: BackendConfig,
-) -> Result<LoweredBlock, WasmError> {
-    let mut resident_cache = entry_cached_cells.iter().copied().collect::<CellSet>();
-    let mut materialized_cache = resident_cache.clone();
+) -> Result<LoweredTerminator, WasmError> {
+    resident_cache.replace_from_iter(entry_cached_cells.iter().copied());
+    materialized_cache.replace_from_iter(entry_cached_cells.iter().copied());
     ensure_state_fits_with_cache(
-        &state,
-        &resident_cache,
+        state,
+        resident_cache,
         &semantic.local_types,
         "block entry boundary",
     )?;
@@ -559,68 +515,42 @@ fn lower_block_range(
     for semantic_index in semantic_range.start..last_index {
         if matches!(semantic.ops[semantic_index].kind, SemanticOpKind::End) {
             let target = fallthrough_target(semantic_index, semantic.ops.len())?;
-            canonicalize_live_window_for_target(
-                target,
-                rewrite_cfg,
-                &mut state,
-                frame,
-                values,
-                planner,
-            )?;
+            canonicalize_live_window_for_target(target, cfg, state, frame, values, planner)?;
         }
         lower_block_body_op(
             semantic,
             block_id,
             semantic_index,
             planner,
-            &mut state,
+            state,
             frame,
             &semantic.local_types,
-            &mut resident_cache,
-            &mut materialized_cache,
+            resident_cache,
+            materialized_cache,
             values,
             builder,
             config,
         )?;
     }
 
-    let terminator = lower_block_terminator(
+    lower_block_terminator(
         semantic,
         block_id,
         last_index,
         planner,
-        &mut state,
+        state,
         frame,
         &semantic.local_types,
-        &mut resident_cache,
-        &mut materialized_cache,
-        rewrite_cfg,
+        resident_cache,
+        materialized_cache,
+        cfg,
         block_params,
         values,
         builder,
         original_block_count,
         extra_blocks_len,
         config,
-    )?;
-
-    Ok(LoweredBlock {
-        ops: state.ops,
-        extra_args: state.extra_args,
-        terminator: terminator.terminator,
-        // This is the actual resident set maintained by the authoritative
-        // lowering walk. Any planned entry cell trimmed above was necessarily
-        // killed by a call or an emitted eviction here, so no second replay is
-        // needed to obtain the final exit row.
-        actual_exit_cached_cells: resident_cache.iter().copied().collect(),
-        // Admission hint used to decide which untouched planned residents were
-        // actually carried through. Unlike `resident_cache`, this intentionally
-        // ignores evictions; the exact exit is replayed from emitted cache ops
-        // after the entry set has been trimmed.
-        hint_exit_cached_cells: materialized_cache.iter().copied().collect(),
-        extra_blocks: terminator.extra_blocks,
-        extra_block_cached_slots: terminator.extra_block_cached_slots,
-        extra_block_exit_cached_slots: terminator.extra_block_exit_cached_slots,
-    })
+    )
 }
 
 /// Check the central joint invariant:
@@ -632,18 +562,7 @@ fn ensure_state_fits_with_cache(
     cell_types: &[ValueType],
     context: &str,
 ) -> Result<(), WasmError> {
-    let mut gp_live = 0usize;
-    let mut fp_live = 0usize;
-    for (&ty, alias) in state.live_types().iter().zip(state.live_aliases()) {
-        if alias.is_some_and(|slot| resident_cache.contains(&slot)) {
-            continue;
-        }
-        if ty.is_fp() {
-            fp_live += 1;
-        } else {
-            gp_live += gp_value_budget_units(ty, state.gp_unit_bytes);
-        }
-    }
+    let (gp_live, fp_live) = state.live_units_beside(resident_cache);
     let (gp_cache, fp_cache) =
         discipline::count_cached_cell_budget_units(resident_cache, cell_types, state.gp_unit_bytes);
     if gp_live + gp_cache > state.gp_live_budget as usize
@@ -845,10 +764,25 @@ fn lower_block_body_op(
             values,
             builder,
         ),
+        SemanticOpKind::RaiseRef => {
+            let exnref = call_base_slot(frame, state, 1);
+            lower_exception_op(
+                ExceptionOp::Raise { exnref },
+                1,
+                None,
+                state,
+                resident_cache,
+                materialized_cache,
+                values,
+                builder,
+            )
+        }
         SemanticOpKind::Block { .. }
         | SemanticOpKind::Loop { .. }
         | SemanticOpKind::End
-        | SemanticOpKind::TryTable { .. } => Ok(()),
+        | SemanticOpKind::TryTable { .. }
+        // The block's entry state already says so.
+        | SemanticOpKind::StackInFrame { .. } => Ok(()),
         SemanticOpKind::Else { .. } => Err(WasmError::internal("else must end a block")),
         SemanticOpKind::If { .. }
         | SemanticOpKind::Br { .. }
@@ -865,7 +799,9 @@ fn lower_block_body_op(
         | SemanticOpKind::ReturnOne
         | SemanticOpKind::Return { .. }
         | SemanticOpKind::Throw { .. }
-        | SemanticOpKind::ThrowRef => Err(WasmError::internal(
+        | SemanticOpKind::ThrowRef
+        | SemanticOpKind::OnThrow { .. }
+        | SemanticOpKind::Catch { .. } => Err(WasmError::internal(
             "control/return op must be block terminator".into(),
         )),
     }
@@ -913,7 +849,7 @@ fn lower_primitive(
         .ops
         .push(SsaInst::primitive(pool_idx, result, inline_args, extra_idx));
     if push != 0 {
-        state.push_result(result, result_ty)?;
+        state.push_unchecked(result, result_ty, None);
     }
     ensure_state_fits_with_cache(state, resident_cache, &semantic.local_types, "primitive op")
 }
@@ -988,7 +924,7 @@ fn lower_local_get(
     let alias = matches!(access, CellAccessDecision::Cache)
         .then_some(slot)
         .filter(|_| discipline::cached_cell_get_can_source_alias(ty, state.gp_unit_bytes));
-    state.push_result_with_alias(dst, ty, alias)?;
+    state.push_unchecked(dst, ty, alias);
     ensure_state_fits_with_cache(state, resident_cache, &semantic.local_types, "local.get")
 }
 
@@ -1067,7 +1003,7 @@ fn lower_local_tee(
     let alias = matches!(access, CellAccessDecision::Cache)
         .then_some(slot)
         .filter(|_| discipline::cached_cell_get_can_source_alias(ty, state.gp_unit_bytes));
-    state.push_result_with_alias(dst, ty, alias)?;
+    state.push_unchecked(dst, ty, alias);
     ensure_state_fits_with_cache(state, resident_cache, &semantic.local_types, "local.tee")
 }
 
@@ -1086,13 +1022,13 @@ fn lower_call_direct(
     config: BackendConfig,
 ) -> Result<(), WasmError> {
     let stack_base = state.height().saturating_sub(params);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let live_result = live_scalar_call_result(config, results, result_types, values);
     let call_idx = builder.push_call_op(SsaCallOp::CallDirect {
         callee,
         args,
-        results: FrameSpan::new(call_base, results),
+        results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
     })?;
     match live_result {
@@ -1135,12 +1071,12 @@ fn lower_call_indirect(
 ) -> Result<(), WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let index = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     let call_idx = builder.push_call_op(SsaCallOp::CallIndirect {
         type_idx,
@@ -1148,7 +1084,7 @@ fn lower_call_indirect(
         index,
         index64,
         args,
-        results: FrameSpan::new(call_base, results),
+        results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
     })?;
     let live_result = live_scalar_call_result(config, results, result_types, values);
@@ -1182,18 +1118,18 @@ fn lower_call_ref(
 ) -> Result<(), WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let callee_ref = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     let call_idx = builder.push_call_op(SsaCallOp::CallRef {
         type_idx,
         callee_ref,
         args,
-        results: FrameSpan::new(call_base, results),
+        results: FrameSpan::new(call_base, span_slots(results, result_types)),
         result_types: result_types.to_vec().into(),
     })?;
     let live_result = live_scalar_call_result(config, results, result_types, values);
@@ -1207,6 +1143,28 @@ fn lower_call_ref(
             state.finish_call(values, consumed, results, result_types);
         }
     }
+    resident_cache.clear();
+    materialized_cache.clear();
+    Ok(())
+}
+
+/// Emit an operation that takes `consumed` operands, all in the frame.
+fn lower_exception_op(
+    op: ExceptionOp,
+    consumed: u16,
+    result: Option<SsaValue>,
+    state: &mut BlockState,
+    resident_cache: &mut CellSet,
+    materialized_cache: &mut CellSet,
+    values: &mut ValueAlloc,
+    builder: &mut ProgramBuilder,
+) -> Result<(), WasmError> {
+    let call_idx = builder.push_call_op(SsaCallOp::Exception(op))?;
+    state.ops.push(match result {
+        Some(value) => SsaInst::call_result(call_idx, value),
+        None => SsaInst::call(call_idx),
+    });
+    state.finish_call(values, consumed, 0, &[]);
     resident_cache.clear();
     materialized_cache.clear();
     Ok(())
@@ -1239,13 +1197,13 @@ fn lower_alloc_exn_ref(
     builder: &mut ProgramBuilder,
 ) -> Result<(), WasmError> {
     // The discipline has spilled the payload to its operand slots.
-    let payload = frame.operand_slot(state.height().saturating_sub(arity));
+    let payload = state.operand_span(frame, state.height().saturating_sub(arity), arity);
     lower_primitive(
         semantic,
         &PrimitiveOpKind::EhAllocExnRef {
             tag_idx,
-            payload_slot: payload.0,
-            arity,
+            payload_slot: payload.start.0,
+            payload_slots: payload.count,
         },
         semantic_index,
         state,
@@ -1261,16 +1219,17 @@ fn lower_tail_call_direct(
     callee: u32,
     params: u16,
     results: u16,
+    result_types: &[ValueType],
     frame: FrameLayoutPlan,
     state: &BlockState,
 ) -> Result<SsaTerminator, WasmError> {
     let stack_base = state.height().saturating_sub(params);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     Ok(SsaTerminator::TailCallDirect {
         callee,
         args,
-        return_results: return_results(frame, results),
+        return_results: return_results(results, result_types),
     })
 }
 
@@ -1280,17 +1239,18 @@ fn lower_tail_call_indirect(
     index64: bool,
     params: u16,
     results: u16,
+    result_types: &[ValueType],
     frame: FrameLayoutPlan,
     state: &BlockState,
 ) -> Result<SsaTerminator, WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let index = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     Ok(SsaTerminator::TailCallIndirect {
         type_idx,
@@ -1298,7 +1258,7 @@ fn lower_tail_call_indirect(
         index,
         index64,
         args,
-        return_results: return_results(frame, results),
+        return_results: return_results(results, result_types),
     })
 }
 
@@ -1306,28 +1266,30 @@ fn lower_tail_call_ref(
     type_idx: u32,
     params: u16,
     results: u16,
+    result_types: &[ValueType],
     frame: FrameLayoutPlan,
     state: &BlockState,
 ) -> Result<SsaTerminator, WasmError> {
     let consumed = params.saturating_add(1);
     let stack_base = state.height().saturating_sub(consumed);
-    let call_base = frame.operand_slot(stack_base);
+    let call_base = state.operand_slot(frame, stack_base);
     let args = capture_call_args(state, stack_base, call_base, params)?;
     let callee_ref = capture_operand_loc(
         state,
         stack_base.saturating_add(params),
-        call_base.advance(params),
+        args.frame_span().end(),
     )?;
     Ok(SsaTerminator::TailCallRef {
         type_idx,
         callee_ref,
         args,
-        return_results: return_results(frame, results),
+        return_results: return_results(results, result_types),
     })
 }
 
-fn call_base_slot(frame: FrameLayoutPlan, stack_height: u16, consumed: u16) -> FrameSlot {
-    frame.operand_slot(stack_height.saturating_sub(consumed))
+/// The slot of the lowest of the top `consumed` operands.
+fn call_base_slot(frame: FrameLayoutPlan, state: &BlockState, consumed: u16) -> FrameSlot {
+    state.operand_slot(frame, state.height().saturating_sub(consumed))
 }
 
 fn capture_call_args(
@@ -1339,12 +1301,14 @@ fn capture_call_args(
     let mut live_suffix = collections::Vec::new();
     let mut param_types = collections::Vec::with_capacity(params as usize);
     let mut stack_prefix_count = params;
+    let mut next_slot = frame_base;
     for param_index in 0..params {
-        let slot = frame_base.advance(param_index);
+        let slot = next_slot;
         let stack_index = stack_base.saturating_add(param_index);
         let ty = state
             .type_at_stack_index(stack_index)
             .unwrap_or(ValueType::I64);
+        next_slot = slot.advance(value_slots(ty));
         param_types.push(ty);
         if let Some(value) = state.value_at_stack_index(stack_index) {
             if stack_prefix_count == params {
@@ -1462,25 +1426,26 @@ fn split_ref_value_for_cast_test(
     (cond_ref, source_ref, cast_ref)
 }
 
+/// Where the target of a branch expects the top `arity` values of `state`,
+/// after dropping the `stack_drop` values below them.
 fn branch_payload(
     frame: FrameLayoutPlan,
-    current_height: u16,
+    state: &BlockState,
     stack_drop: u32,
     arity: u16,
 ) -> Option<FrameSpan> {
     if arity == 0 {
         None
     } else {
-        let base = current_height
-            .saturating_sub(stack_drop as u16)
-            .saturating_sub(arity);
-        Some(FrameSpan::new(frame.operand_slot(base), arity))
+        let top = state.height().saturating_sub(arity);
+        let base = top.saturating_sub(stack_drop as u16);
+        let slots = state.operand_span(frame, top, arity).count;
+        Some(FrameSpan::new(state.operand_slot(frame, base), slots))
     }
 }
 
-fn return_results(frame: FrameLayoutPlan, results: u16) -> Option<FrameSpan> {
-    let _ = frame;
-    (results != 0).then(|| FrameSpan::new(FrameSlot(0), results))
+fn return_results(results: u16, types: &[ValueType]) -> Option<FrameSpan> {
+    (results != 0).then(|| FrameSpan::new(FrameSlot(0), span_slots(results, types)))
 }
 
 struct LoweredTerminator {
@@ -1512,7 +1477,7 @@ fn lower_block_terminator(
     cell_types: &[ValueType],
     resident_cache: &mut CellSet,
     materialized_cache: &mut CellSet,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     values: &mut ValueAlloc,
     builder: &mut ProgramBuilder,
@@ -1531,7 +1496,7 @@ fn lower_block_terminator(
     )?;
     let mut taken = TakenEdges {
         frame,
-        rewrite_cfg,
+        cfg,
         block_params,
         planner,
         first_bridge: original_block_count + extra_blocks_len,
@@ -1555,7 +1520,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1566,7 +1531,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1584,7 +1549,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1595,7 +1560,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1612,7 +1577,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1623,7 +1588,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1641,7 +1606,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1652,7 +1617,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1673,7 +1638,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1684,7 +1649,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1694,7 +1659,7 @@ fn lower_block_terminator(
         | SemanticOpKind::TryTable { .. } => {
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1705,14 +1670,14 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
         }
         SemanticOpKind::Throw { tag_idx, arity } => {
             publish_payload_prefix(0, *arity, *arity, state, frame, values)?;
-            let args = FrameSpan::new(call_base_slot(frame, state.height(), *arity), *arity);
+            let args = state.operand_span(frame, state.height().saturating_sub(*arity), *arity);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrow {
                 tag_idx: *tag_idx,
                 args,
@@ -1720,9 +1685,69 @@ fn lower_block_terminator(
         }
         SemanticOpKind::ThrowRef => {
             publish_payload_prefix(0, 1, 1, state, frame, values)?;
-            let exnref_slot = call_base_slot(frame, state.height(), 1);
+            let exnref_slot = call_base_slot(frame, state, 1);
             Ok(LoweredTerminator::new(SsaTerminator::EhThrowRef {
                 exnref_slot,
+            }))
+        }
+        SemanticOpKind::OnThrow { handler } => {
+            let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
+            let next = next_edge(
+                semantic_index,
+                semantic.ops.len(),
+                state,
+                frame,
+                values,
+                cfg,
+                block_params,
+                planner,
+            )?;
+            let handler = edge_to_handler(cfg, *handler)?;
+            Ok(LoweredTerminator::new(SsaTerminator::OnThrow {
+                next,
+                handler,
+            }))
+        }
+        SemanticOpKind::RaiseRef | SemanticOpKind::StackInFrame { .. } => Err(WasmError::internal(
+            "a branch must follow an exception op in its block",
+        )),
+        SemanticOpKind::Catch { clauses, otherwise } => {
+            let mut entries = clauses
+                .iter()
+                .map(|clause| clause.target)
+                .chain(*otherwise)
+                .map(|target| edge_to_handler(cfg, target))
+                .collect::<Result<collections::Vec<_>, _>>()?;
+            let clauses = clauses
+                .iter()
+                .map(|clause| {
+                    let start = state.operand_slot(frame, clause.base);
+                    let payload = FrameSpan::new(start, slots_of(&clause.payload));
+                    CatchClause {
+                        tag_idx: clause.tag_idx,
+                        payload,
+                        reference: FrameSpan::new(payload.end(), u16::from(clause.by_ref)),
+                    }
+                })
+                .collect();
+            let selected = (entries.len() > 1).then(|| values.fresh_typed(ValueType::I32));
+            lower_exception_op(
+                ExceptionOp::Take {
+                    clauses,
+                    may_leave: otherwise.is_none(),
+                },
+                0,
+                selected,
+                state,
+                resident_cache,
+                materialized_cache,
+                values,
+                builder,
+            )?;
+            Ok(LoweredTerminator::new(match selected {
+                Some(index) => SsaTerminator::BrTable { index, entries },
+                None => SsaTerminator::Goto(entries.remove(0)),
             }))
         }
         SemanticOpKind::If { else_target, .. } => {
@@ -1732,7 +1757,7 @@ fn lower_block_terminator(
                     fallthrough_target(semantic_index, semantic.ops.len())?,
                     *else_target,
                 ],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1743,7 +1768,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1753,7 +1778,7 @@ fn lower_block_terminator(
                 EdgeMapping::Identity,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1764,20 +1789,14 @@ fn lower_block_terminator(
             }))
         }
         SemanticOpKind::Else { end_target } => {
-            maybe_publish_live_window_for_targets(
-                &[*end_target],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[*end_target], cfg, state, frame, planner);
             Ok(LoweredTerminator::new(SsaTerminator::Goto(edge_to_target(
                 *end_target,
                 state,
                 EdgeMapping::Identity,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?)))
@@ -1785,7 +1804,7 @@ fn lower_block_terminator(
         SemanticOpKind::End => {
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -1796,7 +1815,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -1806,18 +1825,18 @@ fn lower_block_terminator(
             arity,
             target,
         } => {
-            let in_frame = payload_values_in_frame(*target, *arity, rewrite_cfg, planner)?;
+            let in_frame = payload_values_in_frame(*target, *arity, cfg, planner)?;
             publish_payload_prefix(*stack_drop, *arity, in_frame, state, frame, values)?;
             Ok(LoweredTerminator::new(SsaTerminator::Goto(edge_to_target(
                 *target,
                 state,
                 EdgeMapping::TakenBranch {
                     stack_drop: *stack_drop,
-                    payload: branch_payload(frame, state.height(), *stack_drop, *arity),
+                    payload: branch_payload(frame, state, *stack_drop, *arity),
                 },
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?)))
@@ -1829,13 +1848,7 @@ fn lower_block_terminator(
         } => {
             let cond = state.pop_one()?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let then_edge = taken.edge(*target, *stack_drop, *arity, state, values)?;
             let else_edge = next_edge(
                 semantic_index,
@@ -1843,7 +1856,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1863,7 +1876,7 @@ fn lower_block_terminator(
             ref_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, refined) = split_ref_value_for_null_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -1876,20 +1889,14 @@ fn lower_block_terminator(
             let then_edge = taken.edge(*target, *stack_drop, *arity, state, values)?;
             state.push_result(refined, *ref_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let else_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1909,7 +1916,7 @@ fn lower_block_terminator(
             ref_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, refined) = split_ref_value_for_null_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -1920,20 +1927,14 @@ fn lower_block_terminator(
             );
             let cond = emit_ref_is_null_condition(cond_ref, state, builder, values)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let then_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -1956,7 +1957,7 @@ fn lower_block_terminator(
             cast_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, source_ref, cast_ref) = split_ref_value_for_cast_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -1972,20 +1973,14 @@ fn lower_block_terminator(
             state.consume_top(1)?;
             state.push_result(source_ref, *fail_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let else_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -2006,7 +2001,7 @@ fn lower_block_terminator(
             cast_type,
         } => {
             let ref_value = state.pop_one()?;
-            let ref_slot = frame.operand_slot(state.height());
+            let ref_slot = state.operand_slot(frame, state.height());
             let (cond_ref, source_ref, cast_ref) = split_ref_value_for_cast_test(
                 ref_value,
                 values.value_type(ref_value),
@@ -2019,20 +2014,14 @@ fn lower_block_terminator(
             let cond = emit_ref_test_condition(cond_ref, *cast_type, state, builder, values)?;
             state.push_result(cast_ref, *cast_type)?;
             let fallthrough = fallthrough_target(semantic_index, semantic.ops.len())?;
-            maybe_publish_live_window_for_targets(
-                &[fallthrough],
-                rewrite_cfg,
-                state,
-                frame,
-                planner,
-            );
+            maybe_publish_live_window_for_targets(&[fallthrough], cfg, state, frame, planner);
             let then_edge = next_edge(
                 semantic_index,
                 semantic.ops.len(),
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?;
@@ -2082,7 +2071,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -2093,7 +2082,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -2127,7 +2116,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -2138,7 +2127,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -2168,7 +2157,7 @@ fn lower_block_terminator(
             )?;
             maybe_publish_live_window_for_targets(
                 &[fallthrough_target(semantic_index, semantic.ops.len())?],
-                rewrite_cfg,
+                cfg,
                 state,
                 frame,
                 planner,
@@ -2179,7 +2168,7 @@ fn lower_block_terminator(
                 state,
                 frame,
                 values,
-                rewrite_cfg,
+                cfg,
                 block_params,
                 planner,
             )?))
@@ -2199,7 +2188,7 @@ fn lower_block_terminator(
         SemanticOpKind::Return { arity } => Ok(LoweredTerminator::new(SsaTerminator::Return {
             results: {
                 canonicalize_return_results(state, frame, values, *arity, &semantic.result_types);
-                return_results(frame, *arity)
+                return_results(*arity, &semantic.result_types)
             },
         })),
         SemanticOpKind::ReturnCallDirect {
@@ -2207,7 +2196,12 @@ fn lower_block_terminator(
             params,
             results,
         } => Ok(LoweredTerminator::new(lower_tail_call_direct(
-            *callee, *params, *results, frame, state,
+            *callee,
+            *params,
+            *results,
+            &semantic.result_types,
+            frame,
+            state,
         )?)),
         SemanticOpKind::ReturnCallIndirect {
             type_idx,
@@ -2216,14 +2210,26 @@ fn lower_block_terminator(
             params,
             results,
         } => Ok(LoweredTerminator::new(lower_tail_call_indirect(
-            *type_idx, *table_idx, *index64, *params, *results, frame, state,
+            *type_idx,
+            *table_idx,
+            *index64,
+            *params,
+            *results,
+            &semantic.result_types,
+            frame,
+            state,
         )?)),
         SemanticOpKind::ReturnCallRef {
             type_idx,
             params,
             results,
         } => Ok(LoweredTerminator::new(lower_tail_call_ref(
-            *type_idx, *params, *results, frame, state,
+            *type_idx,
+            *params,
+            *results,
+            &semantic.result_types,
+            frame,
+            state,
         )?)),
     }
 }
@@ -2241,7 +2247,7 @@ fn fallthrough_target(
 
 fn maybe_publish_live_window_for_targets(
     targets: &[SemanticTarget],
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     planner: &JointPlanner,
@@ -2252,8 +2258,7 @@ fn maybe_publish_live_window_for_targets(
     let max_target_spill_depth = targets
         .iter()
         .filter_map(|target| {
-            rewrite_cfg
-                .block_for_semantic_index(target.index().as_usize())
+            cfg.block_for_semantic_index(target.index().as_usize())
                 .map(|block| planner.target_entry(block))
         })
         .filter(|entry| entry.stack_height == state.height())
@@ -2264,24 +2269,22 @@ fn maybe_publish_live_window_for_targets(
         return;
     }
     let publish_count = max_target_spill_depth.saturating_sub(state.spill_depth()) as usize;
-    let base_slot = frame.operand_slot(state.spill_depth());
-    let prefix_values = state.live()[..publish_count].to_vec();
-    for (offset, value) in prefix_values.into_iter().enumerate() {
-        state
-            .ops
-            .push(SsaInst::spill(base_slot.advance(offset as u16), value));
+    for offset in 0..publish_count {
+        let slot = state.operand_slot(frame, state.spill_depth() + offset as u16);
+        let value = state.live()[offset];
+        state.ops.push(SsaInst::spill(slot, value));
     }
 }
 
 fn canonicalize_live_window_for_target(
     target: SemanticTarget,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
     planner: &JointPlanner,
 ) -> Result<(), WasmError> {
-    let target_block = rewrite_cfg
+    let target_block = cfg
         .block_for_semantic_index(target.index().as_usize())
         .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
     let target_entry = planner.target_entry(target_block);
@@ -2306,7 +2309,7 @@ fn goto_next(
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     planner: &JointPlanner,
 ) -> Result<SsaTerminator, WasmError> {
@@ -2316,10 +2319,21 @@ fn goto_next(
         state,
         frame,
         values,
-        rewrite_cfg,
+        cfg,
         block_params,
         planner,
     )?))
+}
+
+/// The edge into a block of a handler, which finds everything in the frame.
+fn edge_to_handler(cfg: &SemanticCfg, target: SemanticTarget) -> Result<SsaEdge, WasmError> {
+    let block = cfg
+        .block_for_semantic_index(target.index().as_usize())
+        .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
+    Ok(SsaEdge {
+        target: SsaTarget(block.0),
+        bindings: collections::Vec::new(),
+    })
 }
 
 fn next_edge(
@@ -2328,7 +2342,7 @@ fn next_edge(
     state: &mut BlockState,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     planner: &JointPlanner,
 ) -> Result<SsaEdge, WasmError> {
@@ -2342,7 +2356,7 @@ fn next_edge(
         EdgeMapping::Identity,
         frame,
         values,
-        rewrite_cfg,
+        cfg,
         block_params,
         planner,
     )
@@ -2363,11 +2377,11 @@ fn edge_to_target(
     mapping: EdgeMapping,
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     block_params: &[collections::Vec<SsaValue>],
     planner: &JointPlanner,
 ) -> Result<SsaEdge, WasmError> {
-    let target_block = rewrite_cfg
+    let target_block = cfg
         .block_for_semantic_index(target.index().as_usize())
         .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
     let target_entry = planner.target_entry(target_block);
@@ -2455,7 +2469,7 @@ fn edge_binding_values(
 
         match (param_ty, value_ty) {
             (ValueType::Ref(_), ValueType::Ref(_)) => {
-                let slot = frame.operand_slot(live_base.saturating_add(offset as u16));
+                let slot = state.operand_slot(frame, live_base.saturating_add(offset as u16));
                 state.ops.push(SsaInst::spill(slot, *value));
                 let rebound_value = values.fresh_typed(param_ty);
                 state.ops.push(SsaInst::fill(slot, rebound_value));
@@ -2494,10 +2508,10 @@ fn bind_values(
 fn payload_values_in_frame(
     target: SemanticTarget,
     arity: u16,
-    rewrite_cfg: &RewriteCfg,
+    cfg: &SemanticCfg,
     planner: &JointPlanner,
 ) -> Result<u16, WasmError> {
-    let target_block = rewrite_cfg
+    let target_block = cfg
         .block_for_semantic_index(target.index().as_usize())
         .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
     Ok(arity.saturating_sub(planner.target_entry(target_block).live_value_count()))
@@ -2517,28 +2531,27 @@ fn publish_payload_prefix(
     frame: FrameLayoutPlan,
     values: &mut ValueAlloc,
 ) -> Result<(), WasmError> {
-    let Some(span) = branch_payload(frame, state.height(), stack_drop, arity) else {
+    let Some(span) = branch_payload(frame, state, stack_drop, arity) else {
         return Ok(());
     };
     let live = (state.live().len() as u16).min(arity);
     let first_live = arity - live;
     let payload = state.top_values(live as usize)?;
+    let first = state.height() - arity;
     for index in 0..count {
         let value = if index >= first_live {
             payload[(index - first_live) as usize]
         } else if stack_drop == 0 {
             continue;
         } else {
-            let from = state.height() - arity + index;
+            let from = first + index;
             let value = values.fresh_typed(state.stack_type(from)?);
-            state
-                .ops
-                .push(SsaInst::fill(frame.operand_slot(from), value));
+            let slot = state.operand_slot(frame, from);
+            state.ops.push(SsaInst::fill(slot, value));
             value
         };
-        state
-            .ops
-            .push(SsaInst::spill(span.start.advance(index), value));
+        let slot = state.moved_slot(frame, first, index, span.start);
+        state.ops.push(SsaInst::spill(slot, value));
     }
     Ok(())
 }
@@ -2549,9 +2562,9 @@ fn publish_payload_prefix(
 /// still need, so the writes go in a bridge block on that branch's own edge.
 struct TakenEdges<'a> {
     frame: FrameLayoutPlan,
-    rewrite_cfg: &'a RewriteCfg,
+    cfg: &'a SemanticCfg,
     block_params: &'a [collections::Vec<SsaValue>],
-    planner: &'a JointPlanner,
+    planner: &'a JointPlanner<'a>,
     /// Id of the first bridge block.
     first_bridge: usize,
     bridges: collections::Vec<(SemanticTarget, u32, SsaBlock)>,
@@ -2566,8 +2579,8 @@ impl TakenEdges<'_> {
         state: &mut BlockState,
         values: &mut ValueAlloc,
     ) -> Result<SsaEdge, WasmError> {
-        let in_frame = payload_values_in_frame(target, arity, self.rewrite_cfg, self.planner)?;
-        let span = branch_payload(self.frame, state.height(), stack_drop, arity);
+        let in_frame = payload_values_in_frame(target, arity, self.cfg, self.planner)?;
+        let span = branch_payload(self.frame, state, stack_drop, arity);
         let live = (state.live().len() as u16).min(arity);
         // Values that are in the right slots already need no block of their own.
         let in_place = in_frame == 0 || stack_drop == 0 && in_frame <= arity - live;
@@ -2581,7 +2594,7 @@ impl TakenEdges<'_> {
                 },
                 self.frame,
                 values,
-                self.rewrite_cfg,
+                self.cfg,
                 self.block_params,
                 self.planner,
             );
@@ -2596,8 +2609,9 @@ impl TakenEdges<'_> {
         let index = match known {
             Some(index) => index,
             None => {
-                let block =
-                    self.bridge(target, stack_drop, span, in_frame, &payload, state, values)?;
+                let block = self.bridge(
+                    target, stack_drop, span.start, arity, in_frame, &payload, state, values,
+                )?;
                 self.bridges.push((target, stack_drop, block));
                 self.bridges.len() - 1
             }
@@ -2615,14 +2629,15 @@ impl TakenEdges<'_> {
         &self,
         target: SemanticTarget,
         stack_drop: u32,
-        span: FrameSpan,
+        start: FrameSlot,
+        arity: u16,
         in_frame: u16,
         payload: &[SsaValue],
         state: &BlockState,
         values: &mut ValueAlloc,
     ) -> Result<SsaBlock, WasmError> {
         let target_block = self
-            .rewrite_cfg
+            .cfg
             .block_for_semantic_index(target.index().as_usize())
             .ok_or_else(|| WasmError::invalid("edge target out of range"))?;
         let height = state.height().saturating_sub(stack_drop as u16);
@@ -2636,20 +2651,21 @@ impl TakenEdges<'_> {
             .map(|value| values.value_type(*value))
             .collect::<collections::Vec<_>>();
         let params = values.many_typed(&types);
-        let slot = |index: usize| span.start.advance(index as u16);
+        let first = state.height() - arity;
+        let slot = |index: usize| state.moved_slot(self.frame, first, index as u16, start);
         let mut ops = collections::Vec::with_capacity(in_frame as usize);
-        let first_live = span.count as usize - params.len();
+        let first_live = arity as usize - params.len();
         let mut arguments = collections::Vec::new();
-        for index in 0..span.count as usize {
+        for index in 0..arity as usize {
             let stored = index < in_frame as usize;
             let value = if index >= first_live {
                 params[index - first_live]
             } else if stored && stack_drop == 0 {
                 continue;
             } else {
-                let from = state.height() - span.count + index as u16;
+                let from = first + index as u16;
                 let value = values.fresh_typed(state.stack_type(from)?);
-                ops.push(SsaInst::fill(self.frame.operand_slot(from), value));
+                ops.push(SsaInst::fill(state.operand_slot(self.frame, from), value));
                 value
             };
             if stored {
@@ -2709,7 +2725,7 @@ fn return_scalar_or_frame(
     values: &mut ValueAlloc,
     result_types: &[ValueType],
 ) -> Result<SsaTerminator, WasmError> {
-    let Some(results) = return_results(frame, 1) else {
+    let Some(results) = return_results(1, result_types) else {
         return Ok(SsaTerminator::Return { results: None });
     };
     let ty = result_types.first().copied().unwrap_or(ValueType::I64);
@@ -2720,7 +2736,7 @@ fn return_scalar_or_frame(
         });
     }
     let stack_index = state.height().saturating_sub(1);
-    let slot = frame.operand_slot(stack_index);
+    let slot = state.operand_slot(frame, stack_index);
     let result = if let Some(value) = state.value_at_stack_index(stack_index) {
         SsaScalarResultLoc::Live { value, ty, slot }
     } else {
@@ -2746,7 +2762,7 @@ fn canonicalize_scalar_return_result(
         return;
     }
 
-    let src = frame.operand_slot(stack_index);
+    let src = state.operand_slot(frame, stack_index);
     if src == FrameSlot(0) {
         return;
     }
@@ -2765,19 +2781,18 @@ fn canonicalize_return_results(
     if arity == 0 {
         return;
     }
-    let src = frame.operand_slot(state.height().saturating_sub(arity));
-    let dst = FrameSlot(0);
+    let mut src = call_base_slot(frame, state, arity);
+    let mut dst = FrameSlot(0);
     if src == dst {
         return;
     }
     for offset in 0..arity as usize {
-        let value = values.fresh_typed(result_types.get(offset).copied().unwrap_or(ValueType::I64));
-        state
-            .ops
-            .push(SsaInst::fill(src.advance(offset as u16), value));
-        state
-            .ops
-            .push(SsaInst::spill(dst.advance(offset as u16), value));
+        let ty = result_types.get(offset).copied().unwrap_or(ValueType::I64);
+        let value = values.fresh_typed(ty);
+        state.ops.push(SsaInst::fill(src, value));
+        state.ops.push(SsaInst::spill(dst, value));
+        src = src.advance(value_slots(ty));
+        dst = dst.advance(value_slots(ty));
     }
 }
 

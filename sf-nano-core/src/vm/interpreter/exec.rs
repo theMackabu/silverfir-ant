@@ -31,11 +31,11 @@ use crate::module::Module;
 use crate::utils::limits::{Limitable, Limits};
 use crate::value_type::{AbstractHeapType, HeapType, RefType, ValueType};
 use crate::vm::engine::Engine;
-use crate::vm::entities::{segment_range, table_elements, Caller, GlobalInst, MemInst, TableInst};
+use crate::vm::entities::{table_elements, Caller, GlobalInst, MemInst, TableInst};
 use crate::vm::imports::{Import, ImportValue, ImportedFunction, ImportedGlobal};
 use crate::vm::link::{
-    ref_type_matches, FuncEntry, InstanceBackref, InstanceId, InstanceLease, InstanceToken,
-    LinkArenas, LinkRegistry, RefTypeOwner,
+    alloc_exn_in, drop_caught_exn_in, keep_exn_in, ref_type_matches, FuncEntry, InstanceBackref,
+    InstanceId, InstanceLease, InstanceToken, LinkArenas, LinkRegistry, RefTypeOwner,
 };
 use crate::vm::native_stack;
 use crate::vm::tag::TagIdentity;
@@ -1645,14 +1645,16 @@ impl InterpInstance {
                 .get(table_index)
                 .ok_or(WasmError::invalid("interp: element table out of range"))?
                 .entries
-                .len();
+                .len() as u64;
+            // The offset is guest-controlled, and that of a 64-bit table can be
+            // any u64, so the sum may overflow.
             let n = match &init {
                 ElementInit::FunctionIndexes(indices) => indices.len(),
                 ElementInit::InitExprs { exprs, .. } => exprs.len(),
-            };
-            let start = segment_range(off, n, len)
-                .ok_or(WasmError::trap("out of bounds table access"))?
-                .start;
+            } as u64;
+            if off.checked_add(n).is_none_or(|end| end > len) {
+                return Err(WasmError::trap("out of bounds table access"));
+            }
             match &init {
                 ElementInit::FunctionIndexes(idxs) => {
                     for (k, &fi) in idxs.iter().enumerate() {
@@ -1665,7 +1667,9 @@ impl InterpInstance {
                             table_index,
                             ref_to_machine_raw(handle, SLOT_GP_UNIT_BYTES),
                         );
-                        self.tables[table_index].entries.set(start + k, slot)?;
+                        self.tables[table_index]
+                            .entries
+                            .set(off as usize + k, slot)?;
                     }
                 }
                 ElementInit::InitExprs { exprs, .. } => {
@@ -1674,7 +1678,7 @@ impl InterpInstance {
                             table_index,
                             eval_const(&self.module, &self.function_handles, expr, &self.globals)?,
                         );
-                        self.tables[table_index].entries.set(start + k, v)?;
+                        self.tables[table_index].entries.set(off as usize + k, v)?;
                     }
                 }
             }
@@ -1711,9 +1715,15 @@ impl InterpInstance {
                 .memories
                 .get_mut(memory_index)
                 .ok_or(WasmError::trap("out of bounds memory access"))?;
-            let range = segment_range(off, init.len(), mem.len())
-                .ok_or(WasmError::trap("out of bounds memory access"))?;
-            mem.bytes_mut()[range].copy_from_slice(&init);
+            // It may overflow, as for the element segments.
+            if off
+                .checked_add(init.len() as u64)
+                .is_none_or(|end| end > mem.len() as u64)
+            {
+                return Err(WasmError::trap("out of bounds memory access"));
+            }
+            let off = off as usize;
+            mem.bytes_mut()[off..off + init.len()].copy_from_slice(&init);
             self.dropped_data[i] = true; // active segments drop after use
         }
         Ok(())
@@ -1745,16 +1755,12 @@ impl InterpInstance {
             // Imports execute at the Rust host boundary and have no dispatch
             // cells. Publish their index-preserving `None` slots without
             // constructing an engine whose handlers can never be entered.
-            self.funcs = Some(unlinked.publish(None));
+            self.funcs = Some(unlinked.publish());
             return Ok(());
         }
 
         let engine = NativeEngine::new();
         let mut scratch = LinkScratch::default();
-        #[cfg(test)]
-        let test_code = Some(unlinked.clone_code_for_oracle());
-        #[cfg(not(test))]
-        let test_code = None;
         let br_entry_count = unlinked.br_entry_count();
         let instrs = unlinked.take_code();
         let mut plan = LinkPlan::from_instr_arena(instrs, function_count, br_entry_count);
@@ -1918,7 +1924,7 @@ impl InterpInstance {
             }
         }
 
-        self.funcs = Some(unlinked.publish(test_code));
+        self.funcs = Some(unlinked.publish());
 
         self.native = Some(NativeState {
             engine,
@@ -2280,7 +2286,7 @@ impl InterpInstance {
             fields.push(raw_to_value_for_interp(value, ty)?);
         }
         let fields = self.canonicalize_exception_fields(fields, &params)?;
-        let exn = self.link_registry.alloc_exn(tag, fields);
+        let exn = alloc_exn_in(&self.link_registry.refs, tag, fields);
         Ok(PendingException { exn, tag })
     }
 
@@ -2337,7 +2343,7 @@ impl InterpInstance {
                     return Err(WasmError::trap("host threw mistyped exception"));
                 }
                 let args = self.canonicalize_exception_fields(args, &params)?;
-                let exn = self.link_registry.alloc_exn(tag, args);
+                let exn = alloc_exn_in(&self.link_registry.refs, tag, args);
                 Ok(PendingException { exn, tag })
             }
             other => Err(other),
@@ -2345,7 +2351,9 @@ impl InterpInstance {
     }
 
     #[inline]
-    fn uncaught_exception(pending: PendingException, world: usize) -> WasmError {
+    fn uncaught_exception(&self, pending: PendingException) -> WasmError {
+        keep_exn_in(&self.link_registry.refs, pending.exn);
+        let world = self.instance_backref().self_id().world();
         WasmError {
             repr: crate::error::ErrorRepr::Exception {
                 exn: crate::RefValue::from_vm(pending.exn, world),
@@ -2528,10 +2536,8 @@ impl InterpInstance {
                 Err(error) => {
                     let pending = access
                         .with_instance_mut(|instance| instance.pending_from_error(error))??;
-                    return Err(Self::uncaught_exception(
-                        pending,
-                        access.with_instance(|inst| inst.instance_backref().self_id().world())?,
-                    ));
+                    let uncaught = |instance: &InterpInstance| instance.uncaught_exception(pending);
+                    return Err(access.with_instance(uncaught)?);
                 }
             }
             results.copy_from_slice(&frame[..results.len()]);
@@ -2906,7 +2912,10 @@ impl InterpInstance {
             }
         }
         if handler.forwards_exn {
+            keep_exn_in(&self.link_registry.refs, pending.exn);
             target[payload_arity] = ref_to_machine_raw(pending.exn, SLOT_GP_UNIT_BYTES);
+        } else {
+            drop_caught_exn_in(&self.link_registry.refs, pending.exn);
         }
 
         act.pc = handler.target as usize;
@@ -2938,10 +2947,7 @@ impl InterpInstance {
             }
 
             let Some(parent) = saved.pop() else {
-                return Err(Self::uncaught_exception(
-                    pending,
-                    self.instance_backref().self_id().world(),
-                ));
+                return Err(self.uncaught_exception(pending));
             };
             ctx.ret_cursor = parent.ret_cursor;
             *act = parent.activation;
@@ -4664,6 +4670,7 @@ fn wasm_max_f64(a: f64, b: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::module::Module;
+    use crate::vm::interpreter::predecode::tests::{predecode_module, TestFunction};
     use core::cell::Cell;
     use std::format;
     use std::vec::Vec as StdVec;
@@ -4736,14 +4743,18 @@ mod tests {
         (bin, ())
     }
 
+    /// The functions of an instance with the instructions they were linked from.
+    fn predecoded(instance: &InterpInstance) -> Vec<Option<TestFunction>> {
+        predecode_module(&instance.module, &instance.tags).expect("predecoded before")
+    }
+
     fn linked_cell_for_op(
         instance: &InterpInstance,
         func_index: usize,
         op: Op,
     ) -> (&DCell, Instr, usize) {
-        let function = instance.functions()[func_index]
-            .as_ref()
-            .expect("defined function");
+        let functions = predecoded(instance);
+        let function = functions[func_index].as_ref().expect("defined function");
         let pc = function
             .code
             .iter()
@@ -5290,6 +5301,7 @@ mod tests {
         .expect("instantiate");
 
         {
+            let functions = predecoded(&inst);
             let native = inst.native.as_ref().expect("native state");
             assert!(native.plan.call_fixups_are_drained());
 
@@ -5308,7 +5320,7 @@ mod tests {
                     cells.as_ptr() as u64,
                     "cached function base must address its arena slice"
                 );
-                let predecoded = inst.functions()[func_index].as_ref().expect("defined body");
+                let predecoded = functions[func_index].as_ref().expect("defined body");
                 assert_eq!(cells.len(), predecoded.code.len() + 1);
                 next_cell_base = Some(base + (cells.len() * core::mem::size_of::<DCell>()) as u64);
 
@@ -5544,7 +5556,8 @@ mod tests {
         )
         .expect("instantiate");
         let run = inst.find_export("run").expect("run");
-        let pair = inst.functions()[run]
+        let functions = predecoded(&inst);
+        let pair = functions[run]
             .as_ref()
             .expect("predecoded body")
             .code
@@ -5594,10 +5607,8 @@ mod tests {
         )
         .expect("instantiate");
         let run = inst.find_export("run").expect("run");
-        let code = &inst.functions()[run]
-            .as_ref()
-            .expect("predecoded body")
-            .code;
+        let functions = predecoded(&inst);
+        let code = &functions[run].as_ref().expect("predecoded body").code;
         let pair = code
             .iter()
             .find(|ins| ins.op == Op::MovPair && ins.c == 1u64 << 32)

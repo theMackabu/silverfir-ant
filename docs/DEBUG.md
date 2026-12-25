@@ -89,7 +89,7 @@ Details that matter:
 Goal:
 
 - execute through the shared frontend pipeline
-- lower through target-independent `NativeIR`
+- lower through target-independent `MachineIR`
 - use a real architecture backend where available
 
 Today that means:
@@ -215,7 +215,7 @@ What they contain:
   - file offsets into `native_code.bin`
   - per-function planned groups
   - per-function full SSA-IR
-  - per-function full NativeIR
+  - per-function full MachineIR
 - `native_code.bin`
   - concatenated machine code bytes for the compiled module
 
@@ -223,7 +223,7 @@ Recommended workflow:
 
 1. record or inspect a hotspot symbol in `samply-for-ai`
 2. search that symbol in `native_index.txt`
-3. read the function’s SSA-IR and NativeIR sections
+3. read the function’s SSA-IR and MachineIR sections
 4. if needed, query the assembly for the same symbol from the profile
 
 ## Post-Processed Per-Function View

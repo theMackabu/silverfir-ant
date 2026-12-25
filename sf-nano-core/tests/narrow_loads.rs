@@ -189,3 +189,93 @@ fn narrow_equality_search_preserves_high_bits_branch_direction_and_traps() {
         }
     }
 }
+
+#[test]
+fn a_spilled_index_ignores_the_upper_half_of_a_wrapped_i64() {
+    // More values live across the call than there are registers, so the
+    // wrapped index goes through its frame slot before it addresses memory.
+    let locals: String = (0..24).map(|i| format!("(local $l{i} i32)")).collect();
+    let fill: String = (0..24)
+        .map(|i| format!("(local.set $l{i} (i32.add (local.get $seed) (i32.const {i})))"))
+        .collect();
+    let sum: String = (0..24)
+        .map(|i| format!("(local.set $s (i32.add (local.get $s) (local.get $l{i})))"))
+        .collect();
+    let wasm = wat::parse_str(format!(
+        r#"(module (memory 1)
+            (data (i32.const 64) "\2a\00\00\00\07\00\00\00")
+            (func $touch (param i32) (result i32)
+                (if (i32.eqz (local.get 0)) (then (return (i32.const 0))))
+                (call $touch (i32.sub (local.get 0) (i32.const 1))))
+            (func (export "run") (param $wide i64) (param $seed i32) (result i32 i32 i32 i64)
+                (local $index i32) (local $s i32) {locals}
+                (local.set $index (i32.wrap_i64 (local.get $wide)))
+                {fill}
+                (local.set $s (call $touch (i32.const 3)))
+                {sum}
+                (i32.load (local.get $index))
+                (i32.load offset=4 (local.get $index))
+                (local.get $s)
+                (local.get $wide)))"#
+    ))
+    .unwrap();
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+    for wide in [64, 0x7fff_ffff_0000_0040, -(1i64 << 32) + 64] {
+        assert_eq!(
+            instance
+                .invoke("run", &[Value::I64(wide), Value::I32(5)])
+                .unwrap()
+                .as_slice(),
+            &[
+                Value::I32(42),
+                Value::I32(7),
+                Value::I32(24 * 5 + 276),
+                Value::I64(wide),
+            ],
+            "{wide:#x}"
+        );
+    }
+}
+
+#[test]
+fn an_index_that_crosses_a_call_is_cleaned_without_touching_i64_values() {
+    // A sign-extending load leaves its upper half set. As an address, -16 is
+    // out of bounds; taken as 64 bits it would point just below memory.
+    let wasm = wat::parse_str(
+        r#"(module (memory 1)
+            (data (i32.const 0) "\f0") (data (i32.const 64) "\2a")
+            (table funcref (elem $peek $minus $wide))
+            (type $p (func (param i32) (result i32)))
+            (type $r (func (result i32)))
+            (type $w (func (param i64) (result i32 i64)))
+            (func $peek (type $p) (i32.load8_u (local.get 0)))
+            (func $minus (type $r) (i32.load8_s (i32.const 0)))
+            (func $wide (type $w)
+                (i32.load8_u (i32.wrap_i64 (local.get 0))) (local.get 0))
+            (func (export "argument") (result i32)
+                (call_indirect (type $p) (i32.load8_s (i32.const 0)) (i32.const 0)))
+            (func (export "result") (result i32)
+                (i32.load8_u (call_indirect (type $r) (i32.const 1))))
+            (func (export "wide") (param i64) (result i32 i64)
+                (call_indirect (type $w) (local.get 0) (i32.const 2))))"#,
+    )
+    .unwrap();
+    let engine = Engine::new(Config::new()).unwrap();
+    let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+    for name in ["argument", "result"] {
+        let error = instance.invoke(name, &[]).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("out of bounds"),
+            "{name}: {error:?}"
+        );
+    }
+    let wide = 0x7fff_ffff_0000_0040;
+    assert_eq!(
+        instance
+            .invoke("wide", &[Value::I64(wide)])
+            .unwrap()
+            .as_slice(),
+        &[Value::I32(42), Value::I64(wide)]
+    );
+}

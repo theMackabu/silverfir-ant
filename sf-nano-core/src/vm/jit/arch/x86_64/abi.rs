@@ -66,10 +66,10 @@ const REG_PLAN: RegPlan = RegPlan {
         X86Reg::R9,
         X86Reg::R10,
         X86Reg::RCX,
+        X86Reg::R11,
         X86Reg::R14,
         X86Reg::R15,
         X86Reg::R13,
-        X86Reg::R11,
     ],
     // x86_64 ordinary lowering sometimes requires these exact registers.
     // They are backend-owned and tracked locally, not handed out by regalloc.
@@ -89,6 +89,41 @@ const _: () = assert!(
     REG_PLAN.fp_dynamic.len() + REG_PLAN.fp_scratch.len() == 16,
     "FP register plan must account for all 16 XMM registers"
 );
+
+/// The GP dynamic registers saved around a C helper call, in push order. RAX
+/// and RDX are backend-owned, not dynamic. Win64 callees preserve RSI and RDI,
+/// which are saved there all the same.
+pub(super) const CALLER_CLOBBERED_GP_DYNAMIC: &[X86Reg] = &[
+    X86Reg::RSI,
+    X86Reg::RDI,
+    X86Reg::R8,
+    X86Reg::R9,
+    X86Reg::R10,
+    X86Reg::R11,
+    X86Reg::RCX,
+];
+
+const _: () = {
+    const fn contains(regs: &[X86Reg], reg: X86Reg) -> bool {
+        let mut n = 0;
+        while n < regs.len() {
+            if regs[n] as u8 == reg as u8 {
+                return true;
+            }
+            n += 1;
+        }
+        false
+    }
+    let mut n = 0;
+    while n < REG_PLAN.gp_dynamic.len() {
+        let reg = REG_PLAN.gp_dynamic[n];
+        assert!(
+            contains(CALLER_CLOBBERED_GP_DYNAMIC, reg) || contains(callconv::CALLEE_SAVED_GP, reg),
+            "a C call may change a dynamic register that is not saved around it"
+        );
+        n += 1;
+    }
+};
 
 #[inline]
 pub(super) fn callee_saved_gp_regs() -> &'static [X86Reg] {
@@ -117,14 +152,20 @@ pub(super) use super::callconv::{C_ARG0, C_ARG1, C_ARG2, C_RET0};
 pub(super) const W2W_GP_RET0: X86Reg = X86Reg::RDX;
 pub(super) const W2W_FP_RET0: u32 = REG_PLAN.fp_scratch[0];
 
+/// Merge source for VEX instructions whose upper result bits do not matter.
+/// Its last write must be cheap, or the reader waits for an unrelated result:
+/// lowering puts constants and masks here, never a quotient or square root.
+/// XMM0 will not do, since it carries call results.
+pub(super) const FP_MERGE_SOURCE: u32 = REG_PLAN.fp_scratch[1];
+
 // ── Derived config ───────────────────────────────────────────────────────────
 
 const SCALAR_CALL_SCRATCH_SLOTS: u16 = 3;
 
 // Lane-class widths over `REG_PLAN.gp_dynamic`, in positional order.
-const GP_VOLATILE_DYNAMIC: u8 = 6;
+const GP_VOLATILE_DYNAMIC: u8 = 7;
 const GP_PRESERVED_DYNAMIC: u8 = 3;
-const GP_INTERNAL_SCRATCH: u8 = 1;
+const GP_INTERNAL_SCRATCH: u8 = 0;
 const GP_ARG_LANES: u8 = 4;
 const FP_ARG_LANES: u8 = 4;
 
@@ -157,6 +198,7 @@ pub(crate) const fn compile_backend_config() -> BackendConfig {
     // r32-form instructions clear bits 63:32, so the peephole may drop
     // ZeroExtend32 index obligations whose index was defined by one.
     .with_gp32_zero_extending_defs()
+    .with_clean_i32_index_sources()
 }
 
 // ── Scratch pool construction ────────────────────────────────────────────────

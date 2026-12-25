@@ -5,6 +5,7 @@
 //! all emission logic lives in `inst.rs` and `control.rs` as inherent methods.
 
 use crate::collections;
+use tracked_alloc::collections::BTreeMap;
 
 #[cfg(sf_has_guard_pages)]
 use crate::vm::jit::machine::machine_ir::MachineAddr;
@@ -17,7 +18,10 @@ use crate::{
             MachineReturnAbi, MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue,
             MACHINE_CTX_REG, MACHINE_FP_REG, MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
         },
-        jit::runtime::{code::NativeRootEntry, code_buf::CodeBuffer, context::ctx_offset},
+        jit::runtime::{
+            code::NativeRootEntry, code_buf::CodeBuffer, common::NativeCallStatus,
+            context::ctx_offset,
+        },
     },
 };
 
@@ -87,6 +91,8 @@ pub(crate) struct X86_64Backend<'a> {
     /// Deduplicated scalar FP immediates, flushed after the function body as
     /// its literal pool and loaded RIP-relatively.
     pub(super) fp_literals: collections::Vec<u64>,
+    /// Where `fp_literals` holds each value.
+    fp_literal_index: BTreeMap<u64, usize>,
     pub(super) fp_literal_fixups: collections::Vec<FpLiteralFixup>,
     /// Peephole state: EFLAGS reflects this register's most recent ALU result
     /// at the recorded width, valid only while the text cursor
@@ -217,15 +223,12 @@ impl X86_64Backend<'_> {
     }
 
     pub(super) fn intern_fp_literal(&mut self, bits: u64) -> usize {
-        if let Some(index) = self
-            .fp_literals
-            .iter()
-            .position(|&existing| existing == bits)
-        {
-            return index;
+        let next = self.fp_literals.len();
+        let index = *self.fp_literal_index.entry(bits).or_insert(next);
+        if index == next {
+            self.fp_literals.push(bits);
         }
-        self.fp_literals.push(bits);
-        self.fp_literals.len() - 1
+        index
     }
 }
 
@@ -248,6 +251,7 @@ impl<'a> ArchBackend<'a> for X86_64Backend<'a> {
             gp_scratch: GpScratchPool::new(abi::gp_backend_owned_regs()),
             fp_scratch: abi::new_fp_scratch_pool(),
             fp_literals: collections::Vec::new(),
+            fp_literal_index: BTreeMap::new(),
             fp_literal_fixups: collections::Vec::new(),
             int_flags: None,
             pending_jump_tables: collections::Vec::new(),
@@ -735,6 +739,17 @@ impl<'a> ArchBackend<'a> for X86_64Backend<'a> {
 
     fn lower_trap(&mut self, kind: MachineTrapKind) {
         self.lower_trap_dispatch(kind);
+    }
+
+    fn lower_catch_stub(&mut self, handler: usize) {
+        enc::cmp_ri_32(
+            &mut self.core.text,
+            super::abi::C_RET0,
+            NativeCallStatus::Thrown as i32,
+        );
+        self.emit_jcc(Cc::E, handler);
+        let body_local_error_label = self.core.body_local_error_label;
+        self.emit_jmp(body_local_error_label);
     }
 
     fn lower_unconditional_branch(&mut self, label: usize) {

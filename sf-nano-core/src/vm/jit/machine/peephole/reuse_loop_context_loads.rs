@@ -13,7 +13,7 @@ use crate::vm::jit::machine::machine_ir::{
     MachineTerminator, MachineValue, MACHINE_CTX_REG,
 };
 
-use super::helpers::{inst_defines, store_may_alias};
+use super::helpers::{inst_defines, written_memory};
 
 #[derive(Clone, Copy)]
 struct ContextLoad {
@@ -144,39 +144,7 @@ fn same_load(kind: &MachineInstKind, load: ContextLoad) -> bool {
 }
 
 fn preserves_load(kind: &MachineInstKind, load: ContextLoad) -> bool {
-    if inst_defines(kind, load.dst) {
-        return false;
-    }
-    match kind {
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => false,
-        MachineInstKind::Store { addr, width, .. } => {
-            !store_may_alias(load.addr, load.width, *addr, *width)
-        }
-        MachineInstKind::CallRuntime(_)
-        | MachineInstKind::MemoryGrow { .. }
-        | MachineInstKind::TableGrow { .. }
-        | MachineInstKind::RefFunc { .. }
-        | MachineInstKind::RefAsNonNull { .. }
-        | MachineInstKind::RefAbsolutize { .. }
-        | MachineInstKind::RefEq { .. }
-        | MachineInstKind::RefI31 { .. }
-        | MachineInstKind::I31GetS { .. }
-        | MachineInstKind::I31GetU { .. }
-        | MachineInstKind::AnyConvertExtern { .. }
-        | MachineInstKind::ExternConvertAny { .. }
-        | MachineInstKind::RefTest { .. }
-        | MachineInstKind::RefCast { .. }
-        | MachineInstKind::StructNew { .. }
-        | MachineInstKind::StructNewDefault { .. }
-        | MachineInstKind::ArrayNew { .. }
-        | MachineInstKind::ArrayNewDefault { .. }
-        | MachineInstKind::ArrayNewFixed { .. }
-        | MachineInstKind::ArrayNewData { .. }
-        | MachineInstKind::ArrayNewElem { .. }
-        | MachineInstKind::EhAllocExnRef { .. } => false,
-        _ => true,
-    }
+    !inst_defines(kind, load.dst) && !written_memory(kind).may_change(load.addr, load.width)
 }
 
 fn terminator_targets(terminator: &MachineTerminator, target: MachineBlockId) -> bool {

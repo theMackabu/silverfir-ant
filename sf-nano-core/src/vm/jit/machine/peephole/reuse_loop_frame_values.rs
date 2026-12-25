@@ -18,10 +18,9 @@ use crate::vm::jit::machine::machine_ir::{
     MachineTerminator, MachineValue, MACHINE_FP_REG,
 };
 
-use super::helpers::store_may_alias;
-use super::hoist_loop_address_bases::{
-    block_index_for_id, block_mentions_reg, natural_loop_nodes, visit_edges, visit_edges_mut,
-    LoopGraph,
+use super::helpers::written_memory;
+use super::loop_graph::{
+    block_index_for_id, block_mentions_reg, visit_edges, visit_edges_mut, LoopGraph,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,18 +42,14 @@ pub(super) fn reuse_loop_frame_values(
         return;
     }
 
-    let latches_by_header = &loop_graph.latches_by_header;
-    let predecessors = &loop_graph.predecessors;
-
-    for header in (0..blocks.len()).rev() {
-        if latches_by_header[header].is_empty() {
-            continue;
-        }
-        let loop_nodes = natural_loop_nodes(header, &latches_by_header[header], predecessors);
-        if loop_nodes.iter().any(|&index| blocks[index].id == entry) {
-            continue;
-        }
-        try_reuse_one_frame_value(blocks, header, &loop_nodes, predecessors, entry);
+    for natural_loop in loop_graph.loops.iter().rev() {
+        try_reuse_one_frame_value(
+            blocks,
+            natural_loop.header,
+            &natural_loop.nodes,
+            &loop_graph.predecessors,
+            entry,
+        );
     }
 }
 
@@ -71,12 +66,13 @@ fn try_reuse_one_frame_value(
     }
 
     let mut exit_targets = collections::Vec::new();
+    let mut is_exit = collections::vec![false; blocks.len()];
     for &source in loop_nodes {
         visit_edges(&blocks[source].terminator, |edge| {
             let Some(target) = block_index_for_id(blocks, edge.target) else {
                 return;
             };
-            if !in_loop[target] && !exit_targets.contains(&target) {
+            if !in_loop[target] && !core::mem::replace(&mut is_exit[target], true) {
                 exit_targets.push(target);
             }
         });
@@ -173,22 +169,29 @@ fn try_reuse_one_frame_value(
         blocks[target].params.push(carry_param);
     }
 
-    let loop_ids: collections::Vec<_> = loop_nodes.iter().map(|&index| blocks[index].id).collect();
-    let exit_ids: collections::Vec<_> =
-        exit_targets.iter().map(|&index| blocks[index].id).collect();
+    // Sorted, because every edge of the function is looked up in both.
+    let sorted_ids = |indices: &[usize]| {
+        let mut ids: collections::Vec<_> =
+            indices.iter().map(|&index| blocks[index].id.0).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let loop_ids = sorted_ids(loop_nodes);
+    let exit_ids = sorted_ids(&exit_targets);
     for source in 0..blocks.len() {
         let source_inside = in_loop[source];
         let entry_seed = entry_sources
-            .iter()
-            .find_map(|(entry, seed)| (*entry == source).then_some(*seed));
+            .binary_search_by_key(&source, |&(entry, _)| entry)
+            .ok()
+            .map(|index| entry_sources[index].1);
         visit_edges_mut(&mut blocks[source].terminator, |edge| {
-            if loop_ids.contains(&edge.target) {
+            if loop_ids.binary_search(&edge.target.0).is_ok() {
                 edge.args.push(if source_inside {
                     MachineValue::Reg(load.dst)
                 } else {
                     entry_seed.expect("validated natural-loop entry seed")
                 });
-            } else if source_inside && exit_ids.contains(&edge.target) {
+            } else if source_inside && exit_ids.binary_search(&edge.target.0).is_ok() {
                 edge.args.push(MachineValue::Reg(load.dst));
             }
         });
@@ -237,18 +240,14 @@ fn loop_preserves_frame_value(
 ) -> bool {
     loop_nodes.iter().all(|&index| {
         let block = &blocks[index];
-        block.ops.iter().all(|inst| match inst.kind {
-            #[cfg(sf_has_simd)]
-            MachineInstKind::SimdStore { .. } | MachineInstKind::SimdStoreLane { .. } => false,
-            MachineInstKind::Store { addr, width, .. } => {
-                !store_may_alias(load.addr, load.width, addr, width)
-            }
-            MachineInstKind::CallRuntime(_) => false,
-            _ => true,
-        }) && !matches!(
-            block.terminator,
-            MachineTerminator::Call { .. } | MachineTerminator::TailCall { .. }
-        )
+        block
+            .ops
+            .iter()
+            .all(|inst| !written_memory(&inst.kind).may_change(load.addr, load.width))
+            && !matches!(
+                block.terminator,
+                MachineTerminator::Call { .. } | MachineTerminator::TailCall { .. }
+            )
     })
 }
 
@@ -344,11 +343,10 @@ mod tests {
         let carried = MachineReg(5);
         let mut blocks = reusable_frame_loop();
 
-        let loop_graph =
-            crate::vm::jit::machine::peephole::hoist_loop_address_bases::analyze_loop_graph(
-                &blocks,
-                MachineBlockId(0),
-            );
+        let loop_graph = crate::vm::jit::machine::peephole::loop_graph::analyze_loop_graph(
+            &blocks,
+            MachineBlockId(0),
+        );
         reuse_loop_frame_values(&mut blocks, &loop_graph, MachineBlockId(0));
 
         assert_eq!(
@@ -389,9 +387,7 @@ mod tests {
         let before = blocks.clone();
         let entry = MachineBlockId(1);
         let loop_graph =
-            crate::vm::jit::machine::peephole::hoist_loop_address_bases::analyze_loop_graph(
-                &blocks, entry,
-            );
+            crate::vm::jit::machine::peephole::loop_graph::analyze_loop_graph(&blocks, entry);
 
         reuse_loop_frame_values(&mut blocks, &loop_graph, entry);
 
@@ -411,9 +407,7 @@ mod tests {
         blocks[3].terminator = MachineTerminator::Jump(edge(0, &[source, cond]));
         let before = blocks.clone();
         let loop_graph =
-            crate::vm::jit::machine::peephole::hoist_loop_address_bases::analyze_loop_graph(
-                &blocks, entry,
-            );
+            crate::vm::jit::machine::peephole::loop_graph::analyze_loop_graph(&blocks, entry);
 
         reuse_loop_frame_values(&mut blocks, &loop_graph, entry);
 
@@ -499,6 +493,7 @@ mod tests {
 
         super::super::optimize(
             &mut program,
+            &[],
             BackendConfig::new(8, 8, 0, 0).with_gp32_zero_extending_defs(),
         );
 

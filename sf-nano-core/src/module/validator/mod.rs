@@ -29,6 +29,8 @@ use super::entities::{Data, Element};
 
 mod expressions;
 mod functions;
+#[cfg(sf_has_std)]
+mod parallel;
 
 pub(crate) struct Validator<'a> {
     module: &'a Module,
@@ -39,7 +41,19 @@ impl<'a> Validator<'a> {
         Validator { module }
     }
 
-    pub(crate) fn validate(&mut self) -> Result<(), WasmError> {
+    pub(crate) fn validate(&self) -> Result<(), WasmError> {
+        self.validate_with(|| false)
+    }
+
+    /// Validate the module that `bin` parses to, its function bodies on
+    /// several threads where that is faster. Reports what `validate` reports.
+    #[cfg(sf_has_std)]
+    pub(crate) fn validate_in_parallel(&self, bin: &[u8]) -> Result<(), WasmError> {
+        self.validate_with(|| parallel::all_bodies_valid(self.module, bin))
+    }
+
+    /// `bodies_known_valid` runs once everything that bodies refer to is valid.
+    fn validate_with(&self, bodies_known_valid: impl FnOnce() -> bool) -> Result<(), WasmError> {
         self.module.ensure_simd_supported()?;
 
         if self.module.version() != 1 {
@@ -69,33 +83,9 @@ impl<'a> Validator<'a> {
             }
         }
 
-        // Phase 2: Validate function bodies. `ref.func` inside a body is
-        // only valid for a function declared outside all bodies, and that
-        // declared set is exactly the escapable set the runtime registers.
-        let declared_functions = self.module.escapable_functions()?;
-        {
-            // The scratch buffers belong to this validation pass, and are
-            // dropped before validating the remaining module initializers.
-            let mut reusable = None;
-            for function in self.module.functions().iter().filter(|f| !f.is_import()) {
-                let spec = function.spec().ok_or_else(|| {
-                    WasmError::invalid("Function validation failed: not a local function")
-                })?;
-                let validator = match &mut reusable {
-                    Some(validator) => {
-                        FunctionValidator::reset(validator, spec)?;
-                        validator
-                    }
-                    empty @ None => empty.insert(FunctionValidator::new(
-                        self.module,
-                        spec,
-                        &declared_functions,
-                    )?),
-                };
-                let mut decoder = op_decoder::Decoder::new(spec.code());
-                decoder.add_handler(validator);
-                decoder.decode_function()?;
-            }
+        // Phase 2: Validate function bodies.
+        if !bodies_known_valid() {
+            self.validate_bodies(0..self.module.functions().len())?;
         }
 
         // Phase 3: Export name uniqueness
@@ -232,6 +222,39 @@ impl<'a> Validator<'a> {
             }
         })?;
 
+        Ok(())
+    }
+
+    /// Validate the bodies of the functions at `indices`, skipping imports.
+    fn validate_bodies(&self, indices: impl Iterator<Item = usize>) -> Result<(), WasmError> {
+        // `ref.func` inside a body is only valid for a function declared
+        // outside all bodies, and that declared set is exactly the escapable
+        // set the runtime registers.
+        let declared_functions = self.module.escapable_functions()?;
+        // One set of scratch buffers serves all these bodies.
+        let mut reusable = None;
+        for function in indices.map(|index| &self.module.functions()[index]) {
+            if function.is_import() {
+                continue;
+            }
+            let spec = function.spec().ok_or_else(|| {
+                WasmError::invalid("Function validation failed: not a local function")
+            })?;
+            let validator = match &mut reusable {
+                Some(validator) => {
+                    FunctionValidator::reset(validator, spec)?;
+                    validator
+                }
+                empty @ None => empty.insert(FunctionValidator::new(
+                    self.module,
+                    spec,
+                    &declared_functions,
+                )?),
+            };
+            let mut decoder = op_decoder::Decoder::new(spec.code());
+            decoder.add_handler(validator);
+            decoder.decode_function()?;
+        }
         Ok(())
     }
 

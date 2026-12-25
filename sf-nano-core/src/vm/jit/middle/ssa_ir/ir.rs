@@ -37,7 +37,7 @@ use crate::value_type::ValueType;
 
 use super::target::SsaTarget;
 use crate::vm::jit::middle::cell::CellId;
-use crate::vm::jit::middle::frame::{FrameSlot, FrameSpan};
+use crate::vm::jit::middle::frame::{slots_of, FrameSlot, FrameSpan};
 use crate::vm::jit::wasm::primitive_op::{self, PrimitiveOpKind};
 
 /// One SSA value in prepared SSA-IR. `SsaValue::NONE` is a sentinel.
@@ -656,6 +656,11 @@ impl SsaProgram {
         if let Some(idx) = self.primitive_pool.iter().position(|k| k == &kind) {
             return Ok(idx as u32);
         }
+        self.push_primitive(kind)
+    }
+
+    /// The same for an op that the pool does not hold yet.
+    pub(crate) fn push_primitive(&mut self, kind: PrimitiveOpKind) -> Result<u32, WasmError> {
         if self.primitive_pool.len() >= SsaOp::MAX_PRIMITIVE_POOL {
             return Err(WasmError::internal(
                 "SSA-IR primitive op pool overflow: function has more distinct primitive ops than a u16 opcode can address",
@@ -891,7 +896,7 @@ pub(crate) struct SsaCallArgs {
 impl SsaCallArgs {
     #[inline]
     pub(crate) fn frame_span(&self) -> FrameSpan {
-        FrameSpan::new(self.frame_base, self.total_params)
+        FrameSpan::new(self.frame_base, slots_of(&self.param_types))
     }
 }
 
@@ -960,6 +965,32 @@ pub(crate) enum SsaCallOp {
         results: FrameSpan,
         result_types: collections::Vec<ValueType>,
     },
+    Exception(ExceptionOp),
+}
+
+/// Runtime operations on the exception in flight. They are calls because
+/// nothing survives them in a register. Their operands are in the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExceptionOp {
+    /// Put the exception a reference names in flight.
+    Raise { exnref: FrameSlot },
+    /// Let the first of `clauses` that matches catch the exception in flight.
+    /// The result is its number, or one more than the last if none does. With
+    /// `may_leave` the exception then leaves the function instead.
+    Take {
+        clauses: collections::Vec<CatchClause>,
+        may_leave: bool,
+    },
+}
+
+/// A clause for the tag `tag_idx`, or for any tag if that is `None`. It writes
+/// the payload and the reference to the frame; the spans are empty for what is
+/// not wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CatchClause {
+    pub(crate) tag_idx: Option<u32>,
+    pub(crate) payload: FrameSpan,
+    pub(crate) reference: FrameSpan,
 }
 
 /// Explicit CFG terminator.
@@ -974,6 +1005,12 @@ pub(crate) enum SsaTerminator {
     BrTable {
         index: SsaValue,
         entries: collections::Vec<SsaEdge>,
+    },
+    /// The block's last call leaves through `handler` if it lets an exception
+    /// out. That edge binds nothing: only the frame is left at that point.
+    OnThrow {
+        next: SsaEdge,
+        handler: SsaEdge,
     },
     Return {
         results: Option<FrameSpan>,

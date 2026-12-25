@@ -15,8 +15,8 @@ use crate::vm::jit::machine::machine_ir::{
     MachineMemWidth, MachineProgram, MachineReg, MachineTerminator, MachineValue,
 };
 
-use super::helpers::{call_results_define_reg, store_may_alias, unknown_store_may_alias};
-use super::hoist_loop_address_bases::{block_index_for_id, visit_edges};
+use super::helpers::{call_results_define_reg, written_memory};
+use super::loop_graph::{block_index_for_id, visit_edges};
 
 #[derive(Clone, Copy)]
 struct TrackedSpill {
@@ -207,7 +207,12 @@ impl SignExtState {
     }
 
     fn apply_inst(&mut self, kind: &MachineInstKind) {
-        self.forget_overwritten_spills(kind);
+        if !self.spills.is_empty() {
+            let written = written_memory(kind);
+            self.spills
+                .retain(|spill| !written.may_change(spill.addr, MachineMemWidth::U32));
+            kind.for_each_defined_reg(|reg| self.spills.retain(|spill| spill.addr.base != reg));
+        }
         match kind {
             MachineInstKind::IntBinary {
                 op: MachineIntBinaryOp::ShrS,
@@ -288,40 +293,6 @@ impl SignExtState {
                 });
             }
         }
-    }
-
-    /// Drop the spills whose slot `kind` may write or whose base it redefines.
-    /// An instruction that is not known to leave the frame alone, such as a
-    /// runtime call, ends them all.
-    fn forget_overwritten_spills(&mut self, kind: &MachineInstKind) {
-        if self.spills.is_empty() {
-            return;
-        }
-        match kind {
-            MachineInstKind::Store { addr, width, .. } => self
-                .spills
-                .retain(|spill| !store_may_alias(spill.addr, MachineMemWidth::U32, *addr, *width)),
-            MachineInstKind::IndexedStore { .. } => self
-                .spills
-                .retain(|spill| !unknown_store_may_alias(spill.addr.base)),
-            MachineInstKind::Move { .. }
-            | MachineInstKind::Load { .. }
-            | MachineInstKind::IndexedLoad { .. }
-            | MachineInstKind::IntUnary { .. }
-            | MachineInstKind::IntBinary { .. }
-            | MachineInstKind::IntBinaryShifted { .. }
-            | MachineInstKind::BitfieldExtractU { .. }
-            | MachineInstKind::IntCompare { .. }
-            | MachineInstKind::TestBits { .. }
-            | MachineInstKind::Select { .. }
-            | MachineInstKind::Int64PairBinary { .. }
-            | MachineInstKind::Int64PairUnary { .. }
-            | MachineInstKind::Int64PairShift { .. }
-            | MachineInstKind::Int64PairCompare { .. }
-            | MachineInstKind::Int64MulFromSignExt32 { .. } => {}
-            _ => self.spills.clear(),
-        }
-        kind.for_each_defined_reg(|reg| self.spills.retain(|spill| spill.addr.base != reg));
     }
 
     fn output_pairs(&self) -> collections::Vec<SignExtPair> {

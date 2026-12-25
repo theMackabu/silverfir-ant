@@ -184,6 +184,11 @@ mod imp {
     fn hash_globals(module: &ModuleInst) -> u64 {
         let mut hasher = Fnv64::default();
         for global in &module.globals {
+            #[cfg(sf_has_simd)]
+            if global.value_type == ValueType::V128 {
+                hasher.write(&global.vector());
+                continue;
+            }
             hasher.write_u64(canonicalize_raw(global.raw(), global.value_type));
         }
         hasher.finish()

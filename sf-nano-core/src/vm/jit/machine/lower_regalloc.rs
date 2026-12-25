@@ -8,20 +8,19 @@ use crate::{
     vm::{
         jit::backend::BackendConfig,
         jit::machine::machine_ir::{
-            machine_ptr_width, machine_word_int_width, MachineAddr, MachineArgSrc,
-            MachineArgSrcPair, MachineBlockParam, MachineBranchCond, MachineCallArgs,
-            MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineConvertOp,
-            MachineEdge, MachineFloatWidth, MachineInst, MachineInstKind, MachineIntWidth,
-            MachineMemWidth, MachineParamLoc, MachineReg, MachineRegOwner, MachineResultDst,
-            MachineResultSrc, MachineReturnValue, MachineStorageType, MachineTerminator,
-            MachineValue, MACHINE_CTX_REG, MACHINE_FIXED_REG_COUNT, MACHINE_FP_REG,
-            MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
+            machine_ptr_width, machine_word_int_width, MachineAddr, MachineBlockParam,
+            MachineConvertOp, MachineFloatWidth, MachineInst, MachineInstKind, MachineIntWidth,
+            MachineMemWidth, MachineParamLoc, MachineReg, MachineRegOwner, MachineStorageType,
+            MachineTerminator, MachineValue, MACHINE_CTX_REG, MACHINE_FIXED_REG_COUNT,
+            MACHINE_FP_REG, MACHINE_MEM0_BASE_REG, MACHINE_MEM0_SIZE_REG,
         },
+        jit::middle::frame::FrameSlot,
         jit::middle::ssa_ir::ir::{DecodedOperand, SsaOperand, SsaProgram, SsaValue},
     },
 };
 
 use super::lower_context::BlockLowerContext;
+use super::peephole::helpers::{visit_inst_source_regs, visit_terminator_source_regs};
 
 // ---------------------------------------------------------------------------
 // MachineRegFile — unified dynamic register banks used by lowering
@@ -31,6 +30,7 @@ use super::lower_context::BlockLowerContext;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParamRegisters {
     pub param_index: u16,
+    pub slot: FrameSlot,
     pub lo: MachineReg,
     pub hi: Option<MachineReg>,
     pub ty: MachineStorageType,
@@ -123,11 +123,13 @@ impl MachineRegFile {
                 param_index,
                 lane,
                 ty,
+                ..
             } => (param_index, gp(lane)?, None, ty),
             MachineParamLoc::GpArgPair {
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => (
                 param_index,
                 gp(lo_lane)?,
@@ -138,6 +140,7 @@ impl MachineRegFile {
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
                 let reg = self.fp_dynamic(usize::from(lane)).ok_or_else(|| {
                     WasmError::internal("internal FP argument lane exceeds dynamic register budget")
@@ -147,6 +150,7 @@ impl MachineRegFile {
         };
         Ok(Some(ParamRegisters {
             param_index,
+            slot: loc.slot(),
             lo,
             hi,
             ty,
@@ -505,7 +509,7 @@ impl<'a> BlockLowerContext<'a> {
                 }
             });
         }
-        visit_term_source_regs(continuation_term, |reg| {
+        visit_terminator_source_regs(continuation_term, |reg| {
             if self.is_linear_value_reg(reg) && !defined_so_far.contains(&reg) {
                 push_unique_param(
                     &mut params,
@@ -1026,497 +1030,6 @@ pub(super) fn append_machine_block_params_for_value(
     }
 }
 
-fn visit_inst_source_regs(kind: &MachineInstKind, mut visit: impl FnMut(MachineReg)) {
-    match kind {
-        MachineInstKind::Move { src, .. } => visit_value_reg(src, &mut visit),
-        MachineInstKind::FloatConst { .. } => {}
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128Const { .. } => {}
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { raw, .. } => visit_value_reg(raw, &mut visit),
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128ToRaw { src, .. } => visit_value_reg(src, &mut visit),
-        MachineInstKind::Load { addr, .. } => visit(addr.base),
-        MachineInstKind::Store { addr, src, .. } => {
-            visit(addr.base);
-            visit_value_reg(src, &mut visit);
-        }
-        MachineInstKind::IndexedLoad { base, index, .. } => {
-            visit(*base);
-            visit(*index);
-        }
-        MachineInstKind::IndexedStore {
-            base, index, src, ..
-        } => {
-            visit(*base);
-            visit(*index);
-            visit_value_reg(src, &mut visit);
-        }
-        MachineInstKind::IntUnary { src, .. }
-        | MachineInstKind::FloatUnary { src, .. }
-        | MachineInstKind::Convert { src, .. } => visit_value_reg(src, &mut visit),
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdUnary { src, .. } | MachineInstKind::SimdExtractLane { src, .. } => {
-            visit_value_reg(src, &mut visit)
-        }
-        MachineInstKind::IntBinary { lhs, rhs, .. }
-        | MachineInstKind::IntCompare { lhs, rhs, .. }
-        | MachineInstKind::FloatBinary { lhs, rhs, .. }
-        | MachineInstKind::FloatCompare { lhs, rhs, .. } => {
-            visit_value_reg(lhs, &mut visit);
-            visit_value_reg(rhs, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdBinary { lhs, rhs, .. } => {
-            visit_value_reg(lhs, &mut visit);
-            visit_value_reg(rhs, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdTernary { a, b, c, .. } => {
-            visit_value_reg(a, &mut visit);
-            visit_value_reg(b, &mut visit);
-            visit_value_reg(c, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdShift { vector, shift, .. } => {
-            visit_value_reg(vector, &mut visit);
-            visit_value_reg(shift, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdReplaceLane { vector, scalar, .. } => {
-            visit_value_reg(vector, &mut visit);
-            visit_value_reg(scalar, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdShuffle { lhs, rhs, .. } => {
-            visit_value_reg(lhs, &mut visit);
-            visit_value_reg(rhs, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdLoad { addr, .. } => visit(addr.base),
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdStore { addr, src, .. } => {
-            visit(addr.base);
-            visit_value_reg(src, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdLoadLane { addr, vector, .. } => {
-            visit(addr.base);
-            visit_value_reg(vector, &mut visit);
-        }
-        #[cfg(sf_has_simd)]
-        MachineInstKind::SimdStoreLane { addr, vector, .. } => {
-            visit(addr.base);
-            visit_value_reg(vector, &mut visit);
-        }
-        MachineInstKind::Int64PairBinary {
-            lhs_lo,
-            lhs_hi,
-            rhs_lo,
-            rhs_hi,
-            ..
-        } => {
-            visit_value_reg(lhs_lo, &mut visit);
-            visit_value_reg(lhs_hi, &mut visit);
-            visit_value_reg(rhs_lo, &mut visit);
-            visit_value_reg(rhs_hi, &mut visit);
-        }
-        MachineInstKind::Int64PairUnary { src_lo, src_hi, .. } => {
-            visit_value_reg(src_lo, &mut visit);
-            visit_value_reg(src_hi, &mut visit);
-        }
-        MachineInstKind::Int64PairDivRem {
-            lhs_lo,
-            lhs_hi,
-            rhs_lo,
-            rhs_hi,
-            ..
-        } => {
-            visit_value_reg(lhs_lo, &mut visit);
-            visit_value_reg(lhs_hi, &mut visit);
-            visit_value_reg(rhs_lo, &mut visit);
-            visit_value_reg(rhs_hi, &mut visit);
-        }
-        MachineInstKind::Int64PairShift {
-            lhs_lo,
-            lhs_hi,
-            rhs,
-            ..
-        } => {
-            visit_value_reg(lhs_lo, &mut visit);
-            visit_value_reg(lhs_hi, &mut visit);
-            visit_value_reg(rhs, &mut visit);
-        }
-        MachineInstKind::Int64MulFromSignExt32 { lhs, rhs, .. } => {
-            visit_value_reg(lhs, &mut visit);
-            visit_value_reg(rhs, &mut visit);
-        }
-        MachineInstKind::Int64PairCompare {
-            lhs_lo,
-            lhs_hi,
-            rhs_lo,
-            rhs_hi,
-            ..
-        } => {
-            visit_value_reg(lhs_lo, &mut visit);
-            visit_value_reg(lhs_hi, &mut visit);
-            visit_value_reg(rhs_lo, &mut visit);
-            visit_value_reg(rhs_hi, &mut visit);
-        }
-        MachineInstKind::ConvertI64PairToFloat { src_lo, src_hi, .. } => {
-            visit_value_reg(src_lo, &mut visit);
-            visit_value_reg(src_hi, &mut visit);
-        }
-        MachineInstKind::ConvertFloatToI64Pair { src, .. }
-        | MachineInstKind::ReinterpretF64ToI64Pair { src, .. } => {
-            visit_value_reg(src, &mut visit);
-        }
-        MachineInstKind::ReinterpretI64PairToF64 { src_lo, src_hi, .. } => {
-            visit_value_reg(src_lo, &mut visit);
-            visit_value_reg(src_hi, &mut visit);
-        }
-        MachineInstKind::Select {
-            on_true,
-            on_false,
-            cond,
-            ..
-        } => {
-            visit_value_reg(on_true, &mut visit);
-            visit_value_reg(on_false, &mut visit);
-            visit_value_reg(cond, &mut visit);
-        }
-        MachineInstKind::BitfieldExtractU { src, .. } => visit(*src),
-        MachineInstKind::IntBinaryShifted { lhs, rhs, .. } => {
-            visit(*lhs);
-            visit(*rhs);
-        }
-        MachineInstKind::TestBits { src, mask, .. } => {
-            visit(*src);
-            visit_value_reg(mask, &mut visit);
-        }
-        MachineInstKind::TrapIf { cond, .. } => {
-            visit_branch_cond_regs(cond, &mut visit);
-        }
-        MachineInstKind::CallRuntime(_) => {}
-        MachineInstKind::RefFunc { .. } => {}
-        MachineInstKind::StructNew { fields, .. } => {
-            for (value_lo, value_hi) in fields {
-                visit_value_reg(value_lo, &mut visit);
-                if let Some(value_hi) = value_hi {
-                    visit_value_reg(value_hi, &mut visit);
-                }
-            }
-        }
-        MachineInstKind::StructNewDefault { .. } => {}
-        MachineInstKind::RefAsNonNull { src, .. }
-        | MachineInstKind::RefAbsolutize { src, .. }
-        | MachineInstKind::RefI31 { src, .. }
-        | MachineInstKind::I31GetS { src, .. }
-        | MachineInstKind::I31GetU { src, .. }
-        | MachineInstKind::AnyConvertExtern { src, .. }
-        | MachineInstKind::ExternConvertAny { src, .. }
-        | MachineInstKind::RefTest { src, .. }
-        | MachineInstKind::RefCast { src, .. }
-        | MachineInstKind::StructGet { src, .. }
-        | MachineInstKind::ArrayNewDefault { length: src, .. }
-        | MachineInstKind::ArrayLen { src, .. } => {
-            visit_value_reg(src, &mut visit);
-        }
-        MachineInstKind::ArrayNew {
-            init_lo,
-            init_hi,
-            length,
-            ..
-        } => {
-            visit_value_reg(init_lo, &mut visit);
-            if let Some(init_hi) = init_hi {
-                visit_value_reg(init_hi, &mut visit);
-            }
-            visit_value_reg(length, &mut visit);
-        }
-        MachineInstKind::ArrayNewFixed { elements, .. } => {
-            for (value_lo, value_hi) in elements {
-                visit_value_reg(value_lo, &mut visit);
-                if let Some(value_hi) = value_hi {
-                    visit_value_reg(value_hi, &mut visit);
-                }
-            }
-        }
-        MachineInstKind::ArrayNewData { src, len, .. }
-        | MachineInstKind::ArrayNewElem { src, len, .. } => {
-            visit_value_reg(src, &mut visit);
-            visit_value_reg(len, &mut visit);
-        }
-        MachineInstKind::RefEq { lhs, rhs, .. } => {
-            visit_value_reg(lhs, &mut visit);
-            visit_value_reg(rhs, &mut visit);
-        }
-        MachineInstKind::ArrayGet { ref_src, index, .. } => {
-            visit_value_reg(ref_src, &mut visit);
-            visit_value_reg(index, &mut visit);
-        }
-        MachineInstKind::ArraySet {
-            ref_src,
-            index,
-            value_lo,
-            value_hi,
-            ..
-        } => {
-            visit_value_reg(ref_src, &mut visit);
-            visit_value_reg(index, &mut visit);
-            visit_value_reg(value_lo, &mut visit);
-            if let Some(value_hi) = value_hi {
-                visit_value_reg(value_hi, &mut visit);
-            }
-        }
-        MachineInstKind::ArrayFill {
-            ref_src,
-            index,
-            value_lo,
-            value_hi,
-            len,
-            ..
-        } => {
-            visit_value_reg(ref_src, &mut visit);
-            visit_value_reg(index, &mut visit);
-            visit_value_reg(value_lo, &mut visit);
-            if let Some(value_hi) = value_hi {
-                visit_value_reg(value_hi, &mut visit);
-            }
-            visit_value_reg(len, &mut visit);
-        }
-        MachineInstKind::ArrayCopy {
-            dst_ref,
-            dst_index,
-            src_ref,
-            src_index,
-            len,
-            ..
-        } => {
-            visit_value_reg(dst_ref, &mut visit);
-            visit_value_reg(dst_index, &mut visit);
-            visit_value_reg(src_ref, &mut visit);
-            visit_value_reg(src_index, &mut visit);
-            visit_value_reg(len, &mut visit);
-        }
-        MachineInstKind::ArrayInitData {
-            ref_src,
-            dst_index,
-            src_index,
-            len,
-            ..
-        }
-        | MachineInstKind::ArrayInitElem {
-            ref_src,
-            dst_index,
-            src_index,
-            len,
-            ..
-        } => {
-            visit_value_reg(ref_src, &mut visit);
-            visit_value_reg(dst_index, &mut visit);
-            visit_value_reg(src_index, &mut visit);
-            visit_value_reg(len, &mut visit);
-        }
-        MachineInstKind::StructSet {
-            ref_src,
-            value_lo,
-            value_hi,
-            ..
-        } => {
-            visit_value_reg(ref_src, &mut visit);
-            visit_value_reg(value_lo, &mut visit);
-            if let Some(value_hi) = value_hi {
-                visit_value_reg(value_hi, &mut visit);
-            }
-        }
-        MachineInstKind::MemoryGrow { delta, .. } => {
-            visit_value_reg(delta, &mut visit);
-        }
-        MachineInstKind::MemoryFill { dest, val, len, .. }
-        | MachineInstKind::TableFill {
-            start: dest,
-            val,
-            len,
-            ..
-        } => {
-            visit_value_reg(dest, &mut visit);
-            visit_value_reg(val, &mut visit);
-            visit_value_reg(len, &mut visit);
-        }
-        MachineInstKind::MemoryCopy { dest, src, len, .. }
-        | MachineInstKind::MemoryInit { dest, src, len, .. }
-        | MachineInstKind::TableCopy { dest, src, len, .. }
-        | MachineInstKind::TableInit { dest, src, len, .. } => {
-            visit_value_reg(dest, &mut visit);
-            visit_value_reg(src, &mut visit);
-            visit_value_reg(len, &mut visit);
-        }
-        MachineInstKind::TableGrow {
-            init_val, delta, ..
-        } => {
-            visit_value_reg(init_val, &mut visit);
-            visit_value_reg(delta, &mut visit);
-        }
-        MachineInstKind::DataDrop { .. }
-        | MachineInstKind::ElemDrop { .. }
-        | MachineInstKind::EhThrow { .. }
-        | MachineInstKind::EhThrowRef { .. }
-        | MachineInstKind::EhAllocExnRef { .. } => {}
-    }
-}
-
-fn visit_branch_cond_regs(cond: &MachineBranchCond, visit: &mut impl FnMut(MachineReg)) {
-    match cond {
-        MachineBranchCond::Value(value) => visit_value_reg(value, visit),
-        MachineBranchCond::IntCompare { lhs, rhs, .. } => {
-            visit_value_reg(lhs, visit);
-            visit_value_reg(rhs, visit);
-        }
-        MachineBranchCond::TestBits { src, mask, .. } => {
-            visit_value_reg(src, visit);
-            visit_value_reg(mask, visit);
-        }
-    }
-}
-
-fn visit_value_reg(value: &MachineValue, visit: &mut impl FnMut(MachineReg)) {
-    if let MachineValue::Reg(reg) = value {
-        visit(*reg);
-    }
-}
-
-fn visit_term_source_regs(term: &MachineTerminator, mut visit: impl FnMut(MachineReg)) {
-    match term {
-        MachineTerminator::Jump(edge) => visit_edge_regs(edge, &mut visit),
-        MachineTerminator::Branch {
-            cond,
-            then_edge,
-            else_edge,
-        } => {
-            visit_branch_cond_regs(cond, &mut visit);
-            visit_edge_regs(then_edge, &mut visit);
-            visit_edge_regs(else_edge, &mut visit);
-        }
-        MachineTerminator::JumpTable { index, entries, .. } => {
-            visit_value_reg(index, &mut visit);
-            for edge in entries {
-                visit_edge_regs(edge, &mut visit);
-            }
-        }
-        MachineTerminator::Call {
-            target,
-            args,
-            results,
-            success,
-            ..
-        } => {
-            visit_call_target_regs(target, &mut visit);
-            visit_call_arg_regs(args, &mut visit);
-            visit_call_success_source_regs(success, results, &mut visit);
-        }
-        MachineTerminator::TailCall { target, args } => {
-            visit_call_target_regs(target, &mut visit);
-            visit_call_arg_regs(args, &mut visit);
-        }
-        MachineTerminator::Return | MachineTerminator::Trap { .. } => {}
-        MachineTerminator::ReturnScalar { value } => {
-            visit_return_value_regs(value, &mut visit);
-        }
-    }
-}
-
-fn visit_call_target_regs(target: &MachineCallTarget, visit: &mut impl FnMut(MachineReg)) {
-    if let MachineCallTarget::Indirect {
-        callee_target,
-        callee_entry,
-    } = target
-    {
-        if let Some(callee_target) = callee_target {
-            visit(*callee_target);
-        }
-        visit(*callee_entry);
-    }
-}
-
-fn visit_call_arg_regs(args: &MachineCallArgs, visit: &mut impl FnMut(MachineReg)) {
-    for arg in &args.lane_args {
-        match arg {
-            MachineCallLaneArg::Gp { src, .. } | MachineCallLaneArg::Fp { src, .. } => {
-                visit_arg_src_reg(src, visit);
-            }
-            MachineCallLaneArg::GpPair { src, .. } => {
-                visit_arg_src_pair_regs(src, visit);
-            }
-        }
-    }
-}
-
-fn visit_arg_src_pair_regs(src: &MachineArgSrcPair, visit: &mut impl FnMut(MachineReg)) {
-    visit_arg_src_reg(&src.lo, visit);
-    visit_arg_src_reg(&src.hi, visit);
-}
-
-fn visit_arg_src_reg(src: &MachineArgSrc, visit: &mut impl FnMut(MachineReg)) {
-    if let MachineArgSrc::Reg(reg) = src {
-        visit(*reg);
-    }
-}
-
-fn visit_return_value_regs(value: &MachineReturnValue, visit: &mut impl FnMut(MachineReg)) {
-    match value {
-        MachineReturnValue::ScalarGp { src, .. } | MachineReturnValue::ScalarFp { src, .. } => {
-            visit_result_src_reg(src, visit);
-        }
-        MachineReturnValue::ScalarGpPair { lo, hi } => {
-            visit_result_src_reg(lo, visit);
-            visit_result_src_reg(hi, visit);
-        }
-    }
-}
-
-fn visit_result_src_reg(src: &MachineResultSrc, visit: &mut impl FnMut(MachineReg)) {
-    if let MachineResultSrc::Reg(reg) = src {
-        visit(*reg);
-    }
-}
-
-fn visit_call_success_source_regs(
-    success: &MachineEdge,
-    results: &MachineCallResults,
-    visit: &mut impl FnMut(MachineReg),
-) {
-    for arg in &success.args {
-        if let MachineValue::Reg(reg) = arg {
-            if !call_results_define_reg(results, *reg) {
-                visit(*reg);
-            }
-        }
-    }
-}
-
-fn call_results_define_reg(results: &MachineCallResults, reg: MachineReg) -> bool {
-    match results {
-        MachineCallResults::None | MachineCallResults::FrameFallback { .. } => false,
-        MachineCallResults::ScalarGp { dst, .. } | MachineCallResults::ScalarFp { dst, .. } => {
-            result_dst_is_reg(*dst, reg)
-        }
-        MachineCallResults::ScalarGpPair { lo, hi } => {
-            result_dst_is_reg(*lo, reg) || result_dst_is_reg(*hi, reg)
-        }
-    }
-}
-
-fn result_dst_is_reg(dst: MachineResultDst, reg: MachineReg) -> bool {
-    matches!(dst, MachineResultDst::Reg(dst) if dst == reg)
-}
-
-fn visit_edge_regs(edge: &MachineEdge, visit: &mut impl FnMut(MachineReg)) {
-    for arg in &edge.args {
-        visit_value_reg(arg, visit);
-    }
-}
-
 pub(super) fn convert_result_float_width(op: MachineConvertOp) -> Option<MachineFloatWidth> {
     use MachineConvertOp as Op;
 
@@ -1645,7 +1158,8 @@ mod tests {
         let runtime = MachineFunctionAbi::default();
         let all_runtime = Box::leak(Box::new(collections::vec![runtime]));
         let explicit_cache = Box::leak(Box::new(
-            super::super::lower_context::explicit_cached_cells(program).expect("explicit cells"),
+            super::super::lower_cached_cells::CachedCells::collect(program)
+                .expect("explicit cells"),
         ));
         let entry_cache_params = Box::leak(Box::new(
             super::super::lower_cache_layout::compute_block_entry_cache_params(

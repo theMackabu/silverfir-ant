@@ -64,3 +64,37 @@ fn locals_skipped_after_try_table_read_as_zero() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+/// A handler in the same function reads locals set before the throw, both the
+/// ones the throwing path wrote last and the ones it left alone.
+#[test]
+fn a_handler_reads_the_locals_set_before_the_throw() {
+    let wasm = wat::parse_str(
+        r#"(module (tag $t (param i32))
+            (func (export "f") (param $x i32) (result i32)
+                (local $a i32) (local $f f64) (local $kept i64)
+                (local.set $a (i32.const 40))
+                (local.set $f (f64.const 2))
+                (local.set $kept (i64.const 1000))
+                (block $caught (result i32)
+                    (try_table (catch $t $caught)
+                        (if (local.get $x) (then
+                            (local.set $a (i32.const 100))
+                            (local.set $f (f64.const 8))
+                            (throw $t (local.get $x)))))
+                    (local.set $kept (i64.const 0))
+                    (i32.const 0))
+                (i32.add (local.get $a))
+                (i32.add (i32.trunc_f64_s (local.get $f)))
+                (i32.add (i32.wrap_i64 (local.get $kept)))))"#,
+    )
+    .unwrap();
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut instance = Instance::new(&engine, &wasm, &[]).unwrap();
+        for (x, expected) in [(0, 42), (5, 1113)] {
+            let result = instance.invoke("f", &[Value::I32(x)]).unwrap();
+            assert_eq!(result, [Value::I32(expected)], "{tier:?} {x}");
+        }
+    }
+}

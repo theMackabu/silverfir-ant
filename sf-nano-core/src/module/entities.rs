@@ -123,10 +123,6 @@ pub(crate) struct FunctionSpec {
     native_cache: UnsafeCell<NativeCodeCache>,
 }
 
-// SAFETY: FunctionSpec is only mutated during compilation (single-threaded).
-unsafe impl Send for FunctionSpec {}
-unsafe impl Sync for FunctionSpec {}
-
 impl FunctionSpec {
     pub(crate) fn new(func_type: Rc<FunctionType>, type_index: u32) -> Self {
         FunctionSpec {

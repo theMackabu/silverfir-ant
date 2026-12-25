@@ -12,8 +12,11 @@ use crate::vm::jit::arch::common::backend::ArchBackend;
     sf_backend_riscv64,
     sf_backend_x64
 ))]
-use crate::vm::jit::machine::machine_ir::{MachineBlock, MachineBlockId, MachineReg, MachineValue};
-use crate::vm::jit::machine::machine_ir::{MachineConvertOp, MachineFloatWidth, MachineTrapKind};
+use crate::vm::jit::machine::machine_ir::MachineReg;
+use crate::vm::jit::machine::machine_ir::{
+    MachineBlock, MachineBlockId, MachineConvertOp, MachineFloatWidth, MachineTrapKind,
+    MachineValue,
+};
 
 // ── Trap code mapping ────────────────────────────────────────────────────────
 
@@ -92,6 +95,27 @@ pub(crate) fn validate_gp_reg<'a, A: ArchBackend<'a>>(
     Ok(reg)
 }
 
+/// Returns true if every argument already sits in its parameter's register, so
+/// the edge to `target` needs no moves.
+pub(crate) fn is_identity_edge(
+    blocks: &[MachineBlock],
+    target: MachineBlockId,
+    args: &[MachineValue],
+) -> bool {
+    let Some(block) = blocks.get(target.as_usize()) else {
+        return false;
+    };
+    block.params.len() == args.len()
+        && block
+            .params
+            .iter()
+            .zip(args.iter())
+            .all(|(param, arg)| match arg {
+                MachineValue::Reg(reg) | MachineValue::ReservedReg(reg) => *reg == param.reg,
+                MachineValue::Imm64(_) => false,
+            })
+}
+
 /// Returns true if jumping to `target` with `args` can be elided because the
 /// target is the physical fallthrough and the args are an identity mapping.
 #[cfg(any(
@@ -106,23 +130,7 @@ pub(crate) fn is_fallthrough_edge(
     fallthrough: Option<MachineBlockId>,
     blocks: &[MachineBlock],
 ) -> bool {
-    if fallthrough != Some(target) {
-        return false;
-    }
-    let Some(block) = blocks.get(target.as_usize()) else {
-        return false;
-    };
-    if block.params.len() != args.len() {
-        return false;
-    }
-    block
-        .params
-        .iter()
-        .zip(args.iter())
-        .all(|(param, arg)| match arg {
-            MachineValue::Reg(reg) | MachineValue::ReservedReg(reg) => *reg == param.reg,
-            MachineValue::Imm64(_) => false,
-        })
+    fallthrough == Some(target) && is_identity_edge(blocks, target, args)
 }
 
 // ── Page alignment ───────────────────────────────────────────────────────────

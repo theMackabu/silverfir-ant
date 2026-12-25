@@ -9,7 +9,7 @@ use crate::value_type::{AbstractHeapType, HeapType, RefType};
 use crate::vm::const_eval::{self, ConstResolver};
 use crate::vm::jit::entities::FunctionInst;
 use crate::vm::jit::instance::JitInstance;
-use crate::vm::jit::value_encoding::{absolutize, try_raw_to_value_in_store};
+use crate::vm::jit::value_encoding::{absolutize, global_value};
 use crate::vm::value::Value;
 
 struct StoreResolver<'a> {
@@ -42,7 +42,7 @@ impl ConstResolver for StoreResolver<'_> {
             .globals
             .get(global_idx as usize)
             .ok_or_else(|| WasmError::invalid("global.get: index out of range"))?;
-        try_raw_to_value_in_store(global.raw(), global.value_type, self.store)
+        global_value(global, self.store)
     }
 
     fn ref_i31(&mut self, value: i32) -> Result<Value, WasmError> {

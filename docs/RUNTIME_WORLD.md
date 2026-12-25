@@ -149,9 +149,8 @@ yields (`ops.rs:582-597`, `:28-34`), and `NativeContext` has nothing but
 generated frames there is no world and no argument position to thread one
 through. So the state is split by whether it owns instances:
 
-- **The arenas keep the `LinkRegistry` shape.** The reference arena, the
-  function address space, and the SIMD arena stay `Rc`-shared side tables
-  cloned into every `JitInstance` and `InterpInstance`. Their reachability is
+- **The arenas keep the `LinkRegistry` shape.** The reference arena and the
+  function address space stay `Rc`-shared side tables cloned into every `JitInstance` and `InterpInstance`. Their reachability is
   unchanged from today. What changes is only their *contents*: entries hold
   an `InstanceId` instead of a `*mut Store`. That is the point of the design,
   and it is independent of where the arena lives.
@@ -813,14 +812,9 @@ separate *normalization* rule for shared containers, below, is about which
 form a container may hold, not about how a form is recognized.)
 
 **Scope: this rule governs reference-typed slots only.** The 64-bit slot ABI
-also carries values that are not `RefValue`s at all. A v128 rides as an
-index into the shared SIMD arena — `value_to_raw_in_store` sends
-`Value::V128` to `intern_v128` and `Value::Ref` to `from_ref` into the same
-raw slot (`value_encoding.rs:124-135`) — so a v128 slot holds a small integer
-that is disambiguated by static type. The local/absolute range rule below is
-a statement about reference-typed slots and says nothing about that case;
-in particular, a v128 arena index may fall in either funcref range and means
-neither.
+also carries values that are not `RefValue`s at all, disambiguated by static
+type. A v128 takes two neighbouring slots and holds its 16 bytes directly, so
+either half may fall in either funcref range and means neither.
 
 **There is no provenance bit. The two forms occupy disjoint ranges of one
 value space.** Define a single width-independent constant:
@@ -1665,12 +1659,12 @@ one clause about the escapable-set filter, which is wrong:
   (`alloc_exn_in`, `link.rs:184-196`, reached from `ops.rs:143`, `:177`,
   `exec.rs:1646-1647`, `:1694-1695`) and one per escaping GC object with no
   dedup (`register_gc_ref`, `store.rs:273-285`; `register_i31` at least
-  linear-scans first). Nothing reclaims either — exception entries need no
-  teardown precisely because their `Rc` owns the object (`store.rs:315-317`),
-  which is why they accumulate. The real bound is total such allocations over
-  the world's lifetime. A long-running embedder throwing in a loop consumes
-  the space monotonically. The world inherits this property; it neither
-  creates nor worsens it.
+  linear-scans first). An exception goes when it is caught and nobody was ever
+  given a reference to it (`drop_caught_exn_in`). Nothing reclaims the others:
+  one caught by `catch_ref` or `catch_all_ref`, or one that has left an
+  instance. The real bound is total such allocations over the world's
+  lifetime. The world inherits this property; it neither creates nor worsens
+  it.
 
 At the pooled ceiling the behavior is **silent aliasing, not a trap**:
 `from_pool_index` masks with `host_payload_mask()` (`value.rs:95-97`), which
@@ -2003,7 +1997,7 @@ both spec suites, WASI suite, performance gates).
 
 ## Filed separately
 
-Three pre-existing items this design touches but does not fix. They share a
+Two pre-existing items this design touches but does not fix. They share a
 shape: each masks or degrades silently where it should fail loudly, and if
 any is ever addressed, the fix is the same — error at the ceiling instead of
 wrapping into a live, wrongly-typed value.
@@ -2021,14 +2015,6 @@ comment describes; it is not the reason the `indirect_info` bound check is
 mandatory. That check is mandatory on all three backends for the separate
 reason given under "The `indirect_info` bound check is load-bearing": no
 backend's high-bits test can see a discriminator below bit 32.
-
-**The SIMD arena's growth.** `SharedSimdRegistry::intern` (`link.rs:107-129`)
-linear-scans for a duplicate and pushes otherwise: append-only, O(n) on
-insert, with no reclamation, and its own TODO says so. The world carries the
-arena across unchanged, so it inherits that property. This is the same class
-of unbounded growth that step 5 ("Bound registration at the source") removes
-from the function address space, and a design whose stated motivation is instance mortality should name
-it rather than inherit it silently.
 
 **Pooled-index overflow.** `from_pool_index` masks rather than failing
 (`value.rs:95-97`), so on a 32-bit target pooled entry `2^27` aliases entry 0

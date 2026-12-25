@@ -11,6 +11,7 @@ use crate::vm::jit::machine::machine_ir::{
     MachineStorageType, MachineValue,
 };
 
+use super::helpers::may_write_anything;
 use super::BlockFeatures;
 
 #[derive(Default)]
@@ -34,30 +35,7 @@ pub(super) fn deduplicate_constants(
 
     for inst in &mut block.ops {
         features.observe(&inst.kind);
-        if matches!(
-            inst.kind,
-            MachineInstKind::CallRuntime(_)
-                | MachineInstKind::RefFunc { .. }
-                | MachineInstKind::RefAsNonNull { .. }
-                | MachineInstKind::RefAbsolutize { .. }
-                | MachineInstKind::RefEq { .. }
-                | MachineInstKind::RefI31 { .. }
-                | MachineInstKind::I31GetS { .. }
-                | MachineInstKind::I31GetU { .. }
-                | MachineInstKind::AnyConvertExtern { .. }
-                | MachineInstKind::ExternConvertAny { .. }
-                | MachineInstKind::RefTest { .. }
-                | MachineInstKind::RefCast { .. }
-                | MachineInstKind::StructNew { .. }
-                | MachineInstKind::StructNewDefault { .. }
-                | MachineInstKind::StructGet { .. }
-                | MachineInstKind::StructSet { .. }
-                | MachineInstKind::ArrayNew { .. }
-                | MachineInstKind::ArrayNewDefault { .. }
-                | MachineInstKind::ArrayGet { .. }
-                | MachineInstKind::ArraySet { .. }
-                | MachineInstKind::ArrayLen { .. }
-        ) {
+        if may_write_anything(&inst.kind) {
             gp_consts.clear();
             fp_consts.clear();
             continue;

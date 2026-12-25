@@ -1,5 +1,6 @@
 use super::inst::MachineInst;
 use crate::collections;
+use tracked_alloc::boxed::Box;
 
 use super::abi::{MachineCallArgs, MachineCallResults, MachineReturnValue};
 use super::types::{
@@ -150,6 +151,10 @@ pub(crate) enum MachineTerminator {
         /// post-call values: result regs are produced by the call, and any
         /// non-result args must be preserved survivors.
         success: MachineEdge,
+        /// Where to go if the callee lets an exception out, unless that
+        /// leaves this function too. It has no args: only the frame, up to
+        /// `frame_delta`, is as it was before the call.
+        on_throw: Option<Box<MachineEdge>>,
     },
     /// Tail call transfer into another compiled MachineIR function.
     ///

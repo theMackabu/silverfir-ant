@@ -5,9 +5,6 @@
 //! local is elided while its source stays unchanged. Writes to cached locals
 //! and fixed registers are preserved, but their sources are still
 //! canonicalized.
-//!
-//! Also folds single-use `move rX <- Imm64(C)` into consumer operands as
-//! inline immediates.
 
 use crate::collections;
 
@@ -16,34 +13,31 @@ use crate::vm::jit::machine::machine_ir::{
     self, MachineAddr, MachineArgSrc, MachineBlock, MachineBranchCond, MachineCallArgs,
     MachineCallLaneArg, MachineCallTarget, MachineConvertOp, MachineEdge, MachineInst,
     MachineInstKind, MachineMemWidth, MachineReg, MachineRegOwner, MachineResultSrc,
-    MachineReturnValue, MachineTerminator, MachineValue,
+    MachineReturnValue, MachineStorageType, MachineTerminator, MachineValue,
 };
 use crate::vm::jit::machine::ownership::DynamicOwnershipTracker;
 
-use super::helpers::{count_value_uses, inst_defines, reg_live_after, terminator_uses_reg};
+use super::helpers::{inst_uses_value, may_write_anything, reg_live_after, terminator_uses_reg};
+
+/// One register that currently holds a copy: `(copy, source)`.
+///
+/// A source is resolved before it is recorded, and redefining it drops the
+/// entry, so no source is ever itself a copy and one lookup resolves fully.
+type Alias = (MachineReg, MachineReg);
 
 /// Reusable scratch buffers for copy_propagate to avoid per-block allocation.
 pub(super) struct CopyPropagateScratch {
-    aliases: collections::Vec<Option<MachineReg>>,
-    float_aliases: collections::Vec<Option<MachineReg>>,
+    aliases: collections::Vec<Alias>,
+    float_aliases: collections::Vec<Alias>,
     ownership: DynamicOwnershipTracker,
 }
 
 impl CopyPropagateScratch {
     pub(super) fn new(reg_count: usize) -> Self {
         Self {
-            aliases: collections::vec![None; reg_count],
-            float_aliases: collections::vec![None; reg_count],
+            aliases: collections::Vec::new(),
+            float_aliases: collections::Vec::new(),
             ownership: DynamicOwnershipTracker::new(reg_count),
-        }
-    }
-
-    fn clear(&mut self) {
-        for a in &mut self.aliases {
-            *a = None;
-        }
-        for a in &mut self.float_aliases {
-            *a = None;
         }
     }
 }
@@ -53,167 +47,115 @@ pub(super) fn copy_propagate(
     config: BackendConfig,
     scratch: &mut CopyPropagateScratch,
 ) {
-    scratch.clear();
     let aliases = &mut scratch.aliases;
     let float_aliases = &mut scratch.float_aliases;
     let ownership = &mut scratch.ownership;
+    aliases.clear();
+    float_aliases.clear();
     ownership.reset_for_block(block, config);
 
-    let len = block.ops.len();
-    let mut read = 0usize;
+    // Kept instructions are compacted to the front as the scan proceeds.
     let mut write = 0usize;
+    for read in 0..block.ops.len() {
+        if write != read {
+            block.ops.swap(write, read);
+        }
+        let (done, later) = block.ops.split_at_mut(read + 1);
+        let kind = &mut done[write].kind;
 
-    while read < len {
-        let mut inst = block.ops[read].clone();
+        if !aliases.is_empty() {
+            rewrite_sources(kind, aliases);
+        }
+        if !float_aliases.is_empty() {
+            rewrite_float_alias_sources(kind, float_aliases);
+        }
 
-        rewrite_sources(&mut inst.kind, aliases);
-        rewrite_float_alias_sources(&mut inst.kind, float_aliases);
-
-        if matches!(
-            inst.kind,
-            MachineInstKind::CallRuntime(_)
-                | MachineInstKind::RefFunc { .. }
-                | MachineInstKind::RefAsNonNull { .. }
-                | MachineInstKind::RefAbsolutize { .. }
-                | MachineInstKind::RefEq { .. }
-                | MachineInstKind::RefI31 { .. }
-                | MachineInstKind::I31GetS { .. }
-                | MachineInstKind::I31GetU { .. }
-                | MachineInstKind::AnyConvertExtern { .. }
-                | MachineInstKind::ExternConvertAny { .. }
-                | MachineInstKind::RefTest { .. }
-                | MachineInstKind::RefCast { .. }
-                | MachineInstKind::StructNew { .. }
-                | MachineInstKind::StructNewDefault { .. }
-                | MachineInstKind::StructGet { .. }
-                | MachineInstKind::StructSet { .. }
-                | MachineInstKind::ArrayNew { .. }
-                | MachineInstKind::ArrayNewDefault { .. }
-                | MachineInstKind::ArrayNewFixed { .. }
-                | MachineInstKind::ArrayNewData { .. }
-                | MachineInstKind::ArrayNewElem { .. }
-                | MachineInstKind::ArrayGet { .. }
-                | MachineInstKind::ArraySet { .. }
-                | MachineInstKind::ArrayFill { .. }
-                | MachineInstKind::ArrayCopy { .. }
-                | MachineInstKind::ArrayInitData { .. }
-                | MachineInstKind::ArrayInitElem { .. }
-                | MachineInstKind::ArrayLen { .. }
-                | MachineInstKind::EhAllocExnRef { .. }
-        ) {
-            clear_aliases(aliases);
-            clear_aliases(float_aliases);
-            block.ops[write] = inst;
-            read += 1;
+        if may_write_anything(kind) {
+            aliases.clear();
+            float_aliases.clear();
             write += 1;
             continue;
         }
 
-        inst.kind.for_each_defined_reg(|dst| {
-            kill_alias(aliases, dst);
-            kill_alias(float_aliases, dst);
-        });
-
-        match &inst.kind {
-            MachineInstKind::Move {
-                owner: MachineRegOwner::LinearValue,
-                ty: _,
-                dst,
-                src: MachineValue::Reg(src),
-            } => {
-                if *dst == *src {
-                    read += 1;
-                    continue;
-                }
-                // A linear copy of a linear value or of a cached local becomes
-                // an alias of its source. A copy of a cached local is a
-                // snapshot only if the local is rewritten while the copy is
-                // still read, and `can_elide_reg_move` keeps every copy whose
-                // source changes before its last read. Copies from fixed or
-                // untracked registers stay explicit.
-                if (ownership.is_linear_value_reg(*src, config)
-                    || ownership.owner(*src, config) == Some(MachineRegOwner::CachedCell))
-                    && machine_ir::same_reg_bank(*dst, *src, config)
-                    && can_elide_reg_move(&block.ops, &block.terminator, read, *dst, *src)
-                {
-                    aliases[dst.0 as usize] = Some(*src);
-                    read += 1;
-                    continue;
-                }
-                if !machine_ir::is_fp_reg(*dst, config) && machine_ir::is_fp_reg(*src, config) {
-                    float_aliases[dst.0 as usize] = Some(*src);
-                }
-            }
-            _ => {}
+        if !aliases.is_empty() || !float_aliases.is_empty() {
+            kind.for_each_defined_reg(|dst| {
+                kill_alias(aliases, dst);
+                kill_alias(float_aliases, dst);
+            });
         }
 
-        ownership.apply_inst(&inst.kind, config);
-        block.ops[write] = inst;
-        read += 1;
+        if let MachineInstKind::Move {
+            owner: MachineRegOwner::LinearValue,
+            ty: _,
+            dst,
+            src: MachineValue::Reg(src),
+        } = *kind
+        {
+            if dst == src {
+                continue;
+            }
+            // A linear copy of a linear value or of a cached local becomes
+            // an alias of its source. A copy of a cached local is a
+            // snapshot only if the local is rewritten while the copy is
+            // still read, and `can_elide_reg_move` keeps every copy whose
+            // source changes before its last read. Copies from fixed or
+            // untracked registers stay explicit.
+            if (ownership.is_linear_value_reg(src, config)
+                || ownership.owner(src, config) == Some(MachineRegOwner::CachedCell))
+                && machine_ir::same_reg_bank(dst, src, config)
+                && can_elide_reg_move(later, &block.terminator, dst, src)
+            {
+                aliases.push((dst, src));
+                continue;
+            }
+            if !machine_ir::is_fp_reg(dst, config) && machine_ir::is_fp_reg(src, config) {
+                float_aliases.push((dst, src));
+            }
+        }
+
+        ownership.apply_inst(kind, config);
         write += 1;
     }
-
-    rewrite_terminator_sources(&mut block.terminator, aliases);
-    rewrite_float_alias_terminator_sources(&mut block.terminator, float_aliases);
     block.ops.truncate(write);
+
+    if !aliases.is_empty() {
+        rewrite_terminator_sources(&mut block.terminator, aliases);
+    }
+    if !float_aliases.is_empty() {
+        if let MachineTerminator::ReturnScalar { value } = &mut block.terminator {
+            rewrite_return_value(value, float_aliases);
+        }
+    }
 }
 
+/// Whether every read of `dst` in `later` and the terminator can read `src`.
 fn can_elide_reg_move(
-    ops: &[MachineInst],
+    later: &[MachineInst],
     terminator: &MachineTerminator,
-    start_idx: usize,
     dst: MachineReg,
     src: MachineReg,
 ) -> bool {
     let mut source_stable = true;
 
-    for (later_index, inst) in ops[start_idx + 1..].iter().enumerate() {
-        if count_value_uses(&inst.kind, dst) > 0 && !source_stable {
+    for (index, inst) in later.iter().enumerate() {
+        if !source_stable && inst_uses_value(&inst.kind, dst) {
             return false;
         }
-        if inst_defines(&inst.kind, dst) {
+        let mut defines_dst = false;
+        let mut defines_src = false;
+        inst.kind.for_each_defined_reg(|reg| {
+            defines_dst |= reg == dst;
+            defines_src |= reg == src;
+        });
+        if defines_dst {
             return true;
         }
-        if matches!(
-            inst.kind,
-            MachineInstKind::CallRuntime(_)
-                | MachineInstKind::RefFunc { .. }
-                | MachineInstKind::RefAsNonNull { .. }
-                | MachineInstKind::RefAbsolutize { .. }
-                | MachineInstKind::RefEq { .. }
-                | MachineInstKind::RefI31 { .. }
-                | MachineInstKind::I31GetS { .. }
-                | MachineInstKind::I31GetU { .. }
-                | MachineInstKind::AnyConvertExtern { .. }
-                | MachineInstKind::ExternConvertAny { .. }
-                | MachineInstKind::RefTest { .. }
-                | MachineInstKind::RefCast { .. }
-                | MachineInstKind::StructNew { .. }
-                | MachineInstKind::StructNewDefault { .. }
-                | MachineInstKind::StructGet { .. }
-                | MachineInstKind::StructSet { .. }
-                | MachineInstKind::ArrayNew { .. }
-                | MachineInstKind::ArrayNewDefault { .. }
-                | MachineInstKind::ArrayNewFixed { .. }
-                | MachineInstKind::ArrayNewData { .. }
-                | MachineInstKind::ArrayNewElem { .. }
-                | MachineInstKind::ArrayGet { .. }
-                | MachineInstKind::ArraySet { .. }
-                | MachineInstKind::ArrayFill { .. }
-                | MachineInstKind::ArrayCopy { .. }
-                | MachineInstKind::ArrayInitData { .. }
-                | MachineInstKind::ArrayInitElem { .. }
-                | MachineInstKind::ArrayLen { .. }
-                | MachineInstKind::EhAllocExnRef { .. }
-        ) {
+        if may_write_anything(&inst.kind) {
             // copy_propagate clears aliases at helper calls, so a move can only
             // disappear here if its destination is dead after the barrier.
-            let remaining = &ops[start_idx + 1 + later_index + 1..];
-            return !reg_live_after(remaining, terminator, dst);
+            return !reg_live_after(&later[index + 1..], terminator, dst);
         }
-        if inst_defines(&inst.kind, src) {
-            source_stable = false;
-        }
+        source_stable &= !defines_src;
     }
 
     if terminator_call_args_use_reg(terminator, dst) || call_success_args_use_reg(terminator, dst) {
@@ -227,7 +169,12 @@ fn terminator_call_args_use_reg(terminator: &MachineTerminator, reg: MachineReg)
         MachineTerminator::Call { args, .. } | MachineTerminator::TailCall { args, .. } => {
             call_args_use_reg(args, reg)
         }
-        _ => false,
+        MachineTerminator::Jump(_)
+        | MachineTerminator::Branch { .. }
+        | MachineTerminator::JumpTable { .. }
+        | MachineTerminator::Return
+        | MachineTerminator::ReturnScalar { .. }
+        | MachineTerminator::Trap { .. } => false,
     }
 }
 
@@ -255,7 +202,7 @@ fn arg_src_uses_reg(src: &MachineArgSrc, reg: MachineReg) -> bool {
 
 // --- Alias rewriting ---
 
-fn rewrite_sources(kind: &mut MachineInstKind, aliases: &[Option<MachineReg>]) {
+fn rewrite_sources(kind: &mut MachineInstKind, aliases: &[Alias]) {
     match kind {
         MachineInstKind::Move { src, .. }
         | MachineInstKind::IntUnary { src, .. }
@@ -264,10 +211,9 @@ fn rewrite_sources(kind: &mut MachineInstKind, aliases: &[Option<MachineReg>]) {
         | MachineInstKind::ConvertFloatToI64Pair { src, .. }
         | MachineInstKind::ReinterpretF64ToI64Pair { src, .. } => rewrite_value(src, aliases),
         #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { raw: src, .. }
-        | MachineInstKind::V128ToRaw { src, .. }
-        | MachineInstKind::SimdUnary { src, .. }
-        | MachineInstKind::SimdExtractLane { src, .. } => rewrite_value(src, aliases),
+        MachineInstKind::SimdUnary { src, .. } | MachineInstKind::SimdExtractLane { src, .. } => {
+            rewrite_value(src, aliases)
+        }
         MachineInstKind::ConvertI64PairToFloat { src_lo, src_hi, .. }
         | MachineInstKind::ReinterpretI64PairToF64 { src_lo, src_hi, .. } => {
             rewrite_value(src_lo, aliases);
@@ -586,7 +532,7 @@ fn rewrite_sources(kind: &mut MachineInstKind, aliases: &[Option<MachineReg>]) {
     }
 }
 
-fn rewrite_terminator_sources(term: &mut MachineTerminator, aliases: &[Option<MachineReg>]) {
+fn rewrite_terminator_sources(term: &mut MachineTerminator, aliases: &[Alias]) {
     match term {
         MachineTerminator::Jump(edge) => rewrite_edge(edge, aliases),
         MachineTerminator::Branch {
@@ -606,17 +552,15 @@ fn rewrite_terminator_sources(term: &mut MachineTerminator, aliases: &[Option<Ma
         }
         // `can_elide_reg_move` keeps every copy the arguments or the success
         // edge of a call reads.
-        MachineTerminator::Call { target, .. } => rewrite_call_target(target, aliases),
-        MachineTerminator::TailCall { target, args } => {
+        MachineTerminator::Call { target, .. } | MachineTerminator::TailCall { target, .. } => {
             rewrite_call_target(target, aliases);
-            let _ = args;
         }
         MachineTerminator::Return | MachineTerminator::Trap { .. } => {}
         MachineTerminator::ReturnScalar { value } => rewrite_return_value(value, aliases),
     }
 }
 
-fn rewrite_call_target(target: &mut MachineCallTarget, aliases: &[Option<MachineReg>]) {
+fn rewrite_call_target(target: &mut MachineCallTarget, aliases: &[Alias]) {
     if let MachineCallTarget::Indirect {
         callee_target,
         callee_entry,
@@ -629,7 +573,7 @@ fn rewrite_call_target(target: &mut MachineCallTarget, aliases: &[Option<Machine
     }
 }
 
-fn rewrite_return_value(value: &mut MachineReturnValue, aliases: &[Option<MachineReg>]) {
+fn rewrite_return_value(value: &mut MachineReturnValue, aliases: &[Alias]) {
     match value {
         MachineReturnValue::ScalarGp { src, .. } | MachineReturnValue::ScalarFp { src, .. } => {
             rewrite_result_src(src, aliases);
@@ -641,50 +585,43 @@ fn rewrite_return_value(value: &mut MachineReturnValue, aliases: &[Option<Machin
     }
 }
 
-fn rewrite_result_src(src: &mut MachineResultSrc, aliases: &[Option<MachineReg>]) {
+fn rewrite_result_src(src: &mut MachineResultSrc, aliases: &[Alias]) {
     if let MachineResultSrc::Reg(reg) = src {
         *reg = resolve_alias(*reg, aliases);
     }
 }
 
-fn rewrite_float_alias_terminator_sources(
-    term: &mut MachineTerminator,
-    aliases: &[Option<MachineReg>],
-) {
-    match term {
-        MachineTerminator::Branch { cond, .. } => rewrite_float_alias_branch_cond(cond, aliases),
-        MachineTerminator::Jump(_)
-        | MachineTerminator::JumpTable { .. }
-        | MachineTerminator::Call { .. }
-        | MachineTerminator::TailCall { .. }
-        | MachineTerminator::Return
-        | MachineTerminator::Trap { .. } => {}
-        MachineTerminator::ReturnScalar { value } => rewrite_return_value(value, aliases),
-    }
-}
-
-fn rewrite_float_alias_sources(kind: &mut MachineInstKind, aliases: &[Option<MachineReg>]) {
+fn rewrite_float_alias_sources(kind: &mut MachineInstKind, aliases: &[Alias]) {
     match kind {
-        MachineInstKind::FloatUnary { src, .. } => rewrite_float_alias_value(src, aliases),
+        MachineInstKind::FloatUnary { src, .. } => rewrite_value(src, aliases),
         MachineInstKind::FloatBinary { lhs, rhs, .. }
         | MachineInstKind::FloatCompare { lhs, rhs, .. } => {
-            rewrite_float_alias_value(lhs, aliases);
-            rewrite_float_alias_value(rhs, aliases);
+            rewrite_value(lhs, aliases);
+            rewrite_value(rhs, aliases);
         }
-        MachineInstKind::Store { width, src, .. }
-            if matches!(width, MachineMemWidth::U32 | MachineMemWidth::U64) =>
-        {
-            rewrite_float_alias_value(src, aliases);
+        MachineInstKind::Store {
+            ty,
+            width: width @ (MachineMemWidth::U32 | MachineMemWidth::U64),
+            src: MachineValue::Reg(src),
+            ..
+        } => {
+            let source = resolve_alias(*src, aliases);
+            if source != *src {
+                *src = source;
+                *ty = match width {
+                    MachineMemWidth::U32 => MachineStorageType::Fp32,
+                    _ => MachineStorageType::Fp64,
+                };
+            }
         }
-        MachineInstKind::TrapIf { cond, .. } => rewrite_float_alias_branch_cond(cond, aliases),
         MachineInstKind::Convert { op, src, .. } if convert_src_accepts_fp(*op) => {
-            rewrite_float_alias_value(src, aliases);
+            rewrite_value(src, aliases);
         }
         _ => {}
     }
 }
 
-fn rewrite_branch_cond(cond: &mut MachineBranchCond, aliases: &[Option<MachineReg>]) {
+fn rewrite_branch_cond(cond: &mut MachineBranchCond, aliases: &[Alias]) {
     match cond {
         MachineBranchCond::Value(value) => rewrite_value(value, aliases),
         MachineBranchCond::IntCompare { lhs, rhs, .. } => {
@@ -698,44 +635,20 @@ fn rewrite_branch_cond(cond: &mut MachineBranchCond, aliases: &[Option<MachineRe
     }
 }
 
-fn rewrite_float_alias_branch_cond(cond: &mut MachineBranchCond, aliases: &[Option<MachineReg>]) {
-    let _ = (cond, aliases);
-}
-
-fn rewrite_edge(edge: &mut MachineEdge, aliases: &[Option<MachineReg>]) {
+fn rewrite_edge(edge: &mut MachineEdge, aliases: &[Alias]) {
     for arg in &mut edge.args {
         rewrite_value(arg, aliases);
     }
 }
 
-fn rewrite_addr(addr: &mut MachineAddr, aliases: &[Option<MachineReg>]) {
+fn rewrite_addr(addr: &mut MachineAddr, aliases: &[Alias]) {
     addr.base = resolve_alias(addr.base, aliases);
 }
 
-fn rewrite_value(value: &mut MachineValue, aliases: &[Option<MachineReg>]) {
+fn rewrite_value(value: &mut MachineValue, aliases: &[Alias]) {
     if let MachineValue::Reg(reg) = value {
         *reg = resolve_alias(*reg, aliases);
     }
-}
-
-fn rewrite_float_alias_value(value: &mut MachineValue, aliases: &[Option<MachineReg>]) {
-    let MachineValue::Reg(reg) = value else {
-        return;
-    };
-    if let Some(Some(src)) = aliases.get(reg.0 as usize) {
-        *value = MachineValue::Reg(*src);
-    }
-}
-
-fn resolve_alias(reg: MachineReg, aliases: &[Option<MachineReg>]) -> MachineReg {
-    let mut resolved = reg;
-    while let Some(Some(next)) = aliases.get(resolved.0 as usize) {
-        if *next == resolved {
-            break;
-        }
-        resolved = *next;
-    }
-    resolved
 }
 
 fn convert_src_accepts_fp(op: MachineConvertOp) -> bool {
@@ -764,19 +677,63 @@ fn convert_src_accepts_fp(op: MachineConvertOp) -> bool {
     )
 }
 
-fn kill_alias(aliases: &mut [Option<MachineReg>], reg: MachineReg) {
-    if let Some(slot) = aliases.get_mut(reg.0 as usize) {
-        *slot = None;
-    }
-    for alias in aliases.iter_mut() {
-        if *alias == Some(reg) {
-            *alias = None;
-        }
-    }
+fn resolve_alias(reg: MachineReg, aliases: &[Alias]) -> MachineReg {
+    aliases
+        .iter()
+        .find(|(copy, _)| *copy == reg)
+        .map_or(reg, |(_, source)| *source)
 }
 
-fn clear_aliases(aliases: &mut [Option<MachineReg>]) {
-    for alias in aliases.iter_mut() {
-        *alias = None;
+fn kill_alias(aliases: &mut collections::Vec<Alias>, reg: MachineReg) {
+    aliases.retain(|(copy, source)| *copy != reg && *source != reg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::jit::machine::machine_ir::{MachineBlockId, MachineBlockParam, MACHINE_FP_REG};
+
+    #[test]
+    fn store_of_reinterpreted_float_bits_becomes_a_float_store() {
+        let config = BackendConfig::with_volatility(8, 2, 0, 1, 2, 0, 1, 1, false, 3);
+        let (bits, float) = (MachineReg(4), MachineReg(config.first_fp_reg()));
+        for (width, ty) in [
+            (MachineMemWidth::U32, MachineStorageType::Fp32),
+            (MachineMemWidth::U64, MachineStorageType::Fp64),
+        ] {
+            let addr = MachineAddr {
+                base: MACHINE_FP_REG,
+                offset: 8,
+            };
+            let store = |ty, src| MachineInst {
+                kind: MachineInstKind::Store {
+                    ty,
+                    addr,
+                    width,
+                    src: MachineValue::Reg(src),
+                },
+            };
+            let reinterpret = MachineInst {
+                kind: MachineInstKind::Move {
+                    owner: MachineRegOwner::LinearValue,
+                    ty: MachineStorageType::GpWord,
+                    dst: bits,
+                    src: MachineValue::Reg(float),
+                },
+            };
+            let mut block = MachineBlock {
+                id: MachineBlockId(0),
+                params: collections::vec![MachineBlockParam {
+                    reg: float,
+                    ty,
+                    owner: MachineRegOwner::LinearValue,
+                }],
+                ops: collections::vec![reinterpret, store(MachineStorageType::GpWord, bits)],
+                terminator: MachineTerminator::Return,
+            };
+            let mut scratch = CopyPropagateScratch::new(config.total_reg_count() as usize);
+            copy_propagate(&mut block, config, &mut scratch);
+            assert_eq!(block.ops.last(), Some(&store(ty, float)));
+        }
     }
 }

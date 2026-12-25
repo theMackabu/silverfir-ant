@@ -15,12 +15,16 @@
 //! 2. **Shifted operand** (`try_fuse_shifted_binop`):
 //!    `shift(rhs, #amount) + binop(lhs, shifted)` → `IntBinaryShifted { lhs, rhs, shift, amount }`
 //!    for Add/Sub/And/Or/Xor with LSL/LSR/ASR, and logical ops with ROR.
-//!    - ARM64/arm32: barrel-shifter form (1 insn). x86_64: decomposed (no gain).
+//!    - ARM64/arm32: barrel-shifter form (1 insn). x86_64: one LEA for Add with
+//!      LSL #0-3, otherwise decomposed (no gain).
 //!
 //! 3. **Test bits** (`try_fuse_test_bits`):
 //!    `And(src, mask) + IntCompare(result, 0, Eq|Ne)` → `TestBits { src, mask, kind }`
 //!    when the AND result is only used by the compare.
 //!    - ARM64/arm32: `TST`. x86_64: `TEST`. All backends benefit (1 insn vs 2).
+//!
+//! 4. **Constant add chain** (`try_merge_const_adds`):
+//!    `Add(src, #a) + Add(sum, #b)` → `Add(src, #a + #b)`, for i32 only.
 //!
 //! # Ordering
 //!
@@ -106,6 +110,21 @@ pub(super) fn fuse_isel(block: &mut MachineBlock, config: BackendConfig) {
                 block.ops[write] = fused;
                 read += 2;
                 write += 1;
+                continue;
+            }
+        }
+
+        // --- Pattern 4: constant add chain ---
+        // Merges into the op already emitted, so longer chains collapse too.
+        if write > 0 {
+            if let Some(merged) = try_merge_const_adds(
+                &block.ops[write - 1],
+                &block.ops[read],
+                &block.ops[read + 1..len],
+                term,
+            ) {
+                block.ops[write - 1] = merged;
+                read += 1;
                 continue;
             }
         }
@@ -386,6 +405,48 @@ fn try_fuse_test_bits(
             dst: cmp_dst,
             src,
             mask,
+        },
+    })
+}
+
+// ── Pattern 4: Constant add chain ────────────────────────────────────────────
+
+/// The operands of an i32 add of a register and a constant.
+pub(super) fn i32_const_add(kind: &MachineInstKind) -> Option<(MachineReg, MachineReg, u32)> {
+    match *kind {
+        MachineInstKind::IntBinary {
+            width: MachineIntWidth::I32,
+            op: MachineIntBinaryOp::Add,
+            dst,
+            lhs: MachineValue::Reg(src),
+            rhs: MachineValue::Imm64(imm),
+        } => Some((dst, src, imm as u32)),
+        _ => None,
+    }
+}
+
+/// Match `Add(src, #a) + Add(sum, #b)`.
+///
+/// i64 is left alone: its merged constant can outgrow an immediate operand.
+fn try_merge_const_adds(
+    first: &MachineInst,
+    second: &MachineInst,
+    later: &[MachineInst],
+    term: &MachineTerminator,
+) -> Option<MachineInst> {
+    let (dst, lhs, second_imm) = i32_const_add(&second.kind)?;
+    let (sum, src, first_imm) = i32_const_add(&first.kind)?;
+    if lhs != sum || !can_eliminate_reg(first.kind.def_owner(), sum, dst, later, term) {
+        return None;
+    }
+
+    Some(MachineInst {
+        kind: MachineInstKind::IntBinary {
+            width: MachineIntWidth::I32,
+            op: MachineIntBinaryOp::Add,
+            dst,
+            lhs: MachineValue::Reg(src),
+            rhs: MachineValue::Imm64(u64::from(first_imm.wrapping_add(second_imm))),
         },
     })
 }

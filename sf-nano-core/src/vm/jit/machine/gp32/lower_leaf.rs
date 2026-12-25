@@ -83,24 +83,31 @@ impl<'a> BlockLowerContext<'a> {
                 let dead = dead_input_values(&[args[0], args[1], args[2]]);
                 let (dst_lo, dst_hi) =
                     self.alloc_i64_value_pair_reusing_dead_inputs(single_result(results)?, &dead)?;
-                self.emit_machine_inst(MachineInst {
-                    kind: MachineInstKind::Select {
-                        ty: Ty::GpWord,
-                        dst: dst_lo,
-                        on_true: true_lo,
-                        on_false: false_lo,
-                        cond: MachineValue::Reg(cond),
-                    },
-                });
-                self.emit_machine_inst(MachineInst {
-                    kind: MachineInstKind::Select {
-                        ty: Ty::GpWord,
-                        dst: dst_hi,
-                        on_true: true_hi,
-                        on_false: false_hi,
-                        cond: MachineValue::Reg(cond),
-                    },
-                });
+                let mut words = [(dst_lo, true_lo, false_lo), (dst_hi, true_hi, false_hi)];
+                // The low word may take over the register of the condition,
+                // which the other word still has to read.
+                if dst_lo == cond {
+                    words.reverse();
+                }
+                let (first, ..) = words[0];
+                let (_, on_true, on_false) = words[1];
+                if [MachineValue::Reg(cond), on_true, on_false].contains(&MachineValue::Reg(first))
+                {
+                    return Err(WasmError::internal(
+                        "the first word of a select overwrites an input of the second",
+                    ));
+                }
+                for (dst, on_true, on_false) in words {
+                    self.emit_machine_inst(MachineInst {
+                        kind: MachineInstKind::Select {
+                            ty: Ty::GpWord,
+                            dst,
+                            on_true,
+                            on_false,
+                            cond: MachineValue::Reg(cond),
+                        },
+                    });
+                }
                 Ok(true)
             }
             P::I64Add | P::I64Sub | P::I64Mul | P::I64And | P::I64Or | P::I64Xor => {

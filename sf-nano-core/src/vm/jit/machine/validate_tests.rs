@@ -3,12 +3,12 @@ use crate::vm::jit::backend::BackendConfig;
 
 use crate::vm::jit::machine::machine_ir::{
     MachineAddr, MachineArgSrc, MachineBlock, MachineBlockId, MachineBlockParam, MachineCallArgs,
-    MachineCallLaneArg, MachineCallRuntime, MachineCallTarget, MachineCompareKind,
-    MachineConstData, MachineConstId, MachineEdge, MachineFuncId, MachineFunction, MachineInst,
-    MachineInstKind, MachineIntBinaryOp, MachineIntWidth, MachineLoadExtension, MachineMemWidth,
-    MachineModule, MachineProgram, MachineReg, MachineRegOwner, MachineResultSrc,
-    MachineReturnValue, MachineSign, MachineStorageType, MachineTerminator, MachineTrapKind,
-    MachineValue, MACHINE_FP_REG,
+    MachineCallLaneArg, MachineCallResults, MachineCallRuntime, MachineCallTarget,
+    MachineCompareKind, MachineConstData, MachineConstId, MachineEdge, MachineFuncId,
+    MachineFunction, MachineInst, MachineInstKind, MachineIntBinaryOp, MachineIntWidth,
+    MachineLoadExtension, MachineMemWidth, MachineModule, MachineProgram, MachineReg,
+    MachineRegOwner, MachineResultDst, MachineResultSrc, MachineReturnValue, MachineSign,
+    MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue, MACHINE_FP_REG,
 };
 use crate::vm::jit::middle::frame::FrameSlot;
 
@@ -304,6 +304,7 @@ fn rejects_out_of_range_helper_metadata() {
                     terminator: MachineTerminator::Return,
                 }],
             },
+            holds_no_refs: false,
             preserved_clobbers: collections::Vec::new(),
         }],
         consts: collections::vec![MachineConstData {
@@ -315,4 +316,69 @@ fn rejects_out_of_range_helper_metadata() {
 
     let err = module.validate().unwrap_err();
     assert!(err.message().contains("out-of-range const"));
+}
+
+#[test]
+fn rejects_a_call_whose_success_edge_moves_or_loses_a_value() {
+    // Registers 5 and up survive a call.
+    let config = BackendConfig::with_volatility(8, 1, 1, 1, 0, 0, 1, 0, false, 3);
+    let program = |results, param, arg| MachineProgram {
+        entry: MachineBlockId(0),
+        fp_reg_init_widths: collections::vec![],
+        blocks: collections::vec![
+            MachineBlock {
+                id: MachineBlockId(0),
+                params: collections::Vec::new(),
+                ops: collections::Vec::new(),
+                terminator: MachineTerminator::Call {
+                    target: MachineCallTarget::Direct(MachineFuncId(0)),
+                    frame_delta: 0,
+                    args: MachineCallArgs::default(),
+                    results,
+                    success: MachineEdge {
+                        target: MachineBlockId(1),
+                        args: collections::vec![arg],
+                    },
+                    on_throw: None,
+                },
+            },
+            MachineBlock {
+                id: MachineBlockId(1),
+                params: collections::vec![MachineBlockParam::gp_word(MachineReg(param))],
+                ops: collections::Vec::new(),
+                terminator: MachineTerminator::Return,
+            },
+        ],
+    };
+    let check = |results, param, arg| {
+        program(results, param, arg)
+            .validate_call_success_edges(config)
+            .is_ok()
+    };
+    let none = MachineCallResults::None;
+    let result = MachineCallResults::ScalarGp {
+        dst: MachineResultDst::Reg(MachineReg(4)),
+        ty: MachineStorageType::GpWord,
+    };
+    let reg = |index| MachineValue::Reg(MachineReg(index));
+    assert!(check(none.clone(), 5, reg(5)));
+    assert!(!check(none.clone(), 5, reg(6)), "moves a value");
+    assert!(
+        !check(none.clone(), 5, MachineValue::Imm64(0)),
+        "moves a value"
+    );
+    assert!(!check(none, 4, reg(4)), "register clobbered by the call");
+    assert!(check(result, 4, reg(4)));
+
+    let mut undeclared = program(MachineCallResults::None, 5, reg(5));
+    let read = |index| MachineTerminator::ReturnScalar {
+        value: MachineReturnValue::ScalarGp {
+            src: MachineResultSrc::Reg(MachineReg(index)),
+            ty: MachineStorageType::GpWord,
+        },
+    };
+    undeclared.blocks[1].terminator = read(5);
+    assert!(undeclared.validate_call_success_edges(config).is_ok());
+    undeclared.blocks[1].terminator = read(6);
+    assert!(undeclared.validate_call_success_edges(config).is_err());
 }

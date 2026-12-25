@@ -39,8 +39,7 @@ use super::{
 
 const PRESERVED_IO_BYTES: u8 = (preserved_io::SLOT_COUNT * 8) as u8;
 const PRESERVED_FP_BYTES: u32 = (abi::FP_MACHINE_REG_COUNT as u32) * 16;
-/// `save_caller_clobbered_gp_dynamic` pushes seven registers.
-const GP_SAVE_BYTES: u32 = 7 * 8;
+const GP_SAVE_BYTES: u32 = abi::CALLER_CLOBBERED_GP_DYNAMIC.len() as u32 * 8;
 const GP_SAVE_PAD_BYTES: u32 = GP_SAVE_BYTES.next_multiple_of(16) - GP_SAVE_BYTES;
 pub(super) const PRESERVED_FRAME_BYTES: u32 =
     PRESERVED_IO_BYTES as u32 + PRESERVED_FP_BYTES + GP_SAVE_PAD_BYTES;

@@ -26,8 +26,6 @@ use super::layout::{
 };
 use super::layout::{native_may_exit_slow, slot_fields};
 use super::predecode::LinkFunction;
-#[cfg(test)]
-use super::predecode::PredecodedFunction;
 
 // Build-time facts about the generated engine: which operand classes it
 // was built with, and how many packed handler slots the table holds.
@@ -211,7 +209,7 @@ fn restore_native_slow_instr(head: u32, cell: &DCell) -> Option<Instr> {
 }
 
 /// One linked function's slice in a module-wide [`LinkPlan`]. Dispatch cells
-/// mirror `PredecodedFunction::code` index-for-index, followed by one prefetch
+/// mirror the function's instructions index-for-index, followed by one prefetch
 /// pad cell. The arena owns storage; this keeps a stable absolute entry address
 /// for the activation hot path without storing a self-referential slice.
 pub(super) struct LinkedFunction {
@@ -282,39 +280,6 @@ pub(super) struct LinkPlan {
 }
 
 impl LinkPlan {
-    #[cfg(test)]
-    pub(super) fn for_functions<'a>(
-        functions: impl Iterator<Item = &'a PredecodedFunction>,
-    ) -> Self {
-        let mut function_count = 0usize;
-        let mut planned_cells = 0usize;
-        let mut planned_br_entries = 0usize;
-        for func in functions {
-            function_count += 1;
-            planned_cells = planned_cells
-                .checked_add(func.code.len() + 1)
-                .expect("interpreter dispatch-cell count overflow");
-            for table in func.br_tables.iter() {
-                planned_br_entries = planned_br_entries
-                    .checked_add(table.len())
-                    .expect("interpreter branch-table count overflow");
-            }
-        }
-        Self {
-            cells: Vec::with_capacity(planned_cells),
-            heads: Vec::new(),
-            br_flat: Vec::with_capacity(planned_br_entries),
-            // Most real functions have no call. One slot per function avoids
-            // early growth without reserving in proportion to instruction
-            // count or adding a separate call-counting sweep.
-            call_fixups: Vec::with_capacity(function_count),
-            planned_cells,
-            planned_br_entries,
-            linked_cells: 0,
-            in_place: false,
-        }
-    }
-
     pub(super) fn from_instr_arena(
         instrs: Vec<Instr>,
         function_count: usize,
@@ -1236,32 +1201,6 @@ impl NativeEngine {
         resolved
     }
 
-    /// Build the dispatch cells for one predecoded function.
-    ///
-    /// Every `call_indirect` type index is appended to `call_indirect_types`
-    /// on the way past. The caller needs them to number the canonical type
-    /// classes for the native indirect-call check, and this pass already
-    /// reads every instruction — collecting them separately cost a second
-    /// sweep of the whole module's instruction stream.
-    #[cfg(test)]
-    pub(super) fn link(
-        &self,
-        func: &PredecodedFunction,
-        caller_index: usize,
-        plan: &mut LinkPlan,
-        scratch: &mut LinkScratch,
-        call_indirect_types: &mut Vec<u32>,
-    ) -> LinkedFunction {
-        self.link_source(
-            func,
-            BorrowedCode(&func.code),
-            caller_index,
-            plan,
-            scratch,
-            call_indirect_types,
-        )
-    }
-
     pub(super) fn link_in_place<F: LinkFunction + ?Sized>(
         &self,
         func: &F,
@@ -1280,6 +1219,13 @@ impl NativeEngine {
         )
     }
 
+    /// Build the dispatch cells for one predecoded function.
+    ///
+    /// Every `call_indirect` type index is appended to `call_indirect_types`
+    /// on the way past. The caller needs them to number the canonical type
+    /// classes for the native indirect-call check, and this pass already
+    /// reads every instruction — collecting them separately cost a second
+    /// sweep of the whole module's instruction stream.
     fn link_source<F: LinkFunction + ?Sized, S: LinkCode>(
         &self,
         func: &F,
@@ -1575,7 +1521,60 @@ mod tests {
     use super::super::layout::native_guard;
     use super::*;
     use crate::collections::{vec, Vec};
-    use crate::vm::interpreter::predecode::linker_test_function;
+    use crate::vm::interpreter::predecode::tests::TestFunction;
+
+    impl LinkPlan {
+        fn for_functions<'a>(functions: impl Iterator<Item = &'a TestFunction>) -> Self {
+            let mut function_count = 0usize;
+            let mut planned_cells = 0usize;
+            let mut planned_br_entries = 0usize;
+            for func in functions {
+                function_count += 1;
+                planned_cells = planned_cells
+                    .checked_add(func.code.len() + 1)
+                    .expect("interpreter dispatch-cell count overflow");
+                for table in func.br_tables.iter() {
+                    planned_br_entries = planned_br_entries
+                        .checked_add(table.len())
+                        .expect("interpreter branch-table count overflow");
+                }
+            }
+            Self {
+                cells: Vec::with_capacity(planned_cells),
+                heads: Vec::new(),
+                br_flat: Vec::with_capacity(planned_br_entries),
+                // Most real functions have no call. One slot per function avoids
+                // early growth without reserving in proportion to instruction
+                // count or adding a separate call-counting sweep.
+                call_fixups: Vec::with_capacity(function_count),
+                planned_cells,
+                planned_br_entries,
+                linked_cells: 0,
+                in_place: false,
+            }
+        }
+    }
+
+    impl NativeEngine {
+        /// Link one function into cells of its own.
+        fn link(
+            &self,
+            func: &TestFunction,
+            caller_index: usize,
+            plan: &mut LinkPlan,
+            scratch: &mut LinkScratch,
+            call_indirect_types: &mut Vec<u32>,
+        ) -> LinkedFunction {
+            self.link_source(
+                func,
+                BorrowedCode(&func.code),
+                caller_index,
+                plan,
+                scratch,
+                call_indirect_types,
+            )
+        }
+    }
 
     #[cfg(sf_has_apple_arm64_interp_supers)]
     struct ForcedPinnedLinkFunction {
@@ -1928,7 +1927,7 @@ mod tests {
 
     #[test]
     fn gated_call_fixups_preserve_every_recorded_field_and_slow_condition() {
-        let mut plan = LinkPlan::for_functions(core::iter::empty::<&PredecodedFunction>());
+        let mut plan = LinkPlan::for_functions(core::iter::empty::<&TestFunction>());
         let plain = FixupTestFunction {
             has_exception_handlers: false,
         };
@@ -1980,7 +1979,7 @@ mod tests {
 
     fn reference_cells(
         engine: &NativeEngine,
-        func: &PredecodedFunction,
+        func: &TestFunction,
         resolved: &[ResolvedCell],
         cells_base: u64,
         br_base: u64,
@@ -2043,11 +2042,7 @@ mod tests {
         cells
     }
 
-    fn assert_reference_equivalence(
-        engine: &NativeEngine,
-        func: &PredecodedFunction,
-        n_locals: u32,
-    ) {
+    fn assert_reference_equivalence(engine: &NativeEngine, func: &TestFunction, n_locals: u32) {
         let pin = func.pinned();
         assert_eq!(
             pin,
@@ -2278,9 +2273,9 @@ mod tests {
     #[test]
     fn delayed_linker_matches_reference_on_acc_edge_cases() {
         let engine = NativeEngine::new();
-        let empty = linker_test_function(Vec::new(), Vec::new(), 0);
+        let empty = TestFunction::from_code(Vec::new(), Vec::new(), 0);
         assert_reference_equivalence(&engine, &empty, 0);
-        let single = linker_test_function(
+        let single = TestFunction::from_code(
             vec![Instr::new(Op::I32_Add, FLAG_A_ACC | FLAG_DST_ACC, 0, 1, 2)],
             Vec::new(),
             3,
@@ -2312,7 +2307,7 @@ mod tests {
             Instr::new(Op::MovConst, FLAG_A_CONST | FLAG_DST_ACC, 1, 0, 0),
             Instr::new(Op::Return, 0, 0, 0, 0),
         ];
-        let func = linker_test_function(code, vec![vec![0, 3, 13], vec![2, 5, 8, 13]], 8);
+        let func = TestFunction::from_code(code, vec![vec![0, 3, 13], vec![2, 5, 8, 13]], 8);
         assert_reference_equivalence(&engine, &func, 8);
     }
 
@@ -2406,7 +2401,7 @@ mod tests {
             }
             code.push(Instr::new(Op::Return, 0, 0, 0, 0));
             let last = code.len() as u32 - 1;
-            let func = linker_test_function(code, vec![vec![0, last / 2, last]], 8);
+            let func = TestFunction::from_code(code, vec![vec![0, last / 2, last]], 8);
             assert_reference_equivalence(&engine, &func, 8);
         }
     }

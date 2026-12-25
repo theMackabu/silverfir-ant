@@ -12,11 +12,11 @@ pub(crate) mod ssa_ir;
 mod budget;
 mod cfg;
 mod cleanup;
-mod counter_forward;
 mod discipline;
 mod final_signals;
 mod joint_plan;
 mod optimize;
+mod order_fp_operands;
 mod rewrite;
 pub(crate) mod scratch_lanes;
 mod sink_plan;
@@ -71,16 +71,13 @@ pub(crate) struct PreparedFunction {
 pub(crate) fn prepare_function(
     input: PrepareInput,
     facts: ModuleFacts<'_>,
-    semantic: SemanticProgram,
+    mut semantic: SemanticProgram,
 ) -> Result<PreparedFunction, WasmError> {
     semantic.validate()?;
     semantic.ensure_prepare_supported()?;
+    order_fp_operands::order_fp_operands(&mut semantic);
 
-    let frame = plan_function_frame(
-        semantic.local_count,
-        semantic.max_stack_height,
-        input.config.call_scratch_slots,
-    )?;
+    let frame = plan_function_frame(&semantic, input.config.call_scratch_slots)?;
 
     if semantic.ops.is_empty() {
         return Ok(PreparedFunction {
@@ -105,15 +102,12 @@ pub(crate) fn prepare_function(
         planner.preferred_preserved().iter().copied().collect();
     drop(joint_plan_phase);
 
-    let rewrite_cfg = rewrite::RewriteCfg::from_semantic_cfg(&semantic_cfg);
-    drop(semantic_cfg);
-
     let ssa_emit_phase = phase_span_with_function("ssa_emit", input.function_index);
-    let mut ssa = rewrite::rewrite_function(semantic, &rewrite_cfg, planner, frame, input.config)?;
+    let mut ssa = rewrite::rewrite_function(semantic, &semantic_cfg, planner, frame, input.config)?;
     drop(ssa_emit_phase);
-    // Nothing past rewrite_function reads semantic_cfg, so release the compact
-    // rewrite CFG before running cleanup / optimize / sink / validate.
-    drop(rewrite_cfg);
+    // Nothing past rewrite_function reads semantic_cfg, so release it before
+    // running cleanup / optimize / sink / validate.
+    drop(semantic_cfg);
 
     let ssa_cleanup_phase = phase_span_with_function("ssa_cleanup", input.function_index);
     cleanup::cleanup_program(&mut ssa);
@@ -121,7 +115,6 @@ pub(crate) fn prepare_function(
 
     let ssa_opt_phase = phase_span_with_function("ssa_opt", input.function_index);
     optimize::optimize_program(&mut ssa);
-    counter_forward::forward_bounded_counters(&mut ssa);
     drop(ssa_opt_phase);
 
     let ssa_sink_phase = phase_span_with_function("ssa_sink", input.function_index);
@@ -182,9 +175,7 @@ fn empty_program(semantic: &SemanticProgram, frame: FrameLayoutPlan) -> SsaProgr
         block_entry_cached_cells: collections::Vec::new(),
         block_entry_cache_requirements: collections::Vec::new(),
         preferred_preserved: collections::Vec::new(),
-        cell_homes: (0..semantic.local_count)
-            .map(|i| frame.local_slot(i))
-            .collect(),
+        cell_homes: frame.local_homes(&semantic.local_types).collect(),
         value_types: collections::Vec::new(),
         value_sink_cell: collections::Vec::new(),
         const_pool: collections::Vec::new(),

@@ -10,10 +10,13 @@ use crate::{
         jit::arch::backend_config,
         jit::gc_heap::GcRef,
         jit::instance::JitInstance,
+        jit::middle::frame::slots_of,
         jit::runtime::{
             self,
-            common::{internal_error, trap_error},
+            common::{internal_error, trap_error, NativeCallStatus},
             context::{NativeContext, PendingEscape},
+            frame_values::FrameValues,
+            runtime_call::{RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCatchClause},
             StoreAccess,
         },
         jit::value_encoding::{
@@ -87,18 +90,16 @@ unsafe fn frame_read(frame: *mut u64, slot: u16) -> u64 {
 }
 
 #[inline]
+unsafe fn frame_write(frame: *mut u64, slot: u16, value: u64) {
+    unsafe { *frame.add(slot as usize) = value };
+}
+
+#[inline]
 fn require_arg_slots(actual: u16, expected: u16, label: &'static str) -> Result<(), WasmError> {
     if actual != expected {
         return Err(internal_error(label));
     }
     Ok(())
-}
-
-#[inline]
-fn frame_slot(start_slot: u16, index: u16) -> Result<u16, WasmError> {
-    start_slot
-        .checked_add(index)
-        .ok_or_else(|| internal_error("EH helper frame slot overflow"))
 }
 
 fn read_exn_payload_fields(
@@ -109,16 +110,35 @@ fn read_exn_payload_fields(
     store: &JitInstance,
     label: &'static str,
 ) -> Result<collections::Vec<Value>, WasmError> {
-    require_arg_slots(slot_count, params.len() as u16, label)?;
-    params
-        .iter()
-        .enumerate()
-        .map(|(index, ty)| {
-            let slot = frame_slot(start_slot, index as u16)?;
-            let raw = unsafe { frame_read(frame, slot) };
-            try_machine_raw_to_value_in_store(raw, *ty, active_gp_unit_bytes(), store)
-        })
-        .collect::<Result<_, _>>()
+    require_arg_slots(slot_count, slots_of(params), label)?;
+    // Safety: compiled code stored the payload in its frame, from `start_slot` on.
+    let mut payload =
+        unsafe { FrameValues::new(frame.add(usize::from(start_slot)), active_gp_unit_bytes()) };
+    params.iter().map(|ty| payload.read(*ty, store)).collect()
+}
+
+/// The counterpart of [`read_exn_payload_fields`].
+fn write_exn_payload_fields(
+    frame: *mut u64,
+    payload: RuntimeCallFrameRegion,
+    params: &[ValueType],
+    fields: &[Value],
+    store: &mut JitInstance,
+) -> Result<(), WasmError> {
+    let label = "catch payload span does not match tag arity";
+    require_arg_slots(payload.slots, slots_of(params), label)?;
+    require_arg_slots(fields.len() as u16, params.len() as u16, label)?;
+    // Safety: compiled code reserved these slots of its frame for the payload.
+    let mut slots = unsafe {
+        FrameValues::new(
+            frame.add(usize::from(payload.base_slot)),
+            active_gp_unit_bytes(),
+        )
+    };
+    for (value, ty) in fields.iter().zip(params) {
+        slots.write(*value, *ty, store);
+    }
+    Ok(())
 }
 
 pub(super) fn do_eh_alloc_exn_ref(
@@ -151,6 +171,7 @@ pub(super) fn do_eh_alloc_exn_ref(
     )?;
 
     let handle = store.alloc_exn(tag_inst.handle, fields);
+    store.keep_exn(handle);
     Ok(ref_to_machine(handle))
 }
 
@@ -197,15 +218,100 @@ pub(super) fn do_eh_throw_ref(
 ) -> Result<(), WasmError> {
     let raw = unsafe { frame_read(frame, exnref_slot) };
     let exn_handle = ref_from_machine(raw);
-    if exn_handle.is_null() {
+    let tag_identity = raise_exception_ref(ctx, exn_handle)?;
+    raise_exception(ctx, tag_identity, exn_handle)
+}
+
+/// Put the exception `exn` names in flight and return its tag.
+pub(in crate::vm::jit::runtime) fn raise_exception_ref(
+    ctx: &mut NativeContext,
+    exn: RefValue,
+) -> Result<TagIdentity, WasmError> {
+    if exn.is_null() {
         return Err(trap_error("null reference"));
     }
-
-    let tag_identity = current_store(ctx)?
-        .exn_tag(exn_handle)
+    let tag = current_store(ctx)?
+        .exn_tag(exn)
         .ok_or_else(|| trap_error("throw_ref operand is not an exception"))?;
+    ctx.pending_escape = PendingEscape::Throw { exn, tag };
+    Ok(tag)
+}
 
-    raise_exception(ctx, tag_identity, exn_handle)
+/// Let the first clause that matches catch the exception in flight: write what
+/// it asks for to the frame and answer with its number. If none does, answer
+/// with one more than the last, or let the exception leave the function.
+pub(in crate::vm::jit::runtime) fn take_exception(
+    ctx: &mut NativeContext,
+    frame: *mut u64,
+    meta: &RuntimeCallMeta,
+    clause: impl Fn(usize) -> Result<RuntimeCatchClause, WasmError>,
+) -> Result<NativeCallStatus, WasmError> {
+    let PendingEscape::Throw { exn, tag } = ctx.pending_escape else {
+        return Err(internal_error(
+            "exception handler entered without an exception",
+        ));
+    };
+    for number in 0..meta.func_idx_source {
+        let clause = clause(number as usize)?;
+        if !catch_with(ctx, frame, exn, tag, clause)? {
+            continue;
+        }
+        if clause.reference.slots != 0 {
+            current_store(ctx)?.keep_exn(exn);
+            unsafe { frame_write(frame, clause.reference.base_slot, ref_to_machine(exn)) };
+        } else {
+            current_store(ctx)?.drop_caught_exn(exn);
+        }
+        ctx.pending_escape = PendingEscape::None;
+        ctx.exception_answer = number;
+        return Ok(NativeCallStatus::Ok);
+    }
+    if meta.catches == 0 {
+        return Ok(NativeCallStatus::Thrown);
+    }
+    ctx.exception_answer = meta.func_idx_source;
+    Ok(NativeCallStatus::Ok)
+}
+
+/// Whether `clause` matches the exception. If so, its payload is written.
+fn catch_with(
+    ctx: &mut NativeContext,
+    frame: *mut u64,
+    exn: RefValue,
+    tag: TagIdentity,
+    clause: RuntimeCatchClause,
+) -> Result<bool, WasmError> {
+    if clause.tag_idx == u32::MAX {
+        return Ok(true);
+    }
+    let store = current_store_mut(ctx)?;
+    let tag_inst = store
+        .module()
+        .tags
+        .get(clause.tag_idx as usize)
+        .copied()
+        .ok_or_else(|| internal_error("catch: tag index out of range"))?;
+    if tag_inst.handle != tag {
+        return Ok(false);
+    }
+    let tag_ty = store
+        .module()
+        .types
+        .get_function_type(tag_inst.type_index)
+        .cloned()
+        .ok_or_else(|| internal_error("catch: tag has no function type"))?;
+    let fields = match store.ref_entry_for_handle(exn) {
+        Some(RefRegistryEntry::Exn(exn)) => exn,
+        _ => return Err(trap_error("invalid exception reference during catch")),
+    };
+    write_exn_payload_fields(
+        frame,
+        clause.payload,
+        tag_ty.params(),
+        &fields.fields,
+        store,
+    )?;
+    Ok(true)
 }
 
 fn raise_exception(
@@ -273,18 +379,6 @@ pub(super) fn do_ref_eq(lhs: u64, rhs: u64) -> u64 {
 pub(super) fn do_ref_i31(ctx: &mut NativeContext, raw_value: u64) -> Result<u64, WasmError> {
     let handle = current_store_mut(ctx)?.register_i31(raw_value as u32 as i32);
     Ok(ref_to_machine(handle))
-}
-
-#[cfg(sf_has_simd)]
-pub(super) fn do_v128_to_raw(ctx: &mut NativeContext, bytes: [u8; 16]) -> Result<u64, WasmError> {
-    Ok(current_store_mut(ctx)?.intern_v128(bytes))
-}
-
-#[cfg(sf_has_simd)]
-pub(super) fn do_v128_from_raw(ctx: &NativeContext, raw: u64) -> Result<[u8; 16], WasmError> {
-    current_store(ctx)?
-        .get_v128(raw)
-        .ok_or_else(|| internal_error("invalid v128 raw value"))
 }
 
 fn decode_i31(store: &JitInstance, handle: RefValue) -> Result<i32, WasmError> {
@@ -1699,8 +1793,6 @@ mod tests {
             instance_backref,
             registry.function_registry_shared(),
             registry.ref_registry_shared(),
-            #[cfg(sf_has_simd)]
-            registry.simd_registry_shared(),
         )
     }
 

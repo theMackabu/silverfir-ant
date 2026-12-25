@@ -152,9 +152,10 @@ machine code on the device itself, even on a Cortex-M.
 What makes that credible is not any one trick but the shape of the compiler:
 
 - **The pipeline is streamable end-to-end.** Each transform stage consumes
-  its input and produces its output incrementally, per function. A fully
-  materialized IR for the whole module is never held in memory — that is
-  what makes JIT-on-MCU possible at all.
+  its input and produces its output incrementally, per function.
+  Under a memory limit no function's IR outlives its own compilation — that
+  is what makes JIT-on-MCU possible at all; a host without one keeps about
+  4 MiB of decoded functions, to avoid decoding them twice.
 - **The middle-end allocator is designed for JIT budget *and* good
   codegen.** [`ALGORITHM4`](docs/ALGORITHM4.md) is a region-based
   cost-optimal cache residency allocator that runs per-function at JIT
@@ -200,11 +201,9 @@ cargo run --release -p sf-nano-spectest
 cargo run --release -p sf-nano-spectest -- --interp
 ```
 
-JIT SIMD requires ARM64 NEON or x86_64 SSSE3 and SSE4.1. Guest exception-handling
-support does not imply identical host-callback behavior: the interpreter can
-catch host-thrown exceptions, while the current JIT propagates them to the
-embedder. See the [embedding documentation](sf-nano-core/README.md) for the
-public contracts.
+JIT SIMD requires ARM64 NEON or x86_64 SSSE3 and SSE4.1. Both engines catch
+exceptions that called functions throw, host functions included. See the
+[embedding documentation](sf-nano-core/README.md) for the public contracts.
 
 The Wasm 3.0 feature groups in detail — both engines except where noted:
 

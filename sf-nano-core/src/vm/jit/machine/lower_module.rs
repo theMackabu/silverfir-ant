@@ -23,12 +23,11 @@ use crate::{
             MachineStorageType, MachineTerminator, MachineTrapKind, MachineValue,
         },
         jit::middle::{
-            cell::CellId,
-            frame::{FrameLayoutPlan, FrameSlot, FrameSpan},
-            scratch_lanes::borrowed_gp_lanes,
+            frame::{span_slots, value_slots, FrameLayoutPlan, FrameSlot, FrameSpan},
+            scratch_lanes::{borrowed_gp_lanes, Operands},
             ssa_ir::{
                 ir::{
-                    SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaInstView, SsaOp,
+                    SsaArgs, SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaInstView, SsaOp,
                     SsaOperand, SsaProgram, SsaTerminator, SsaValue,
                 },
                 target::SsaTarget,
@@ -49,14 +48,14 @@ use crate::{
 use super::{
     call_abi::INDIRECT_DISPATCH_CONTROL_GP_LANES,
     gp32::Gp32Lowering,
+    lower_cache_dirty::compute_block_entry_cache_dirty,
     lower_cache_layout::{
         compute_block_entry_cache_params, for_each_block_successor, preferred_preserved_for_cached,
     },
+    lower_cached_cells::{CachedCell, CachedCells},
+    lower_call::exception_edge,
     lower_const_pool::ConstPoolBuilder,
-    lower_context::{
-        explicit_cached_cells, BlockLowerContext, BlockLowerScratch, CachedCell, EntryCacheParam,
-        ValueRegs,
-    },
+    lower_context::{BlockLowerContext, BlockLowerScratch, EntryCacheParam, ValueRegs},
     lower_i64::I64Lowering,
     lower_i64_gp64::Gp64Lowering,
     lower_inst::LeafLowering,
@@ -238,36 +237,34 @@ fn lower_function_runtime(
     input: BorrowedLowerFunctionInput<'_>,
     config: BackendConfig,
 ) -> Result<MachineFunctionAbi, WasmError> {
-    // Under the new local-call ABI, the dead "call_link" half of
-    // `call_scratch` is gone — `FrameLayoutPlan::call_scratch` now only
-    // carries helper-scratch slots (the live half). Expose the whole region
-    // as the `helper_scratch`.
+    // `FrameLayoutPlan::call_scratch` holds helper-scratch slots only, so the
+    // whole region is the `helper_scratch`.
     let helper_scratch = input.frame.call_scratch.map(frame_span_region);
     let mut return_results = derive_return_results(input.ssa)?;
     // Fallback: if no Return terminators exist (all paths trap/unreachable),
     // use the declared result count from the type signature so that callers
     // see the correct contract.
     if return_results.is_none() && input.result_count > 0 {
-        let result_span = input.frame.return_results(input.result_count);
+        let slots = span_slots(input.result_count, &input.ssa.result_types);
+        let result_span = input.frame.return_results(slots);
         return_results = Some(frame_span_region(result_span));
     }
     let return_abi = derive_return_abi(&input.ssa.result_types, return_results, config);
 
     // A cell may be loaded into its register before its first write, when
-    // nothing reads the value yet. Any bits will do for a scalar, but a v128
-    // slot holds a handle, and loading an invalid one traps.
+    // nothing reads the value yet. Any bits will do then.
     let init_locals = input
         .ssa
         .cell_info
         .iter()
         .zip(&input.ssa.cell_types)
-        .enumerate()
-        .filter(|(_, (info, ty))| {
-            !info.is_param && (info.reads_before_write || **ty == ValueType::V128)
-        })
-        .map(|(i, (_, ty))| InitLocal {
-            slot: i as u16,
-            is_ref: ty.is_ref(),
+        .zip(&input.ssa.cell_homes)
+        .filter(|((info, _), _)| !info.is_param && info.reads_before_write)
+        .flat_map(|((_, ty), home)| {
+            (0..value_slots(*ty)).map(|slot| InitLocal {
+                slot: home.advance(slot).0,
+                is_ref: ty.is_ref(),
+            })
         })
         .collect();
 
@@ -310,10 +307,13 @@ pub(crate) fn derive_param_locs_from_types(
     config: BackendConfig,
 ) -> collections::Vec<MachineParamLoc> {
     let param_count = param_types.len().min(u16::MAX as usize) as u16;
+    let mut next = FrameSlot(0);
     let mut locs = (0..param_count)
-        .map(|param_index| MachineParamLoc::Frame {
-            param_index,
-            slot: FrameSlot(param_index),
+        .zip(param_types)
+        .map(|(param_index, &ty)| {
+            let slot = next;
+            next = slot.advance(value_slots(ty));
+            MachineParamLoc::Frame { param_index, slot }
         })
         .collect::<collections::Vec<_>>();
     let budget = internal_call_arg_budget(config);
@@ -352,11 +352,16 @@ pub(crate) fn derive_param_locs_from_types(
     let mut gp_lane = 0u8;
     let mut fp_lane = 0u8;
     for (param_index, storage) in selected {
-        let loc = if storage.is_fp() {
+        let Some(param) = locs.get_mut(param_index as usize) else {
+            continue;
+        };
+        let slot = param.slot();
+        *param = if storage.is_fp() {
             let lane = fp_lane;
             fp_lane = fp_lane.saturating_add(1);
             MachineParamLoc::FpArg {
                 param_index,
+                slot,
                 lane,
                 ty: storage,
             }
@@ -366,6 +371,7 @@ pub(crate) fn derive_param_locs_from_types(
             gp_lane = gp_lane.saturating_add(2);
             MachineParamLoc::GpArgPair {
                 param_index,
+                slot,
                 lo_lane,
                 hi_lane,
             }
@@ -374,13 +380,11 @@ pub(crate) fn derive_param_locs_from_types(
             gp_lane = gp_lane.saturating_add(1);
             MachineParamLoc::GpArg {
                 param_index,
+                slot,
                 lane,
                 ty: storage,
             }
         };
-        if let Some(slot) = locs.get_mut(param_index as usize) {
-            *slot = loc;
-        }
     }
     locs
 }
@@ -407,6 +411,17 @@ fn lower_function(
     #[cfg(sf_has_guard_pages)] stack_guard_pages: bool,
 ) -> Result<MachineFunction, WasmError> {
     let gp_reg_width = config.gp_unit_bytes;
+    let holds_no_refs = input
+        .ssa
+        .cell_types
+        .iter()
+        .chain(&input.ssa.value_types)
+        .all(|ty| {
+            matches!(
+                ty,
+                ValueType::I32 | ValueType::I64 | ValueType::F32 | ValueType::F64
+            )
+        });
     let original_block_count = input.ssa.blocks.len();
     let mut original_blocks = OriginalBlocks::new(original_block_count);
     let mut extra_blocks = collections::Vec::new();
@@ -416,7 +431,7 @@ fn lower_function(
     } else {
         &Gp64Lowering
     };
-    let explicit_cache = explicit_cached_cells(&input.ssa)?;
+    let explicit_cache = CachedCells::collect(&input.ssa)?;
     let current_abi = runtime
         .get(input.id.0 as usize)
         .ok_or_else(|| WasmError::internal("runtime metadata missing for current function"))?;
@@ -485,9 +500,7 @@ fn lower_function(
             gp_reg_width,
             i64_ops,
             target == input.ssa.entry,
-            block_entry_cache_dirty
-                .get(target.as_usize())
-                .map(|dirty| dirty.as_slice()),
+            Some(&block_entry_cache_dirty),
             Some(&call_preserved_cache_candidates),
             #[cfg(sf_has_guard_pages)]
             guard_pages,
@@ -529,10 +542,17 @@ fn lower_function(
                 .unwrap_or_default();
             lower.emit_init_locals(&init_locals)?;
         }
+        let handler = match &block.terminator {
+            SsaTerminator::OnThrow { handler, .. } => Some(MachineBlockId(handler.target.0)),
+            _ => None,
+        };
+        let covered_call =
+            handler.and_then(|_| block.ops.iter().rposition(|inst| inst.op == SsaOp::CALL));
         for inst_idx in 0..block.ops.len() {
             let inst = block.ops[inst_idx];
+            let on_throw = handler.filter(|_| covered_call == Some(inst_idx));
             if cfg!(debug_assertions) {
-                lower.set_borrow_limit(op_borrow_limit(&block, inst_idx, &input.ssa));
+                lower.set_borrow_limit(op_borrow_limit(&lower, inst_idx));
             }
             match block.view(inst_idx, &input.ssa) {
                 SsaInstView::Value { op, result, args } => {
@@ -640,6 +660,7 @@ fn lower_function(
                             *results,
                             live_result,
                             continuation,
+                            on_throw,
                         )?;
                         push_lowered_block(
                             current_block,
@@ -659,21 +680,41 @@ fn lower_function(
                     }
                     // Runtime-dispatch targets stay in the current block as
                     // inline runtime-call instructions. They cross the runtime
-                    // ABI boundary but do not produce a MachineIR CFG edge.
+                    // ABI boundary but do not produce a MachineIR CFG edge,
+                    // unless this function catches what they throw.
                     SsaCallOp::CallDirect {
                         callee,
                         args,
                         results,
                         ..
                     } => {
-                        let live_result = inst.result.is_some().then_some(inst.result);
                         lower.lower_call_runtime(
                             *callee,
                             args,
                             *results,
-                            live_result,
+                            on_throw.is_some(),
                             const_pool,
                         )?;
+                        if let Some(handler) = on_throw {
+                            split_after_catching_call(
+                                &mut lower,
+                                handler,
+                                &mut current_block,
+                                &mut current_params,
+                                &mut original_blocks,
+                                &mut extra_blocks,
+                                &mut extra_block_ids,
+                            )?;
+                        }
+                        if inst.result.is_some() {
+                            lower.materialize_runtime_call_result(inst.result, results.start)?;
+                        }
+                    }
+                    SsaCallOp::Exception(op) => {
+                        lower.lower_exception_op(op, const_pool)?;
+                        if inst.result.is_some() {
+                            lower.lower_selected_clause(inst.result)?;
+                        }
                     }
                     SsaCallOp::CallRef {
                         type_idx,
@@ -700,6 +741,7 @@ fn lower_function(
                                 args,
                                 results,
                                 live_result,
+                                on_throw,
                             },
                             result_types,
                             config,
@@ -766,6 +808,7 @@ fn lower_function(
                                 args,
                                 results,
                                 live_result,
+                                on_throw,
                             },
                             result_types,
                             config,
@@ -825,7 +868,7 @@ fn lower_function(
                         *callee,
                         args,
                         runtime_tail_results_span(*return_results),
-                        None,
+                        false,
                         const_pool,
                     )?;
                     return_terminator_from_frame(&current_abi.return_abi)
@@ -869,7 +912,7 @@ fn lower_function(
                 )?;
                 let args = args.frame_span();
                 let return_results = *return_results;
-                let _ = lower_indirect_dispatch_cluster(
+                let continuation = lower_indirect_dispatch_cluster(
                     &mut lower,
                     IndirectCallSource::Table {
                         table_idx,
@@ -894,6 +937,7 @@ fn lower_function(
                     &mut extra_block_ids,
                     const_pool,
                 )?;
+                debug_assert!(continuation.is_none(), "a tail call does not come back");
                 scratch = lower.into_scratch();
                 continue;
             }
@@ -913,7 +957,7 @@ fn lower_function(
                 let type_idx = *type_idx;
                 let args = args.frame_span();
                 let return_results = *return_results;
-                let _ = lower_indirect_dispatch_cluster(
+                let continuation = lower_indirect_dispatch_cluster(
                     &mut lower,
                     IndirectCallSource::Ref { ref_slot },
                     type_idx,
@@ -934,6 +978,7 @@ fn lower_function(
                     &mut extra_block_ids,
                     const_pool,
                 )?;
+                debug_assert!(continuation.is_none(), "a tail call does not come back");
                 scratch = lower.into_scratch();
                 continue;
             }
@@ -1018,19 +1063,36 @@ fn lower_function(
     Ok(MachineFunction {
         id: input.id,
         program,
+        holds_no_refs,
         // Final optimization is the single authority for this derived ABI
         // metadata because peepholes may add or remove register definitions.
         preserved_clobbers: collections::Vec::new(),
     })
 }
 
+/// The operands of an op about to be lowered.
+struct LoweredOperands<'a, 'b> {
+    lower: &'a BlockLowerContext<'b>,
+    args: SsaArgs<'a>,
+}
+
+impl Operands for LoweredOperands<'_, '_> {
+    fn address_stays(&self) -> bool {
+        self.args
+            .get(0)
+            .and_then(SsaOperand::as_value)
+            .is_some_and(|value| self.lower.is_in_cached_cell(value))
+    }
+}
+
 /// The GP lanes the planner left for one op to borrow.
-fn op_borrow_limit(block: &SsaBlock, inst_idx: usize, program: &SsaProgram) -> usize {
-    let SsaInstView::Value { op, args, .. } = block.view(inst_idx, program) else {
-        return 0;
-    };
-    let operand = args.iter().last().and_then(SsaOperand::as_value);
-    borrowed_gp_lanes(op, || program.value_types.get(operand?.0 as usize).copied())
+fn op_borrow_limit(lower: &BlockLowerContext<'_>, inst_idx: usize) -> usize {
+    match lower.block().view(inst_idx, lower.program()) {
+        SsaInstView::Value { op, args, .. } => {
+            borrowed_gp_lanes(op, &LoweredOperands { lower, args })
+        }
+        _ => 0,
+    }
 }
 
 /// Turns a register-only direct self tail call into a CFG backedge.
@@ -1127,6 +1189,7 @@ fn derive_self_tail_entry_params(
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => (
                 param_index,
                 ValueRegs {
@@ -1199,6 +1262,7 @@ fn stub_machine_function(id: MachineFuncId) -> MachineFunction {
                 },
             }],
         },
+        holds_no_refs: false,
         preserved_clobbers: collections::Vec::new(),
     }
 }
@@ -1220,7 +1284,13 @@ fn derive_return_results(program: &SsaProgram) -> Result<Option<MachineFrameRegi
             SsaTerminator::TailCallDirect { return_results, .. }
             | SsaTerminator::TailCallIndirect { return_results, .. }
             | SsaTerminator::TailCallRef { return_results, .. } => *return_results,
-            _ => continue,
+            SsaTerminator::Goto(_)
+            | SsaTerminator::Branch { .. }
+            | SsaTerminator::BrTable { .. }
+            | SsaTerminator::TrapUnreachable
+            | SsaTerminator::EhThrow { .. }
+            | SsaTerminator::EhThrowRef { .. }
+            | SsaTerminator::OnThrow { .. } => continue,
         };
         let region = results.map(frame_span_region);
         match derived {
@@ -1365,6 +1435,7 @@ impl IndirectCallSource {
         type_idx: u32,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         match self {
@@ -1375,11 +1446,12 @@ impl IndirectCallSource {
                     .expect("runtime indirect table dispatch requires a published frame slot"),
                 args,
                 results,
+                catches,
                 const_pool,
             ),
-            IndirectCallSource::Ref { ref_slot } => {
-                lower.build_call_runtime_meta_ref(type_idx, ref_slot, args, results, const_pool)
-            }
+            IndirectCallSource::Ref { ref_slot } => lower.build_call_runtime_meta_ref(
+                type_idx, ref_slot, args, results, catches, const_pool,
+            ),
         }
     }
 }
@@ -1423,6 +1495,7 @@ enum IndirectTransfer {
         args: FrameSpan,
         results: FrameSpan,
         live_result: Option<SsaValue>,
+        on_throw: Option<MachineBlockId>,
     },
     Tail {
         args: FrameSpan,
@@ -1457,6 +1530,14 @@ impl IndirectTransfer {
     }
 
     #[inline]
+    /// The handler around the call.
+    fn on_throw(self) -> Option<MachineBlockId> {
+        match self {
+            Self::Call { on_throw, .. } => on_throw,
+            Self::Tail { .. } => None,
+        }
+    }
+
     fn is_tail(self) -> bool {
         matches!(self, IndirectTransfer::Tail { .. })
     }
@@ -1581,8 +1662,9 @@ fn capture_indirect_carried_args(
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
-                let slot = args.frame_base.advance(param_index);
+                let slot = args.frame_base.advance(loc.slot().0);
                 let src = if let Some(arg) = call_live_arg(args, param_index) {
                     if let Some(reg) = lower.try_value_reg(arg.value) {
                         if !control_regs.contains(&reg) {
@@ -1616,8 +1698,9 @@ fn capture_indirect_carried_args(
                 param_index,
                 lo_lane,
                 hi_lane,
+                ..
             } => {
-                let slot = args.frame_base.advance(param_index);
+                let slot = args.frame_base.advance(loc.slot().0);
                 let src = if let Some(arg) = call_live_arg(args, param_index) {
                     if let Some((lo, Some(hi))) = lower.try_value_regs(arg.value) {
                         if !control_regs.contains(&lo) && !control_regs.contains(&hi) {
@@ -1657,8 +1740,9 @@ fn capture_indirect_carried_args(
                 param_index,
                 lane,
                 ty,
+                ..
             } => {
-                let slot = args.frame_base.advance(param_index);
+                let slot = args.frame_base.advance(loc.slot().0);
                 let src = if let Some(arg) = call_live_arg(args, param_index) {
                     if let Some(reg) = lower.try_value_reg(arg.value) {
                         let reg = ensure_carried_reg(&mut carried, reg, ty);
@@ -1806,18 +1890,18 @@ fn ensure_carried_reg(
     reg
 }
 
+/// The slots of the parameters before the first one passed in a register.
+pub(super) fn leading_frame_params(args: FrameSpan, param_locs: &[MachineParamLoc]) -> FrameSpan {
+    let slots = param_locs
+        .iter()
+        .find(|loc| !matches!(loc, MachineParamLoc::Frame { .. }))
+        .map_or(args.count, |loc| loc.slot().0.min(args.count));
+    FrameSpan::new(args.start, slots)
+}
+
 fn empty_call_args_for_span(args: FrameSpan, param_locs: &[MachineParamLoc]) -> MachineCallArgs {
-    let mut frame_count = 0u16;
-    while frame_count < args.count {
-        match param_locs.get(frame_count as usize) {
-            Some(MachineParamLoc::Frame { .. }) | None => {
-                frame_count = frame_count.saturating_add(1);
-            }
-            Some(_) => break,
-        }
-    }
     MachineCallArgs {
-        frame_params: frame_span_region(FrameSpan::new(args.start, frame_count)),
+        frame_params: frame_span_region(leading_frame_params(args, param_locs)),
         lane_args: collections::Vec::new(),
     }
 }
@@ -2569,6 +2653,7 @@ fn lower_indirect_dispatch_cluster(
             let IndirectTransfer::Call {
                 results,
                 live_result,
+                on_throw,
                 ..
             } = transfer
             else {
@@ -2595,6 +2680,7 @@ fn lower_indirect_dispatch_cluster(
                     target: continuation,
                     args: result_success_args.clone(),
                 },
+                on_throw: on_throw.map(exception_edge),
             }
         }
         None => MachineTerminator::TailCall {
@@ -2626,6 +2712,7 @@ fn lower_indirect_dispatch_cluster(
             type_idx,
             transfer.callee_args(),
             transfer.runtime_results(),
+            transfer.on_throw().is_some(),
             const_pool,
         );
         emit_indirect_runtime_arg_stores(lower, &carried_args.runtime_arg_stores)?;
@@ -2641,14 +2728,20 @@ fn lower_indirect_dispatch_cluster(
                 lower.materialize_runtime_call_result(value, results.start)?;
             }
         }
-        let runtime_ops = lower.take_ops();
         let runtime_term = match continuation {
-            Some(continuation) => MachineTerminator::Jump(MachineEdge {
-                target: continuation,
-                args: result_success_args.clone(),
-            }),
+            Some(continuation) => {
+                let next = MachineEdge {
+                    target: continuation,
+                    args: result_success_args.clone(),
+                };
+                match transfer.on_throw() {
+                    Some(handler) => lower.branch_if_exception_in_flight(handler, next)?,
+                    None => MachineTerminator::Jump(next),
+                }
+            }
             None => return_terminator_from_frame(lower.current_return_abi()),
         };
+        let runtime_ops = lower.take_ops();
         push_lowered_block(
             runtime_call,
             original_blocks,
@@ -2659,6 +2752,33 @@ fn lower_indirect_dispatch_cluster(
         )?;
     }
     Ok(continuation.map(|id| (id, continuation_params)))
+}
+
+/// Ends the current block after a runtime call under a handler, and goes on in
+/// a new one.
+fn split_after_catching_call(
+    lower: &mut BlockLowerContext<'_>,
+    handler: MachineBlockId,
+    current_block: &mut MachineBlockId,
+    current_params: &mut collections::Vec<MachineBlockParam>,
+    original_blocks: &mut OriginalBlocks,
+    extra_blocks: &mut collections::Vec<MachineBlock>,
+    extra_block_ids: &mut ExtraBlockAllocator,
+) -> Result<(), WasmError> {
+    let continuation = extra_block_ids.alloc();
+    let next = MachineEdge {
+        target: continuation,
+        args: collections::Vec::new(),
+    };
+    let terminator = lower.branch_if_exception_in_flight(handler, next)?;
+    push_lowered_block(
+        core::mem::replace(current_block, continuation),
+        original_blocks,
+        extra_blocks,
+        core::mem::take(current_params),
+        lower.take_ops(),
+        terminator,
+    )
 }
 
 fn push_lowered_block(
@@ -2824,7 +2944,7 @@ fn fp_reg_init_widths(
 fn append_entry_cache_params(
     params: &mut collections::Vec<MachineBlockParam>,
     entry_cache_params: &[EntryCacheParam],
-    cached_cells: &[super::lower_context::CachedCell],
+    cached_cells: &[CachedCell],
 ) {
     for entry in entry_cache_params {
         if let Some(cached) = cached_cells.get(usize::from(entry.cached_index)) {
@@ -4113,298 +4233,4 @@ fn indexed_const_addr(
     let offset = i32::try_from(scaled)
         .map_err(|_| WasmError::internal("runtime view byte offset exceeds i32"))?;
     Ok(MachineAddr { base, offset })
-}
-
-// ---------------------------------------------------------------------------
-// Cross-block dirty-flag dataflow analysis
-// ---------------------------------------------------------------------------
-//
-// Entry dirty bits are solved on the final explicit SSA program after edge
-// repair blocks have been inserted. Each block carries one canonical entry
-// cache state; dirty bits are propagated conservatively by OR-ing predecessor
-// exit dirtiness for the slots that must already be resident on block entry.
-//
-
-fn compute_block_entry_cache_dirty(
-    program: &SsaProgram,
-    cached_cells: &[CachedCell],
-    abi: &MachineFunctionAbi,
-    entry_cache_params: &[collections::Vec<EntryCacheParam>],
-    is_local_func: &[bool],
-    call_preserved_cache_candidates: &[bool],
-) -> collections::Vec<collections::Vec<bool>> {
-    if program.blocks.is_empty() || cached_cells.is_empty() {
-        return collections::vec![collections::Vec::new(); program.blocks.len()];
-    }
-
-    let predecessors = compute_ssa_predecessors(program);
-    let mut successors = collections::vec![collections::Vec::new(); program.blocks.len()];
-    for (successor, preds) in predecessors.iter().enumerate() {
-        for &predecessor in preds {
-            successors[predecessor].push(successor);
-        }
-    }
-    let slot_index_len = cached_cells
-        .iter()
-        .map(|cached| cached.cell.0 as usize + 1)
-        .max()
-        .unwrap_or(0);
-    let mut slot_to_index = collections::vec![u32::MAX; slot_index_len];
-    for (index, cached) in cached_cells.iter().enumerate() {
-        slot_to_index[cached.cell.0 as usize] = index as u32;
-    }
-    let mut entry_dirty =
-        collections::vec![collections::vec![false; cached_cells.len()]; program.blocks.len()];
-    let register_param_slots = register_param_slots(&abi.param_locs);
-    let entry_index = program.entry.as_usize();
-    if let Some(entries) = entry_cache_params.get(entry_index) {
-        for entry in entries {
-            if !entry.needs_value {
-                continue;
-            }
-            let cached_index = usize::from(entry.cached_index);
-            let Some(cached) = cached_cells.get(cached_index) else {
-                continue;
-            };
-            if register_param_slots.contains(&cached.cell) {
-                if let Some(bits) = entry_dirty.get_mut(entry_index) {
-                    if let Some(bit) = bits.get_mut(cached_index) {
-                        *bit = true;
-                    }
-                }
-            }
-        }
-    }
-
-    // Cache each block's transfer result and revisit only blocks whose entry
-    // state changed. The previous global sweep re-simulated a predecessor once
-    // for every outgoing edge on every iteration.
-    let mut exit_dirty =
-        collections::vec![collections::vec![false; cached_cells.len()]; program.blocks.len()];
-    let mut queued = collections::vec![true; program.blocks.len()];
-    let mut worklist: collections::Vec<usize> = (0..program.blocks.len()).collect();
-    let mut worklist_head = 0;
-    while worklist_head < worklist.len() {
-        let block_index = worklist[worklist_head];
-        worklist_head += 1;
-        queued[block_index] = false;
-
-        let (_, next_exit_dirty) = simulate_block_cache_exit_state(
-            program,
-            &program.blocks[block_index],
-            &entry_dirty[block_index],
-            &slot_to_index,
-            &register_param_slots,
-            is_local_func,
-            call_preserved_cache_candidates,
-        );
-        if next_exit_dirty == exit_dirty[block_index] {
-            continue;
-        }
-        exit_dirty[block_index] = next_exit_dirty;
-
-        for &successor in &successors[block_index] {
-            if successor == entry_index {
-                continue;
-            }
-            let Some(entry_slots) = program.block_entry_cached_cells.get(successor) else {
-                continue;
-            };
-            if entry_slots.is_empty() {
-                continue;
-            }
-
-            let mut next_dirty = collections::vec![false; cached_cells.len()];
-            for &pred_index in &predecessors[successor] {
-                let pred_exit_dirty = &exit_dirty[pred_index];
-                for &slot in entry_slots {
-                    if let Some(cached_index) = cached_cell_index(&slot_to_index, slot) {
-                        next_dirty[cached_index] |= pred_exit_dirty[cached_index];
-                    }
-                }
-            }
-
-            if next_dirty != entry_dirty[successor] {
-                entry_dirty[successor] = next_dirty;
-                if !queued[successor] {
-                    queued[successor] = true;
-                    worklist.push(successor);
-                }
-            }
-        }
-    }
-
-    entry_dirty
-}
-
-fn register_param_slots(param_locs: &[MachineParamLoc]) -> collections::Vec<CellId> {
-    let mut slots = collections::Vec::new();
-    for loc in param_locs {
-        match *loc {
-            MachineParamLoc::Frame { .. } => {}
-            MachineParamLoc::GpArg { param_index, .. }
-            | MachineParamLoc::GpArgPair { param_index, .. }
-            | MachineParamLoc::FpArg { param_index, .. } => {
-                slots.push(CellId(param_index));
-            }
-        }
-    }
-    slots
-}
-
-fn compute_ssa_predecessors(program: &SsaProgram) -> collections::Vec<collections::Vec<usize>> {
-    let mut predecessors = collections::vec![collections::Vec::new(); program.blocks.len()];
-    for block in &program.blocks {
-        let from = block.id.as_usize();
-        match &block.terminator {
-            SsaTerminator::Goto(edge) => {
-                if let Some(preds) = predecessors.get_mut(edge.target.as_usize()) {
-                    preds.push(from);
-                }
-            }
-            SsaTerminator::Branch {
-                then_edge,
-                else_edge,
-                ..
-            } => {
-                if let Some(preds) = predecessors.get_mut(then_edge.target.as_usize()) {
-                    preds.push(from);
-                }
-                if let Some(preds) = predecessors.get_mut(else_edge.target.as_usize()) {
-                    preds.push(from);
-                }
-            }
-            SsaTerminator::BrTable { entries, .. } => {
-                for edge in entries {
-                    if let Some(preds) = predecessors.get_mut(edge.target.as_usize()) {
-                        preds.push(from);
-                    }
-                }
-            }
-            SsaTerminator::Return { .. }
-            | SsaTerminator::ReturnScalar { .. }
-            | SsaTerminator::TailCallDirect { .. }
-            | SsaTerminator::TailCallIndirect { .. }
-            | SsaTerminator::TailCallRef { .. }
-            | SsaTerminator::TrapUnreachable
-            | SsaTerminator::EhThrow { .. }
-            | SsaTerminator::EhThrowRef { .. } => {}
-        }
-    }
-
-    for preds in &mut predecessors {
-        preds.sort_unstable();
-        preds.dedup();
-    }
-    predecessors
-}
-
-fn simulate_block_cache_exit_state(
-    program: &SsaProgram,
-    block: &SsaBlock,
-    entry_dirty: &[bool],
-    slot_to_index: &[u32],
-    register_param_slots: &[CellId],
-    is_local_func: &[bool],
-    call_preserved_cache_candidates: &[bool],
-) -> (collections::Vec<bool>, collections::Vec<bool>) {
-    let mut resident = collections::vec![false; entry_dirty.len()];
-    let mut dirty = collections::vec![false; entry_dirty.len()];
-
-    if let Some(entry_slots) = program.block_entry_cached_cells.get(block.id.as_usize()) {
-        for &slot in entry_slots {
-            if let Some(cached_index) = cached_cell_index(slot_to_index, slot) {
-                resident[cached_index] = true;
-                dirty[cached_index] = entry_dirty.get(cached_index).copied().unwrap_or(false);
-            }
-        }
-    }
-
-    for inst in &block.ops {
-        match inst.op {
-            SsaOp::CELL_GET_CACHE | SsaOp::CELL_ENSURE_CACHE => {
-                let slot = CellId(inst.meta);
-                if let Some(cached_index) = cached_cell_index(slot_to_index, slot) {
-                    if !resident[cached_index] {
-                        resident[cached_index] = true;
-                        dirty[cached_index] =
-                            block.id == program.entry && register_param_slots.contains(&slot);
-                    }
-                }
-            }
-            SsaOp::CELL_RESERVE_CACHE => {
-                let slot = CellId(inst.meta);
-                if let Some(cached_index) = cached_cell_index(slot_to_index, slot) {
-                    if !resident[cached_index] {
-                        resident[cached_index] = true;
-                        dirty[cached_index] = false;
-                    }
-                }
-            }
-            SsaOp::CELL_SET_CACHE => {
-                let slot = CellId(inst.meta);
-                if let Some(cached_index) = cached_cell_index(slot_to_index, slot) {
-                    resident[cached_index] = true;
-                    dirty[cached_index] = true;
-                }
-            }
-            SsaOp::CELL_DROP_CACHE => {
-                let slot = CellId(inst.meta);
-                if let Some(cached_index) = cached_cell_index(slot_to_index, slot) {
-                    resident[cached_index] = false;
-                    dirty[cached_index] = false;
-                }
-            }
-            SsaOp::CALL => {
-                if !is_direct_local_ssa_call(program, is_local_func, inst.meta) {
-                    resident.fill(false);
-                    dirty.fill(false);
-                    continue;
-                }
-                for cached_index in 0..resident.len() {
-                    if call_preserved_cache_candidates
-                        .get(cached_index)
-                        .copied()
-                        .unwrap_or(false)
-                    {
-                        dirty[cached_index] = false;
-                        continue;
-                    }
-                    resident[cached_index] = false;
-                    dirty[cached_index] = false;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    (resident, dirty)
-}
-
-#[inline]
-fn cached_cell_index(slot_to_index: &[u32], cell: CellId) -> Option<usize> {
-    let index = slot_to_index
-        .get(cell.0 as usize)
-        .copied()
-        .unwrap_or(u32::MAX);
-    (index != u32::MAX).then_some(index as usize)
-}
-
-/// Value-carry classification: a call whose continuation can receive caches
-/// still holding their VALUES — a direct call to a local JIT body, matching
-/// the residency solver's nomination, the plan's call survival, and
-/// `prepare_cached_cells_for_local_call`'s emission. Distinct from the layout
-/// sim's `is_local_jit_call` (lower_cache_layout), which additionally credits
-/// fixed-local-only indirect calls: that one governs LANE-ASSIGNMENT stability
-/// (a lane kept assigned across the call so the post-call reload lands in the
-/// same lane), not value survival — measured worth 1.3k instructions on
-/// sqlite, so the two classifications diverge on purpose.
-fn is_direct_local_ssa_call(program: &SsaProgram, is_local_func: &[bool], call_index: u16) -> bool {
-    match program.call_ops.get(call_index as usize) {
-        Some(SsaCallOp::CallDirect { callee, .. }) => is_local_func
-            .get(*callee as usize)
-            .copied()
-            .unwrap_or(false),
-        Some(SsaCallOp::CallIndirect { .. } | SsaCallOp::CallRef { .. }) | None => false,
-    }
 }

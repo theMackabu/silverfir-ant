@@ -17,6 +17,8 @@ use super::ir::SsaProgram;
 use super::ir::{
     SsaBinding, SsaBlock, SsaEdge, SsaInstView, SsaOp, SsaScalarResultLoc, SsaTerminator, SsaValue,
 };
+#[cfg(any(debug_assertions, test))]
+use super::uses::visit_inst_uses;
 
 #[cfg(any(debug_assertions, test))]
 pub(crate) fn validate_program(program: &SsaProgram) -> Result<(), WasmError> {
@@ -88,6 +90,11 @@ pub(crate) fn validate_program(program: &SsaProgram) -> Result<(), WasmError> {
                 validate_edge(program, then_edge)?;
                 validate_edge(program, else_edge)?;
             }
+            SsaTerminator::OnThrow { next, handler } => {
+                validate_edge(program, next)?;
+                validate_edge(program, handler)?;
+                validate_handler(program, handler)?;
+            }
             SsaTerminator::BrTable { entries, .. } => {
                 for edge in entries {
                     validate_edge(program, edge)?;
@@ -109,6 +116,19 @@ pub(crate) fn validate_program(program: &SsaProgram) -> Result<(), WasmError> {
         validate_cached_cell_slot_types(program)?;
     }
 
+    Ok(())
+}
+
+/// An exception arrives from a callee with nothing but the frame.
+#[cfg(any(debug_assertions, test))]
+fn validate_handler(program: &SsaProgram, edge: &SsaEdge) -> Result<(), WasmError> {
+    let target = edge.target.as_usize();
+    let cached = program.block_entry_cached_cells.get(target);
+    if !program.blocks[target].params.is_empty() || cached.is_some_and(|cells| !cells.is_empty()) {
+        return Err(WasmError::internal(
+            "SSA-IR exception handler expects values in registers",
+        ));
+    }
     Ok(())
 }
 
@@ -171,6 +191,10 @@ fn validate_value_type_coverage(program: &SsaProgram) -> Result<(), WasmError> {
                 check(*cond)?;
                 validate_edge_values(then_edge, &check)?;
                 validate_edge_values(else_edge, &check)?;
+            }
+            SsaTerminator::OnThrow { next, handler } => {
+                validate_edge_values(next, &check)?;
+                validate_edge_values(handler, &check)?;
             }
             SsaTerminator::BrTable { index, entries } => {
                 check(*index)?;
@@ -311,28 +335,10 @@ fn validate_cached_slot_value_type(
 #[cfg(any(debug_assertions, test))]
 fn validate_linear_op_uses(program: &SsaProgram, block: &SsaBlock) -> Result<(), WasmError> {
     let mut uses = BTreeMap::<SsaValue, u32>::new();
-    for op_idx in 0..block.ops.len() {
-        match block.view(op_idx, program) {
-            SsaInstView::Spill { src, .. }
-            | SsaInstView::CellSetSlot { src, .. }
-            | SsaInstView::CellSetCache { src, .. } => {
-                *uses.entry(src).or_insert(0) += 1;
-            }
-            SsaInstView::Value { args, .. } => {
-                for arg in args.iter() {
-                    if let Some(value) = arg.as_value() {
-                        *uses.entry(value).or_insert(0) += 1;
-                    }
-                }
-            }
-            SsaInstView::Fill { .. }
-            | SsaInstView::CellGetSlot { .. }
-            | SsaInstView::CellGetCache { .. }
-            | SsaInstView::CellEnsureCache { .. }
-            | SsaInstView::CellReserveCache { .. }
-            | SsaInstView::CellDropCache { .. }
-            | SsaInstView::Call(_) => {}
-        }
+    for inst in &block.ops {
+        visit_inst_uses(inst, program, &block.extra_args, |value| {
+            *uses.entry(value).or_insert(0) += 1;
+        });
     }
     for &count in uses.values() {
         if count > 1 {

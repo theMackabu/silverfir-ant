@@ -7,6 +7,12 @@ use crate::{error::WasmError, vm::jit::runtime::common::internal_error};
 pub(crate) enum RuntimeCallTargetKind {
     Immediate = 0,
     FrameSlot = 1,
+    /// Not a call: put the exception that the reference in the frame slot
+    /// `func_idx_source` names in flight.
+    RaiseException = 2,
+    /// Not a call: let a clause catch the exception in flight. As many
+    /// [`RuntimeCatchClause`]s as `func_idx_source` says follow the record.
+    TakeException = 3,
 }
 
 impl TryFrom<u32> for RuntimeCallTargetKind {
@@ -16,6 +22,8 @@ impl TryFrom<u32> for RuntimeCallTargetKind {
         match value {
             0 => Ok(Self::Immediate),
             1 => Ok(Self::FrameSlot),
+            2 => Ok(Self::RaiseException),
+            3 => Ok(Self::TakeException),
             _ => Err(internal_error(
                 "runtime-call entry received unknown func_idx source kind",
             )),
@@ -74,6 +82,20 @@ pub(crate) struct RuntimeCallMeta {
     /// Slot count of the calling function's frame. A wasm activation entered
     /// while this call is in progress starts its frames past that extent.
     pub frame_slots: u32,
+    /// Nonzero if the caller handles exceptions. The call then succeeds with
+    /// one in flight, too, and `NativeContext::exception_answer` tells.
+    pub catches: u32,
+}
+
+/// A clause of a handler.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RuntimeCatchClause {
+    /// `u32::MAX` for any tag.
+    pub tag_idx: u32,
+    /// Where the payload and the reference go. Empty if they are not wanted.
+    pub payload: RuntimeCallFrameRegion,
+    pub reference: RuntimeCallFrameRegion,
 }
 
 impl RuntimeCallMeta {

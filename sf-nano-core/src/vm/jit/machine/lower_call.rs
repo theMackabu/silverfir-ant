@@ -4,7 +4,7 @@ use crate::{
         jit::machine::machine_ir::{
             MachineArgSrc, MachineArgSrcPair, MachineBlockId, MachineBlockParam, MachineBranchCond,
             MachineCallArgs, MachineCallLaneArg, MachineCallResults, MachineCallRuntime,
-            MachineCallTarget, MachineCompareKind, MachineConstId, MachineFrameRegion,
+            MachineCallTarget, MachineCompareKind, MachineConstId, MachineEdge, MachineFrameRegion,
             MachineFuncId, MachineInst, MachineInstKind, MachineIntBinaryOp, MachineLoadExtension,
             MachineMemWidth, MachineParamLoc, MachineReg, MachineRegOwner, MachineResultDst,
             MachineReturnAbi, MachineSign, MachineStorageType, MachineTerminator, MachineTrapKind,
@@ -12,21 +12,23 @@ use crate::{
         },
         jit::middle::{
             frame::{FrameSlot, FrameSpan},
-            ssa_ir::ir::{SsaCallArgs, SsaCallOperandLoc, SsaValue},
+            scratch_lanes::MAX_BORROWED_GP_LANES,
+            ssa_ir::ir::{ExceptionOp, SsaCallArgs, SsaCallOperandLoc, SsaValue},
         },
         jit::runtime::runtime_call::{
             RuntimeCallFrameRegion, RuntimeCallMeta, RuntimeCallTargetKind,
-            RuntimeCallTypeCheckKind,
+            RuntimeCallTypeCheckKind, RuntimeCatchClause,
         },
     },
 };
 
 use crate::collections;
+use tracked_alloc::boxed::Box;
 
 use super::{
     lower_const_pool::ConstPoolBuilder,
     lower_context::{BlockLowerContext, ValueRegs},
-    lower_module::slot_offset_bytes,
+    lower_module::{leading_frame_params, slot_offset_bytes},
     lower_regalloc::machine_block_params_for_value,
     lower_regalloc::{canonical_value_mem_width_for_value, lir_value_storage_type},
 };
@@ -39,6 +41,14 @@ pub(super) struct LoweredCall {
     pub reload: collections::Vec<usize>,
 }
 
+/// The way to a handler. An exception brings nothing along but the frame.
+pub(super) fn exception_edge(handler: MachineBlockId) -> Box<MachineEdge> {
+    Box::new(MachineEdge {
+        target: handler,
+        args: collections::Vec::new(),
+    })
+}
+
 impl<'a> BlockLowerContext<'a> {
     pub(super) fn lower_call_internal(
         &mut self,
@@ -47,6 +57,7 @@ impl<'a> BlockLowerContext<'a> {
         results: FrameSpan,
         live_result: Option<SsaValue>,
         continuation: MachineBlockId,
+        on_throw: Option<MachineBlockId>,
     ) -> Result<LoweredCall, WasmError> {
         self.publish_register_params_to_frame()?;
         let arg_span = args.frame_span();
@@ -71,7 +82,7 @@ impl<'a> BlockLowerContext<'a> {
                 callee_runtime.param_locs.clone(),
             )
         };
-        if args.total_params > callee_frame_prefix_slots {
+        if arg_span.count > callee_frame_prefix_slots {
             return Err(WasmError::internal(
                 "direct local call passes more arguments than fit in the callee local prefix"
                     .into(),
@@ -94,7 +105,10 @@ impl<'a> BlockLowerContext<'a> {
                         "prepared SSA-IR call fallback reached native lowering with live linear SSA values; values must be published before the call",
                     )?;
                     load_args_from_frame = true;
-                    self.borrow_free_gp_dynamic_regs(1)?
+                    self.drop_cell_the_call_discards()?;
+                    self.borrow_gp_dynamic_regs_if_free(1)?.ok_or_else(|| {
+                        WasmError::internal("no GP register is free before a call")
+                    })?
                 }
             };
             let stack_limit = call_regs[0];
@@ -104,17 +118,6 @@ impl<'a> BlockLowerContext<'a> {
                 slot_offset_bytes(arg_span.start)? as u64,
                 callee_total_frame_slots,
             )?;
-        }
-        // Saving a vector takes a scratch register, and so does storing a
-        // vector argument. Passing an argument in a register frees that
-        // register here while the call still needs it, so do both first.
-        #[cfg(sf_has_simd)]
-        if self.save_dirty_vector_cells().is_err() {
-            if !load_args_from_frame {
-                self.publish_call_args_to_frame(args)?;
-                load_args_from_frame = true;
-            }
-            self.save_dirty_vector_cells()?;
         }
         let machine_args = if load_args_from_frame {
             self.prepare_internal_call_args_from_frame(args, &param_locs, args.frame_base)?
@@ -146,6 +149,7 @@ impl<'a> BlockLowerContext<'a> {
                     target: continuation,
                     args: success_args,
                 },
+                on_throw: on_throw.map(exception_edge),
             },
             continuation_params,
             reload: caches.reload,
@@ -178,7 +182,7 @@ impl<'a> BlockLowerContext<'a> {
                 results_count,
             )
         };
-        if args.total_params > callee_frame_prefix_slots {
+        if arg_span.count > callee_frame_prefix_slots {
             return Err(WasmError::internal(
                 "direct local tail call passes more arguments than fit in the callee local prefix"
                     .into(),
@@ -215,6 +219,9 @@ impl<'a> BlockLowerContext<'a> {
         &mut self,
         args: FrameSpan,
     ) -> Result<(), WasmError> {
+        // The arguments are in the frame and nothing else outlives a tail
+        // call, so every register is free.
+        self.set_borrow_limit(MAX_BORROWED_GP_LANES);
         if args.start == FrameSlot(0) {
             return Ok(());
         }
@@ -299,7 +306,7 @@ impl<'a> BlockLowerContext<'a> {
         func_idx: u32,
         args: &SsaCallArgs,
         results: FrameSpan,
-        live_result: Option<SsaValue>,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> Result<(), WasmError> {
         self.publish_call_args_to_frame(args)?;
@@ -311,18 +318,105 @@ impl<'a> BlockLowerContext<'a> {
         // rather than MIR terminators. Unlike local calls, they do not transfer
         // control to another compiled MachineIR function or create a MachineIR
         // continuation edge; the runtime-call entry returns inline to this
-        // block.
+        // block. With `catches` it does so for exceptions, too, and the caller
+        // has to follow up with `branch_if_exception_in_flight`.
         //
         // The surrounding MIR still makes the call boundary explicit by
         // emitting cached-local save/reload and mem0 cache refresh around the
         // runtime-call instruction sequence.
-        let metadata =
-            self.build_call_runtime_meta_direct(func_idx, args.frame_span(), results, const_pool);
-        self.emit_call_runtime(metadata)?;
-        if let Some(value) = live_result {
-            self.materialize_runtime_call_result(value, results.start)?;
+        let metadata = self.build_call_runtime_meta_direct(
+            func_idx,
+            args.frame_span(),
+            results,
+            catches,
+            const_pool,
+        );
+        self.emit_call_runtime(metadata)
+    }
+
+    pub(super) fn lower_exception_op(
+        &mut self,
+        op: &ExceptionOp,
+        const_pool: &mut ConstPoolBuilder,
+    ) -> Result<(), WasmError> {
+        self.ensure_no_live_values("SSA-IR exception op reached native lowering with live values")?;
+        let (kind, source, catches) = match op {
+            ExceptionOp::Raise { exnref } => (
+                RuntimeCallTargetKind::RaiseException,
+                u32::from(exnref.0),
+                true,
+            ),
+            ExceptionOp::Take { clauses, may_leave } => (
+                RuntimeCallTargetKind::TakeException,
+                clauses.len() as u32,
+                !may_leave,
+            ),
+        };
+        let meta = RuntimeCallMeta {
+            func_idx_source: source,
+            func_idx_source_kind: kind as u32,
+            expected_type_idx: u32::MAX,
+            type_check_kind: RuntimeCallTypeCheckKind::None as u32,
+            args: RuntimeCallFrameRegion::default(),
+            results: RuntimeCallFrameRegion::default(),
+            frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(catches),
+        };
+        let metadata = match op {
+            ExceptionOp::Raise { .. } => const_pool.call_runtime_meta(meta),
+            ExceptionOp::Take { clauses, .. } => const_pool.catch_meta(
+                meta,
+                clauses.iter().map(|clause| RuntimeCatchClause {
+                    tag_idx: clause.tag_idx.unwrap_or(u32::MAX),
+                    payload: runtime_call_region(clause.payload),
+                    reference: runtime_call_region(clause.reference),
+                }),
+            ),
+        };
+        self.emit_call_runtime(metadata)
+    }
+
+    /// Puts the number of the clause that has caught into `value`.
+    pub(super) fn lower_selected_clause(&mut self, value: SsaValue) -> Result<(), WasmError> {
+        if self.remaining_use_count(value) == 0 {
+            return Ok(());
         }
+        let reg = self.alloc_value_in_bank(value, MachineStorageType::GpWord)?;
+        self.load_exception_answer(reg);
         Ok(())
+    }
+
+    fn load_exception_answer(&mut self, dst: MachineReg) {
+        let offset = self.runtime_abi_layout().context.exception_answer_offset;
+        self.emit_machine_inst(MachineInst {
+            kind: MachineInstKind::Load {
+                owner: MachineRegOwner::LinearValue,
+                ty: MachineStorageType::GpWord,
+                dst,
+                addr: self.runtime_addr(offset),
+                width: MachineMemWidth::U32,
+                extension: MachineLoadExtension::None,
+            },
+        });
+    }
+
+    /// Ends a block after a runtime call that catches: go to `handler` if the
+    /// call left an exception in flight, and else to `next`.
+    pub(super) fn branch_if_exception_in_flight(
+        &mut self,
+        handler: MachineBlockId,
+        next: MachineEdge,
+    ) -> Result<MachineTerminator, WasmError> {
+        // The call has emptied all registers but the few its results took.
+        let in_flight = self
+            .borrow_gp_dynamic_regs_if_free(1)?
+            .ok_or_else(|| WasmError::internal("no GP register is free after a call"))?[0];
+        self.load_exception_answer(in_flight);
+        Ok(MachineTerminator::Branch {
+            cond: MachineBranchCond::Value(MachineValue::Reg(in_flight)),
+            then_edge: *exception_edge(handler),
+            else_edge: next,
+        })
     }
 
     pub(super) fn call_result_placement(
@@ -468,6 +562,7 @@ impl<'a> BlockLowerContext<'a> {
         func_idx: u32,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         // Direct runtime calls carry the Wasm function index as an immediate in
@@ -480,6 +575,7 @@ impl<'a> BlockLowerContext<'a> {
             args: runtime_call_region(args),
             results: runtime_call_region(results),
             frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(catches),
         })
     }
 
@@ -489,6 +585,7 @@ impl<'a> BlockLowerContext<'a> {
         func_idx_slot: FrameSlot,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         // Indirect runtime calls resolve the target at runtime. MachineIR
@@ -502,6 +599,7 @@ impl<'a> BlockLowerContext<'a> {
             args: runtime_call_region(args),
             results: runtime_call_region(results),
             frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(catches),
         })
     }
 
@@ -511,6 +609,7 @@ impl<'a> BlockLowerContext<'a> {
         ref_slot: FrameSlot,
         args: FrameSpan,
         results: FrameSpan,
+        catches: bool,
         const_pool: &mut ConstPoolBuilder,
     ) -> MachineConstId {
         const_pool.call_runtime_meta(RuntimeCallMeta {
@@ -521,6 +620,7 @@ impl<'a> BlockLowerContext<'a> {
             args: runtime_call_region(args),
             results: runtime_call_region(results),
             frame_slots: u32::from(self.current_frame_slots()),
+            catches: u32::from(catches),
         })
     }
     pub(super) fn build_runtime_call_ops(
@@ -602,7 +702,7 @@ impl<'a> BlockLowerContext<'a> {
         frame_base: FrameSlot,
     ) -> Result<MachineCallArgs, WasmError> {
         self.prepare_internal_call_args_from_frame_span(
-            FrameSpan::new(frame_base, args.total_params),
+            FrameSpan::new(frame_base, args.frame_span().count),
             param_locs,
         )
     }
@@ -620,8 +720,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.start.advance(param_index);
+                    let slot = args.start.advance(loc.slot().0);
                     call_args.lane_args.push(MachineCallLaneArg::Gp {
                         param_index,
                         lane,
@@ -633,8 +734,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lo_lane,
                     hi_lane,
+                    ..
                 } => {
-                    let slot = args.start.advance(param_index);
+                    let slot = args.start.advance(loc.slot().0);
                     call_args.lane_args.push(MachineCallLaneArg::GpPair {
                         param_index,
                         lo_lane,
@@ -652,8 +754,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.start.advance(param_index);
+                    let slot = args.start.advance(loc.slot().0);
                     call_args.lane_args.push(MachineCallLaneArg::Fp {
                         param_index,
                         lane,
@@ -686,8 +789,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.frame_base.advance(param_index);
+                    let slot = args.frame_base.advance(loc.slot().0);
                     let src = if let Some(arg) = call_live_arg(args, param_index) {
                         let src = self.try_value_reg(arg.value).ok_or_else(|| {
                             WasmError::internal("live call argument is missing a machine register")
@@ -708,8 +812,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lo_lane,
                     hi_lane,
+                    ..
                 } => {
-                    let slot = args.frame_base.advance(param_index);
+                    let slot = args.frame_base.advance(loc.slot().0);
                     let src = if let Some(arg) = call_live_arg(args, param_index) {
                         let (src_lo, src_hi) = self
                             .try_value_regs(arg.value)
@@ -744,8 +849,9 @@ impl<'a> BlockLowerContext<'a> {
                     param_index,
                     lane,
                     ty,
+                    ..
                 } => {
-                    let slot = args.frame_base.advance(param_index);
+                    let slot = args.frame_base.advance(loc.slot().0);
                     let src = if let Some(arg) = call_live_arg(args, param_index) {
                         let src = self.try_value_reg(arg.value).ok_or_else(|| {
                             WasmError::internal(
@@ -776,7 +882,10 @@ impl<'a> BlockLowerContext<'a> {
         param_locs: &[MachineParamLoc],
         frame_base: FrameSlot,
     ) -> MachineCallArgs {
-        self.empty_call_args_from_span(FrameSpan::new(frame_base, args.total_params), param_locs)
+        self.empty_call_args_from_span(
+            FrameSpan::new(frame_base, args.frame_span().count),
+            param_locs,
+        )
     }
 
     fn empty_call_args_from_span(
@@ -784,17 +893,8 @@ impl<'a> BlockLowerContext<'a> {
         args: FrameSpan,
         param_locs: &[MachineParamLoc],
     ) -> MachineCallArgs {
-        let mut frame_count = 0u16;
-        while frame_count < args.count {
-            match param_locs.get(frame_count as usize) {
-                Some(MachineParamLoc::Frame { .. }) | None => {
-                    frame_count = frame_count.saturating_add(1);
-                }
-                Some(_) => break,
-            }
-        }
         MachineCallArgs {
-            frame_params: frame_region(FrameSpan::new(args.start, frame_count)),
+            frame_params: frame_region(leading_frame_params(args, param_locs)),
             lane_args: collections::Vec::new(),
         }
     }

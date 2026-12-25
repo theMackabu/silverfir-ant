@@ -59,6 +59,12 @@ pub(crate) struct BackendConfig {
     /// scaled imm12 form. Eligible blocks still relax every safe access so
     /// mixed-offset instruction fusions remain available.
     pub relax_index_extends_in_profitable_blocks_only: bool,
+    /// Clean the upper half of an i32 that indexes memory once, where it
+    /// enters the function or leaves a frame slot, instead of at each access.
+    /// Off for ARM64, whose addressing modes extend for free, and where
+    /// 32-bit reloads would mix widths within the frame accesses that LDP can
+    /// pair.
+    pub clean_i32_index_sources: bool,
 }
 
 impl BackendConfig {
@@ -123,6 +129,7 @@ impl BackendConfig {
             preserved_lane_save_overhead: 0,
             gp32_defs_zero_extend: false,
             relax_index_extends_in_profitable_blocks_only: false,
+            clean_i32_index_sources: false,
         }
     }
 
@@ -141,6 +148,13 @@ impl BackendConfig {
     #[cfg(any(sf_backend_arm64, test))]
     pub(crate) const fn with_profitable_block_index_extend_relaxation(mut self) -> Self {
         self.relax_index_extends_in_profitable_blocks_only = true;
+        self
+    }
+
+    #[inline]
+    #[cfg(any(sf_backend_x64, test))]
+    pub(crate) const fn with_clean_i32_index_sources(mut self) -> Self {
+        self.clean_i32_index_sources = true;
         self
     }
 
@@ -178,6 +192,14 @@ impl BackendConfig {
     pub(crate) const fn allocatable_fp_dynamic_budget(self) -> u8 {
         self.fp_volatile_dynamic
             .saturating_add(self.fp_preserved_dynamic)
+    }
+
+    /// The same registers with one volatile GP lane moved to the reserve.
+    #[inline]
+    pub(crate) const fn with_reserved_gp_lane(mut self) -> Self {
+        self.gp_volatile_dynamic -= 1;
+        self.gp_internal_scratch += 1;
+        self
     }
 
     // ── Register layout helpers ──────────────────────────────────────────

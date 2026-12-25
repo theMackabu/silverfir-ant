@@ -23,7 +23,7 @@ use crate::{
             budget::{count_live_bank_budget_units, gp_value_budget_units},
             cell::{CellId, CellSet},
             frame::{FrameLayoutPlan, FrameSlot},
-            scratch_lanes::{borrowed_gp_lanes, MAX_BORROWED_GP_LANES},
+            scratch_lanes::{borrowed_gp_lanes, Operands, MAX_BORROWED_GP_LANES},
             ssa_ir::ir::SsaValue,
         },
         jit::wasm::{
@@ -97,16 +97,20 @@ pub(crate) fn structural_action(op: &SemanticOpKind) -> StructuralAction {
         SemanticOpKind::LocalGet { .. } => StructuralAction::PrimitiveFill { pop: 0, push: 1 },
         SemanticOpKind::LocalSet { .. } => StructuralAction::PrimitiveFill { pop: 1, push: 0 },
         SemanticOpKind::LocalTee { .. } => StructuralAction::PrimitiveFill { pop: 1, push: 1 },
-        SemanticOpKind::Block { .. } | SemanticOpKind::End | SemanticOpKind::TryTable { .. } => {
-            StructuralAction::None
-        }
+        SemanticOpKind::Block { .. }
+        | SemanticOpKind::End
+        | SemanticOpKind::TryTable { .. }
+        | SemanticOpKind::OnThrow { .. }
+        | SemanticOpKind::StackInFrame { .. } => StructuralAction::None,
         // Only the loop's typed parameter suffix is part of its re-entry
         // contract. Keep that suffix live so the loop header and backedges can
         // exchange it through SSA block params instead of a frame round trip.
         // A void loop still has `params == 0` and therefore spills everything,
         // preserving the old boundary behavior for values below the loop.
         SemanticOpKind::Loop { params, .. } => carry(*params, 0),
-        SemanticOpKind::AllocExnRef { .. } => StructuralAction::SpillAll,
+        SemanticOpKind::AllocExnRef { .. }
+        | SemanticOpKind::RaiseRef
+        | SemanticOpKind::Catch { .. } => StructuralAction::SpillAll,
         SemanticOpKind::If { params, .. } => carry(*params, 1),
         SemanticOpKind::Else { .. } => StructuralAction::ElsePlannerFill,
         SemanticOpKind::Br { arity, .. } => carry(*arity, 0),
@@ -284,22 +288,6 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    pub(crate) fn new(
-        stack_height: u16,
-        spill_depth: u16,
-        type_stack: collections::Vec<ValueType>,
-        live_types: collections::Vec<ValueType>,
-        live_aliases: collections::Vec<Option<CellId>>,
-    ) -> Self {
-        Self {
-            stack_height,
-            spill_depth,
-            type_stack,
-            live_types,
-            live_aliases,
-        }
-    }
-
     /// Reset this window while retaining its backing storage.
     pub(crate) fn reset_without_aliases(
         &mut self,
@@ -387,6 +375,12 @@ impl Window {
         self.type_stack.get(stack_index as usize).copied()
     }
 
+    /// The frame slot of the value at absolute stack position `stack_index`,
+    /// which may be the position above the top.
+    pub(crate) fn operand_slot(&self, frame: FrameLayoutPlan, stack_index: u16) -> FrameSlot {
+        frame.operand_slot_above(&self.type_stack[..usize::from(stack_index)])
+    }
+
     /// Position of `stack_index` within the live-value window, or `None` when it
     /// falls in the spilled prefix or above the top. The driver resolves the
     /// position to an actual SSA value.
@@ -465,7 +459,7 @@ impl Window {
         let start = new_spill_depth as usize;
         let end = (self.spill_depth as usize).min(self.type_stack.len());
         let fill_types = &self.type_stack[start..end];
-        let base_slot = frame.operand_slot(new_spill_depth);
+        let base_slot = self.operand_slot(frame, new_spill_depth);
         driver.on_fill(base_slot, fill_types);
         let fill_len = fill_types.len();
         self.live_types.extend_from_slice(fill_types);
@@ -487,7 +481,7 @@ impl Window {
         if count == 0 {
             return;
         }
-        let base_slot = frame.operand_slot(self.spill_depth);
+        let base_slot = self.operand_slot(frame, self.spill_depth);
         driver.on_spill(base_slot, count);
         self.live_types.drain(..count);
         self.live_aliases.drain(..count);
@@ -683,10 +677,12 @@ impl Window {
                     if gp_used + MAX_BORROWED_GP_LANES
                         > gp_reserve + usize::from(budget.gp_live_budget) =>
                 {
-                    borrowed_gp_lanes(op, || {
-                        self.type_at_stack_index(self.stack_height.checked_sub(1)?)
-                    })
-                    .saturating_sub(gp_reserve)
+                    let operands = WindowOperands {
+                        window: self,
+                        resident,
+                        first: self.stack_height.saturating_sub(operand_count),
+                    };
+                    borrowed_gp_lanes(op, &operands).saturating_sub(gp_reserve)
                 }
                 _ => 0,
             };
@@ -714,7 +710,11 @@ impl Window {
 
     /// Alias-discounted live budget: live entries whose alias tag is a resident
     /// cached local do not count against the dynamic bank.
-    fn effective_live_units(&self, resident_cache: &CellSet, gp_unit_bytes: u8) -> (usize, usize) {
+    pub(crate) fn effective_live_units(
+        &self,
+        resident_cache: &CellSet,
+        gp_unit_bytes: u8,
+    ) -> (usize, usize) {
         let mut gp = 0usize;
         let mut fp = 0usize;
         for (ty, alias) in self.live_types.iter().zip(self.live_aliases.iter()) {
@@ -731,6 +731,22 @@ impl Window {
             }
         }
         (gp, fp)
+    }
+}
+
+/// The operands of the next op, the first at stack position `first`.
+struct WindowOperands<'a> {
+    window: &'a Window,
+    resident: &'a CellSet,
+    first: u16,
+}
+
+impl Operands for WindowOperands<'_> {
+    fn address_stays(&self) -> bool {
+        self.window
+            .live_position(self.first)
+            .and_then(|position| self.window.live_aliases[position])
+            .is_some_and(|cell| self.resident.contains(&cell))
     }
 }
 
@@ -805,7 +821,11 @@ pub(crate) fn apply_op_discipline<D: DisciplineDriver>(
                 SemanticOpKind::LocalGet { idx } | SemanticOpKind::LocalTee { idx } => {
                     cell_types.get(*idx as usize).copied()
                 }
-                _ => None,
+                _ => {
+                    return Err(WasmError::internal(
+                        "the type of an op's result is not known to the stack discipline",
+                    ))
+                }
             }
             .unwrap_or(ValueType::I64);
             let result_units = result_budget_units(result_ty, push, budget.gp_unit_bytes);
@@ -915,13 +935,13 @@ mod tests {
     fn cached_alias_operand_does_not_pay_for_a_new_result_lane() {
         let slot = CellId(0);
         let resident = core::iter::once(slot).collect::<CellSet>();
-        let window = Window::new(
-            1,
-            0,
-            collections::vec![ValueType::I64],
-            collections::vec![ValueType::I64],
-            collections::vec![Some(slot)],
-        );
+        let window = Window {
+            stack_height: 1,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I64],
+            live_types: collections::vec![ValueType::I64],
+            live_aliases: collections::vec![Some(slot)],
+        };
 
         assert_eq!(window.required_capacity(1, (1, 0), 8, &resident), (1, 0));
         assert_eq!(
@@ -936,13 +956,13 @@ mod tests {
         let slot1 = CellId(1);
         let mut resident = [slot0, slot1].into_iter().collect::<CellSet>();
         let frame = plan_frame_layout(2, 3, 0);
-        let mut window = Window::new(
-            3,
-            0,
-            collections::vec![ValueType::I32; 3],
-            collections::vec![ValueType::I32; 3],
-            collections::vec![None, Some(slot0), Some(slot1)],
-        );
+        let mut window = Window {
+            stack_height: 3,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I32; 3],
+            live_types: collections::vec![ValueType::I32; 3],
+            live_aliases: collections::vec![None, Some(slot0), Some(slot1)],
+        };
         let mut driver = RecordingDriver::default();
 
         apply_op_discipline(
@@ -974,13 +994,13 @@ mod tests {
         let slot1 = CellId(1);
         let mut resident = [slot0, slot1].into_iter().collect::<CellSet>();
         let frame = plan_frame_layout(2, 3, 0);
-        let mut window = Window::new(
-            3,
-            0,
-            collections::vec![ValueType::I32; 3],
-            collections::vec![ValueType::I32; 3],
-            collections::vec![None, Some(slot0), Some(slot1)],
-        );
+        let mut window = Window {
+            stack_height: 3,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I32; 3],
+            live_types: collections::vec![ValueType::I32; 3],
+            live_aliases: collections::vec![None, Some(slot0), Some(slot1)],
+        };
         let mut driver = RecordingDriver::default();
 
         apply_op_discipline(
@@ -1088,13 +1108,13 @@ mod tests {
         let slot = CellId(0);
         let mut resident = [slot].into_iter().collect::<CellSet>();
         let frame = plan_frame_layout(1, 2, 0);
-        let mut window = Window::new(
-            2,
-            0,
-            collections::vec![ValueType::I32; 2],
-            collections::vec![ValueType::I32; 2],
-            collections::vec![Some(slot), Some(slot)],
-        );
+        let mut window = Window {
+            stack_height: 2,
+            spill_depth: 0,
+            type_stack: collections::vec![ValueType::I32; 2],
+            live_types: collections::vec![ValueType::I32; 2],
+            live_aliases: collections::vec![Some(slot), Some(slot)],
+        };
         let mut driver = RecordingDriver::default();
 
         apply_op_discipline(

@@ -30,8 +30,6 @@ use crate::value_type::ValueType;
 use crate::vm::tag::TagIdentity;
 use crate::vm::value::{ref_to_machine_raw, RefValue};
 use core::mem;
-#[cfg(test)]
-use core::ops::Deref;
 use core::ops::{Index, IndexMut, Range};
 use tracked_alloc::rc::Rc;
 
@@ -94,27 +92,6 @@ pub(crate) struct ExceptionSite {
     first_handler: u32,
 }
 
-/// Test-only immutable view into the pre-link instruction arena.
-///
-/// Production transfers that allocation to `LinkPlan` as dispatch cells.
-/// Tests retain one clone so the predecoder and borrowed-linker oracles can
-/// inspect the exact stage-A stream after publication.
-#[cfg(test)]
-pub(crate) struct FunctionCode {
-    arena: Rc<Vec<Instr>>,
-    range: Range<usize>,
-}
-
-#[cfg(test)]
-impl Deref for FunctionCode {
-    type Target = [Instr];
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.arena[self.range.clone()]
-    }
-}
-
 /// Four-byte persistent form of [`Pinned`]. Valid pinned locals are below
 /// slot 8192 because call records encode their byte offsets in 16 bits, so
 /// each slot needs 14 bits including an explicit none value. The final two
@@ -162,12 +139,6 @@ impl PackedPinned {
 }
 
 pub(crate) struct PredecodedFunction {
-    #[cfg(test)]
-    pub code: FunctionCode,
-    /// Final pinned-local choice, maintained alongside instruction emission
-    /// and mutation so link does not rescan the instruction stream.
-    #[cfg(test)]
-    pinned: PackedPinned,
     /// Side tables for `BrTable`: resolved instruction indices, the last
     /// entry is the default target.
     pub br_tables: Vec<Vec<u32>>,
@@ -253,19 +224,6 @@ impl IndexMut<usize> for FunctionCodeBuilder<'_> {
 }
 
 impl PredecodedFunction {
-    #[cfg(test)]
-    pub(super) fn pinned(&self) -> Pinned {
-        self.pinned.expand()
-    }
-
-    /// Resolved branch-table targets for this function. The last entry in
-    /// the selected table is the default target.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn br_table(&self, index: usize) -> Option<&[u32]> {
-        self.br_tables.get(index).map(Vec::as_slice)
-    }
-
     /// The active handler chain at `pc`, innermost try first and in source
     /// clause order within each try.
     pub(crate) fn exception_handlers_at(&self, pc: u32) -> impl Iterator<Item = &ExceptionHandler> {
@@ -276,47 +234,6 @@ impl PredecodedFunction {
         core::iter::successors(self.exception_handlers.get(first as usize), |handler| {
             self.exception_handlers.get(handler.next as usize)
         })
-    }
-
-    /// Whether `pc` must remain a slow-path boundary so an escaping exception
-    /// can be matched in this activation.
-    #[cfg(test)]
-    pub(crate) fn has_exception_handlers_at(&self, pc: u32) -> bool {
-        self.exception_sites
-            .binary_search_by_key(&pc, |site| site.pc)
-            .is_ok()
-    }
-}
-
-/// Minimal constructor for linker unit tests.
-///
-/// Production functions are always built by `predecode_functions`; keeping
-/// this here lets the sibling linker module exercise deliberately malformed
-/// ACC hint streams without opening the representation in non-test builds.
-#[cfg(test)]
-pub(super) fn linker_test_function(
-    code: Vec<Instr>,
-    br_tables: Vec<Vec<u32>>,
-    n_locals: u32,
-) -> PredecodedFunction {
-    let code_len = code.len();
-    let pinned = PackedPinned::new(super::engine::select_pinned_reference(&code, n_locals));
-    PredecodedFunction {
-        frame_slots: n_locals,
-        code: FunctionCode {
-            arena: Rc::new(code),
-            range: 0..code_len,
-        },
-        pinned,
-        br_tables,
-        wide_memargs: Vec::new(),
-        zero_start: 0,
-        zero_end: n_locals,
-        n_params: 0,
-        n_results: 0,
-        slow_tail_return: None,
-        exception_sites: Vec::new(),
-        exception_handlers: Vec::new(),
     }
 }
 
@@ -360,30 +277,6 @@ impl<'a> RuntimeBindings<'a> {
             global_cells,
         })
     }
-}
-
-/// Predecode one local (non-import) function of a parsed module.
-#[cfg(test)]
-pub(crate) fn predecode_function(
-    module: &Module,
-    tag_identities: &[TagIdentity],
-    function_handles: &[RefValue],
-    global_cells: &[u64],
-    func_index: usize,
-) -> Result<PredecodedFunction, WasmError> {
-    let bindings = RuntimeBindings::new(module, tag_identities, function_handles, global_cells)?;
-    let mut code = Vec::new();
-    let mut scratch = PredecodeScratch::default();
-    let parts = predecode_function_into(
-        module,
-        &bindings,
-        func_index,
-        false,
-        &mut code,
-        &mut scratch,
-    )?;
-    let code = Rc::new(code);
-    Ok(parts.finish(Some(&code)))
 }
 
 /// Predecode every local body directly into one module-owned instruction
@@ -553,70 +446,17 @@ impl UnlinkedPredecodedFunctions {
         core::mem::take(&mut self.code)
     }
 
-    #[cfg(test)]
-    pub(crate) fn clone_code_for_oracle(&self) -> Vec<Instr> {
-        self.code.clone()
-    }
-
-    pub(crate) fn publish(
-        self,
-        test_code: Option<Vec<Instr>>,
-    ) -> Vec<Option<Rc<PredecodedFunction>>> {
-        let test_code = test_code.map(Rc::new);
+    pub(crate) fn publish(self) -> Vec<Option<Rc<PredecodedFunction>>> {
         self.parts
             .into_iter()
-            .map(|parts| parts.map(|parts| Rc::new(parts.finish(test_code.as_ref()))))
+            .map(|parts| parts.map(|parts| Rc::new(parts.finish())))
             .collect()
-    }
-
-    #[cfg(test)]
-    fn publish_for_test(self) -> Vec<Option<Rc<PredecodedFunction>>> {
-        let test_code = Some(self.code.clone());
-        self.publish(test_code)
-    }
-}
-
-#[cfg(test)]
-impl LinkFunction for PredecodedFunction {
-    fn code_start(&self) -> usize {
-        0
-    }
-
-    fn code_len(&self) -> usize {
-        self.code.len()
-    }
-
-    fn pinned(&self) -> Pinned {
-        self.pinned.expand()
-    }
-
-    fn br_table_count(&self) -> usize {
-        self.br_tables.len()
-    }
-
-    fn br_table(&self, index: usize) -> Option<&[u32]> {
-        PredecodedFunction::br_table(self, index)
-    }
-
-    fn has_exception_handlers_at(&self, pc: u32) -> bool {
-        PredecodedFunction::has_exception_handlers_at(self, pc)
     }
 }
 
 impl PredecodedFunctionParts {
-    fn finish(self, test_code: Option<&Rc<Vec<Instr>>>) -> PredecodedFunction {
-        #[cfg(not(test))]
-        let _ = test_code;
+    fn finish(self) -> PredecodedFunction {
         PredecodedFunction {
-            #[cfg(test)]
-            code: FunctionCode {
-                arena: test_code
-                    .expect("test publication retains stage-A code")
-                    .clone(),
-                range: self.code_range,
-            },
-            #[cfg(test)]
-            pinned: self.pinned,
             br_tables: self.br_tables,
             wide_memargs: self.wide_memargs,
             frame_slots: self.frame_slots,
@@ -2110,7 +1950,12 @@ impl<'m, 'code> Predecoder<'m, 'code> {
     /// Send the result of a producer instruction to another slot. The upper
     /// half of the field belongs to the instruction: `table.grow` keeps its
     /// table there and `select` its condition.
+    ///
+    /// Not for `MovPair`: it has a destination in each half, and which one
+    /// belongs to a value depends on the copy that made it. `local_set`
+    /// refuses to come here with one.
     fn patch_dst(&mut self, def: u32, slot: u64) {
+        debug_assert_ne!(self.code[def as usize].op, Op::MovPair);
         self.edit_instr(def, |instr| instr.c = (instr.c & !DST_MASK) | slot);
     }
 
@@ -4128,7 +3973,7 @@ impl OpcodeHandler for Predecoder<'_, '_> {
                     // A dropped temp's slot was still written by its producer.
                     if let Desc::Temp { height, def, .. } = self.pop()? {
                         if def != NO_DEF {
-                            let _ = self.temp_slot_used(height);
+                            self.temp_slot_used(height);
                         }
                     }
                 }
@@ -4630,15 +4475,141 @@ impl OpcodeHandler for Predecoder<'_, '_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::layout::native_guard;
     use super::*;
     use crate::module::Module;
     use crate::vm::interpreter::instr::{op_from_index, N_OPS};
+    use core::ops::Deref;
     use std::fmt::Write as _;
     use std::format;
     use std::string::String as StdString;
     use std::vec::Vec as StdVec;
+
+    /// A function together with its instructions. Linking turns those into
+    /// dispatch cells, so a published function does not have them.
+    pub(in crate::vm::interpreter) struct TestFunction {
+        pub(in crate::vm::interpreter) code: TestCode,
+        pinned: PackedPinned,
+        function: Rc<PredecodedFunction>,
+    }
+
+    /// One function's range of the instructions of its module.
+    pub(in crate::vm::interpreter) struct TestCode {
+        arena: Rc<Vec<Instr>>,
+        range: Range<usize>,
+    }
+
+    impl Deref for TestCode {
+        type Target = [Instr];
+
+        fn deref(&self) -> &[Instr] {
+            &self.arena[self.range.clone()]
+        }
+    }
+
+    impl Deref for TestFunction {
+        type Target = PredecodedFunction;
+
+        fn deref(&self) -> &PredecodedFunction {
+            &self.function
+        }
+    }
+
+    impl TestFunction {
+        fn new(parts: PredecodedFunctionParts, arena: &Rc<Vec<Instr>>) -> Self {
+            Self {
+                code: TestCode {
+                    arena: arena.clone(),
+                    range: parts.code_range.clone(),
+                },
+                pinned: parts.pinned,
+                function: Rc::new(parts.finish()),
+            }
+        }
+
+        /// A function the predecoder would not produce, for the linker's tests.
+        pub(in crate::vm::interpreter) fn from_code(
+            code: Vec<Instr>,
+            br_tables: Vec<Vec<u32>>,
+            n_locals: u32,
+        ) -> Self {
+            let pinned = super::super::engine::select_pinned_reference(&code, n_locals);
+            let parts = PredecodedFunctionParts {
+                code_range: 0..code.len(),
+                pinned: PackedPinned::new(pinned),
+                br_tables,
+                wide_memargs: Vec::new(),
+                frame_slots: n_locals,
+                zero_start: 0,
+                zero_end: n_locals,
+                n_params: 0,
+                n_results: 0,
+                slow_tail_return: None,
+                exception_sites: Vec::new(),
+                exception_handlers: Vec::new(),
+            };
+            Self::new(parts, &Rc::new(code))
+        }
+    }
+
+    impl LinkFunction for TestFunction {
+        fn code_start(&self) -> usize {
+            0
+        }
+
+        fn code_len(&self) -> usize {
+            self.code.len()
+        }
+
+        fn pinned(&self) -> Pinned {
+            self.pinned.expand()
+        }
+
+        fn br_table_count(&self) -> usize {
+            self.br_tables.len()
+        }
+
+        fn br_table(&self, index: usize) -> Option<&[u32]> {
+            self.br_tables.get(index).map(Vec::as_slice)
+        }
+
+        fn has_exception_handlers_at(&self, pc: u32) -> bool {
+            self.exception_sites
+                .binary_search_by_key(&pc, |site| site.pc)
+                .is_ok()
+        }
+    }
+
+    /// Predecode a module as an instance does, and keep the instructions.
+    /// Function handles are the plain indices and globals have no storage.
+    pub(in crate::vm::interpreter) fn predecode_module(
+        module: &Module,
+        tag_identities: &[TagIdentity],
+    ) -> Result<Vec<Option<TestFunction>>, WasmError> {
+        let function_handles: StdVec<RefValue> =
+            (0..module.functions().len()).map(RefValue::new).collect();
+        let unlinked = predecode_functions(
+            module,
+            tag_identities,
+            &function_handles,
+            &vec![0; module.globals().len()],
+        )?;
+        let arena = Rc::new(unlinked.code);
+        Ok(unlinked
+            .parts
+            .into_iter()
+            .map(|parts| parts.map(|parts| TestFunction::new(parts, &arena)))
+            .collect())
+    }
+
+    fn fresh_tags(module: &Module) -> StdVec<TagIdentity> {
+        module
+            .tags()
+            .iter()
+            .map(|_| TagIdentity::mint_fresh())
+            .collect()
+    }
 
     /// The zeroed range of a one-function module whose function takes one
     /// i32 parameter and has `locals` fresh i64 locals.
@@ -4898,14 +4869,10 @@ mod tests {
         }
     }
 
-    fn predecode_wat_mode(src: &str, func: usize, disable_fast: bool) -> PredecodedFunction {
+    fn predecode_wat_mode(src: &str, func: usize, disable_fast: bool) -> TestFunction {
         let bin: StdVec<u8> = wat::parse_str(src).expect("wat");
         let module = Module::new("t", &bin).expect("module");
-        let tag_identities: StdVec<TagIdentity> = module
-            .tags()
-            .iter()
-            .map(|_| TagIdentity::mint_fresh())
-            .collect();
+        let tag_identities = fresh_tags(&module);
         let function_handles: StdVec<RefValue> =
             (0..module.functions().len()).map(RefValue::new).collect();
         let mut code = Vec::new();
@@ -4925,39 +4892,24 @@ mod tests {
             &mut scratch,
         )
         .expect("predecode");
-        let code = Rc::new(code);
-        parts.finish(Some(&code))
+        TestFunction::new(parts, &Rc::new(code))
     }
 
-    fn predecode_wat(src: &str, func: usize) -> PredecodedFunction {
+    fn predecode_wat(src: &str, func: usize) -> TestFunction {
         predecode_wat_mode(src, func, false)
     }
 
-    fn predecode_module_wat(src: &str) -> Vec<Option<Rc<PredecodedFunction>>> {
+    fn predecode_module_wat(src: &str) -> Vec<Option<TestFunction>> {
         let bin: StdVec<u8> = wat::parse_str(src).expect("wat");
         let module = Module::new("t", &bin).expect("module");
-        let tag_identities: StdVec<TagIdentity> = module
-            .tags()
-            .iter()
-            .map(|_| TagIdentity::mint_fresh())
-            .collect();
-        let function_handles: StdVec<RefValue> =
-            (0..module.functions().len()).map(RefValue::new).collect();
-        predecode_functions(
-            &module,
-            &tag_identities,
-            &function_handles,
-            &vec![0; module.globals().len()],
-        )
-        .expect("predecode module")
-        .publish_for_test()
+        predecode_module(&module, &fresh_tags(&module)).expect("predecode module")
     }
 
-    fn ops(f: &PredecodedFunction) -> StdVec<Op> {
+    fn ops(f: &TestFunction) -> StdVec<Op> {
         f.code.iter().map(|i| i.op).collect()
     }
 
-    fn assert_same_predecode(fast: &PredecodedFunction, generic: &PredecodedFunction) {
+    fn assert_same_predecode(fast: &TestFunction, generic: &TestFunction) {
         assert_eq!(fast.code.len(), generic.code.len(), "instruction count");
         for (i, (a, b)) in fast.code.iter().zip(generic.code.iter()).enumerate() {
             assert_eq!(
@@ -5046,7 +4998,7 @@ mod tests {
         let second = funcs[1].as_ref().expect("second defined function");
 
         assert!(
-            !Rc::ptr_eq(first, second),
+            !Rc::ptr_eq(&first.function, &second.function),
             "function metadata must retain one Rc allocation per body"
         );
         assert_eq!(first.br_tables.len(), 1);
@@ -5120,21 +5072,10 @@ mod tests {
                 return_call $reenter))"#;
         let bin: StdVec<u8> = wat::parse_str(wat).expect("wat");
         let module = Module::new("scratch-oracle", &bin).expect("module");
-        let tag_identities: StdVec<TagIdentity> = module
-            .tags()
-            .iter()
-            .map(|_| TagIdentity::mint_fresh())
-            .collect();
+        let tag_identities = fresh_tags(&module);
         let function_handles: StdVec<RefValue> =
             (0..module.functions().len()).map(RefValue::new).collect();
-        let shared = predecode_functions(
-            &module,
-            &tag_identities,
-            &function_handles,
-            &vec![0; module.globals().len()],
-        )
-        .expect("shared predecode")
-        .publish_for_test();
+        let shared = predecode_module(&module, &tag_identities).expect("shared predecode");
         for (index, shared) in shared.iter().enumerate() {
             let mut code = Vec::new();
             let mut fresh_scratch = PredecodeScratch::default();
@@ -5153,8 +5094,7 @@ mod tests {
                 &mut fresh_scratch,
             )
             .expect("fresh predecode");
-            let code = Rc::new(code);
-            let fresh = fresh.finish(Some(&code));
+            let fresh = TestFunction::new(fresh, &Rc::new(code));
             assert_same_predecode(shared.as_ref().expect("defined function"), &fresh);
         }
     }
@@ -6266,10 +6206,7 @@ mod tests {
         let bin: StdVec<u8> =
             wat::parse_str(r#"(module (func (result v128) v128.const i32x4 0 0 0 0))"#)
                 .expect("wat");
-        let function_handles = [RefValue::new(0)];
-        let predecoded = Module::new("t", &bin)
-            .and_then(|module| predecode_function(&module, &[], &function_handles, &[], 0));
-        match predecoded {
+        match Module::new("t", &bin).and_then(|module| predecode_module(&module, &[])) {
             Ok(_) => panic!("SIMD must be refused"),
             Err(err) => assert!(
                 std::format!("{err:?}").contains("SIMD"),

@@ -115,6 +115,47 @@ const REG_PLAN: RegPlan = RegPlan {
     stack_alignment_bytes: 8,
 };
 
+/// The GP dynamic registers saved around a C helper call. R9 is platform-defined
+/// under AAPCS, so helpers cannot be relied on to preserve it.
+pub(super) const CALLER_SAVED_GP_DYNAMIC: &[Arm32Reg] = &[
+    Arm32Reg::R0,
+    Arm32Reg::R1,
+    Arm32Reg::R2,
+    Arm32Reg::R3,
+    Arm32Reg::R9,
+];
+
+/// Their stack area, which keeps SP 8-byte aligned.
+pub(super) const CALLER_SAVED_GP_BYTES: u32 =
+    (CALLER_SAVED_GP_DYNAMIC.len() as u32 * 4).next_multiple_of(8);
+
+const _: () = {
+    let mut n = 0;
+    while n < REG_PLAN.gp_dynamic.len() {
+        let reg = REG_PLAN.gp_dynamic[n];
+        let mut kept = matches!(
+            reg,
+            Arm32Reg::R4
+                | Arm32Reg::R5
+                | Arm32Reg::R6
+                | Arm32Reg::R7
+                | Arm32Reg::R8
+                | Arm32Reg::R10
+                | Arm32Reg::R11
+        );
+        let mut m = 0;
+        while m < CALLER_SAVED_GP_DYNAMIC.len() {
+            kept |= CALLER_SAVED_GP_DYNAMIC[m] as u8 == reg as u8;
+            m += 1;
+        }
+        assert!(
+            kept,
+            "a C call may change a dynamic register that is not saved around it"
+        );
+        n += 1;
+    }
+};
+
 // Compile-time check: dynamic + scratch must cover all 16 D-regs.
 #[cfg(sf_fp_dp)]
 const _: () = assert!(

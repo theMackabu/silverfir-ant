@@ -30,6 +30,19 @@ so later optimization has less work and lower risk".
 | Machine IR optimize | Recover native patterns from the fixed-shape lowering | Addressing-mode fusion, copy propagation, load/store forwarding, branch fusion |
 | Machine IR -> Native Code | Select ISA forms late | Immediate forms, indexed addressing, shifted operands, compact edge moves, small tails |
 
+### Compiling a whole module
+
+Callers compile against their callees' frame sizes and ABIs, so
+`ensure_module_compiled()` visits every local function twice: once to decode it
+and plan its frame, and once to compile it. Code is linked in function order.
+
+On 64-bit targets without a compiler RAM budget, a bounded amount of decoded
+Semantic IR is kept between the two visits; the rest is decoded again. On 64-bit
+hosts, `build/parallel.rs` spreads both visits over several threads when the
+module is large enough to gain from it, which does not affect the generated
+code. A function whose estimated compile memory exceeds the budget takes the
+streaming template path (`template.rs`) instead of the stages below.
+
 ## Why This Design Works
 
 The pipeline deliberately separates values into three classes:
@@ -43,12 +56,26 @@ That split is what removes the need for a heavyweight global allocator. The
 backend only has to manage a bounded transient window; everything else already
 has a home.
 
+## A Rule For Every Pass
+
+A pass that decides something per kind of op must give the safe answer for a
+kind it does not know: a list of the ops that are harmless may be too short, a
+list of the ops that do harm may not. Best is a match without a default arm, so
+that a new op does not compile until someone has decided; `written_memory` in
+`machine/peephole/helpers.rs`, which says what memory an op may write, is the
+example to follow.
+
 ## 1. Wasm Bytecode -> Semantic IR
 
 Main code:
 
 - `sf-nano-core/src/vm/jit/build.rs` (`decode_function_semantic`)
 - `sf-nano-core/src/vm/jit/wasm/decode.rs`
+- `sf-nano-core/src/vm/jit/wasm/context.rs` — `DecodeFacts`, the module facts
+  decoding reads, as plain data that any thread can share
+- `sf-nano-core/src/vm/jit/wasm/throw_wrapper.rs` — finds callees that do
+  nothing but throw, so a call to one decodes as the throw itself
+- `sf-nano-core/src/vm/jit/wasm/inline.rs` — expands small local callees
 - `sf-nano-core/src/vm/jit/wasm/sir/semantic_ir.rs`
 - `sf-nano-core/src/vm/jit/wasm/sir/primitive_op.rs`
 
@@ -77,9 +104,10 @@ Why it lives here:
 Main code (pipeline entry is `prepare_function` in `middle/mod.rs`):
 
 - `sf-nano-core/src/vm/jit/middle/mod.rs` — drives the stage
+- `sf-nano-core/src/vm/jit/middle/order_fp_operands.rs` — evaluation order of
+  commutative FP operands
 - `sf-nano-core/src/vm/jit/middle/frame.rs` — canonical frame-slot layout
 - `sf-nano-core/src/vm/jit/middle/cfg.rs` — explicit semantic CFG + reachability
-- `sf-nano-core/src/vm/jit/middle/slot_ssa.rs` — slot-only SSA skeleton
 - `sf-nano-core/src/vm/jit/middle/joint_plan/` — joint transient/cache planner
   (entry-region analysis, local-access decisions, init-local facts,
   region solver, and the exact-simulation walker in `exact.rs` that produces
@@ -88,39 +116,40 @@ Main code (pipeline entry is `prepare_function` in `middle/mod.rs`):
 - `sf-nano-core/src/vm/jit/middle/rewrite/` — final SSA-IR materialization
   (function body + edge repair), seeded from the plan's exact rows
 - `sf-nano-core/src/vm/jit/middle/cleanup.rs` — structural CFG cleanups
-  (cache-run canonicalization, jump threading, single-predecessor merge,
-  unreachable-block removal)
+  (jump threading, single-predecessor merge, unreachable-block removal,
+  cache-run canonicalization)
 - `sf-nano-core/src/vm/jit/middle/optimize.rs` — constant folding and
   constant-operand absorption
 - `sf-nano-core/src/vm/jit/middle/sink_plan.rs` — cached-local sink planning
-- `sf-nano-core/src/vm/jit/middle/final_signals.rs` — derives the two
-  machine-facing cache signals (per-entry `Ensure`/`Reserve` requirement rows
-  + whole-function preferred-preserved flags) over the FINAL SSA, after
-  cleanup's block merges, using `ModuleFacts` (callee locality + table
-  dispatch modes) to classify local-JIT-call crosses
+- `sf-nano-core/src/vm/jit/middle/final_signals.rs` — derives the
+  per-entry `Ensure`/`Reserve` requirement rows over the FINAL SSA, after
+  cleanup's block merges
 - `sf-nano-core/src/vm/jit/middle/ssa_ir/ir.rs` — SSA-IR definitions
 
 Pipeline order in `prepare_function`:
 
 ```text
 validate semantic
+order_fp_operands::order_fp_operands
 plan_frame_layout
 cfg::build_semantic_cfg
-slot_ssa::lower_slot_only_ssa
 JointPlanner::build  (joint_plan/*: region solver + exact walker -> plan-authoritative cache rows)
 rewrite::rewrite_function  (seeds each block from the plan's exact entry row)
 cleanup::cleanup_program
 optimize::optimize_program
 sink_plan::plan_sinks
-final_signals: derive block_entry_cache_requirements + preferred_preserved over the FINAL SSA
+final_signals::derive_entry_cache_requirements  (over the FINAL SSA)
+publish the plan's preferred_preserved
 validate prepared SSA
 ```
 
-The two machine-facing cache signals are derived last, over the final SSA, so
-they see cleanup's block merges — a pre-cleanup per-block classification would
-go stale when a merge folds a successor's first-touch into its predecessor. The
-machine reads these rows (see stage 3); the exact walker's own requirement
-classification stays internal to the plan's edge-repair derivation.
+The entry requirement rows are derived last, over the final SSA, so they see
+cleanup's block merges — a pre-cleanup per-block classification would go stale
+when a merge folds a successor's first-touch into its predecessor. The other
+machine-facing cache signal, `preferred_preserved`, is the residency solver's
+own nomination and is published from the plan unchanged. The machine reads both
+(see stage 3); the exact walker's own requirement classification stays internal
+to the plan's edge-repair derivation.
 
 This stage is where the engine makes most of its important optimization
 decisions. It does not try to produce final code yet. It produces an IR whose
@@ -147,6 +176,26 @@ operand slots: fp[L+S..]
 
 This seems mundane, but it is the foundation that lets the backend avoid full
 graph-coloring RA.
+
+### Optimization: FP operand ordering
+
+`order_fp_operands()` looks at each FP `add` and `mul` and evaluates the operand
+that needs more registers first.
+
+Simple example:
+
+```text
+a + (b * c)   pushes a, then computes b * c with a still live
+(b * c) + a   computes b * c first, then needs one lane while a is read
+```
+
+Only operands free of writes trade places, and never two that may trap.
+
+Why it belongs here:
+
+- the joint planner reserves lanes for a block's worst moment, so one deep
+  expression would otherwise keep locals out of registers for the whole block
+- operand order is still just the order of contiguous Semantic IR ops
 
 ### Optimization: local-cache selection
 
@@ -320,9 +369,11 @@ What it optimizes:
 
 ### Optimization: selective slot publication at control-flow boundaries
 
-`maybe_publish_live_window_for_targets()` and
-`publish_taken_branch_payload_at()` only spill the portion of the live window
-that the successor actually requires in canonical slots.
+`maybe_publish_live_window_for_targets()` only spills the portion of the live
+window that the successor actually requires in canonical slots.
+`publish_payload_prefix()` does the same for the values a taken branch carries:
+the lowest ones go to the slots its target reads, the rest arrive as block
+parameters.
 
 Simple example:
 
@@ -360,14 +411,17 @@ Why that matters:
 
 ### Optimization: CFG simplification after SSA construction
 
-`cleanup::cleanup_program` iterates a handful of cheap CFG cleanups until
-fixed point:
+`cleanup::cleanup_program` iterates three cheap CFG cleanups until fixed point:
 
-1. canonicalize cache-only instruction runs (`simplify_cache_only_runs`)
-2. jump threading through trivial empty goto blocks
-   (`thread_one_empty_goto_block`)
-3. single-predecessor block merging (`merge_one_goto_successor`)
-4. unreachable-block removal (`remove_unreachable_blocks`)
+1. jump threading through trivial empty goto blocks
+   (`thread_empty_goto_blocks`)
+2. single-predecessor block merging (`merge_goto_successors`)
+3. unreachable-block removal (`remove_unreachable_blocks`)
+
+Two more run once on the final block structure: block parameters that every edge
+fills from the same cached local become reads of that local
+(`fold_block_params_sourced_from_cached_cells`), and cache-only instruction runs
+are canonicalized (`simplify_cache_only_runs`).
 
 Simple example:
 
@@ -437,7 +491,7 @@ Why it belongs here:
 
 `sink_plan::plan_sinks` finds `CellSetCache` operations whose producer can
 write directly into the local's cached home register, and annotates the SSA
-program's `value_sink_local` table accordingly.
+program's `value_sink_cell` table accordingly.
 
 Simple example:
 
@@ -471,7 +525,9 @@ Main code:
 - `sf-nano-core/src/vm/jit/machine/lower_context.rs`
 - `sf-nano-core/src/vm/jit/machine/lower_regalloc.rs`
 - `sf-nano-core/src/vm/jit/machine/lower_cache_layout.rs`
-- `sf-nano-core/src/vm/jit/machine/lower_cached.rs`
+- `sf-nano-core/src/vm/jit/machine/lower_cached_cells.rs`
+- `sf-nano-core/src/vm/jit/machine/lower_cache_dirty.rs`
+- `sf-nano-core/src/vm/jit/machine/lower_cells.rs`
 - `sf-nano-core/src/vm/jit/machine/lower_inst.rs`
 - `sf-nano-core/src/vm/jit/machine/lower_leaf_arith.rs`
 - `sf-nano-core/src/vm/jit/machine/lower_leaf_special.rs`
@@ -534,8 +590,7 @@ Why that matters:
 The machine owns the physical lane layout: `lower_cache_layout::
 compute_block_entry_cache_params` assigns each cached local a register,
 biasing call-crossing preferred locals into preserved lanes. It reads two rows
-the middle publishes on the `SsaProgram` (both derived over the final SSA in
-`final_signals`, see stage 2):
+the middle publishes on the `SsaProgram` (see stage 2):
 
 - `block_entry_cache_requirements` — per entry slot, `Ensure` (materialize the
   value on entry) vs `Reserve` (the block writes it first, so no incoming value
@@ -674,6 +729,9 @@ simple rule:
   block's entry-cache requirement (reloads the continuation does not need are
   never emitted)
 
+`compute_block_entry_cache_dirty` solves across blocks which cached locals may be
+newer than their frame slot, so a boundary publishes only those.
+
 The pipeline turns calls from "hard global allocation problem" into "make the
 boundary state explicit: frame-publish what must be frame-visible, carry only
 MIR-declared preserved-register survivors, reload what is still needed".
@@ -747,21 +805,58 @@ Main code:
 - `sf-nano-core/src/vm/jit/machine/peephole/mod.rs`
 - `sf-nano-core/src/vm/jit/machine/peephole/*.rs`
 
-This stage is intentionally small. It wins because MachineIR is already shaped
-to expose profitable local patterns.
+Each pass is intentionally small. This stage wins because MachineIR is already
+shaped to expose profitable local patterns.
 
-Pass order today (block-local unless noted):
+`optimize_block()` runs the block-local passes on each block, skipping those that
+cannot apply:
 
 1. constant deduplication (`deduplicate_constants`)
 2. store-to-load forwarding (`forward_stored_values`)
-3. load-to-load reuse (`reuse_loaded_values`)
-4. indexed memory fusion (`fuse_indexed_memory`)
-5. copy propagation (`copy_propagate`)
-6. instruction-selection fusion (`fuse_isel`)
+3. load-to-load reuse (`reuse_loaded_values`), before and after indexed memory
+   fusion (`fuse_indexed_memory`)
+4. copy propagation (`copy_propagate`), then store-to-load forwarding again for
+   the addresses and values it made equal
+5. instruction-selection fusion (`fuse_isel`)
+6. removal of constant bits and masks no reader demands
+   (`simplify_demanded_bits`)
 7. signed 32x32→64 multiply recovery on 32-bit GP targets
    (`fuse_smull_sign_ext`)
-8. compare-and-branch fusion (`fuse_compare_branch`, runs across whole
-   program because it needs successor-block liveness)
+
+`optimize()` then runs the whole-program passes:
+
+1. the same multiply recovery across CFG edges
+   (`fuse_smull_sign_ext_across_edges`)
+2. invariant address bases computed once at loop entry
+   (`hoist_loop_address_bases`)
+3. carrying an unchanged frame value through a loop to its exits
+   (`reuse_loop_frame_values`)
+4. reuse of runtime-context loads across a self loop
+   (`reuse_loop_context_loads`)
+5. keeping an updated global in a register across a self loop
+   (`promote_self_loop_globals`)
+6. removal of block parameters nothing consumes (`eliminate_dead_params`)
+7. keeping a repeatedly read frame word in a free GP lane of a loop
+   (`cache_loop_frame_words`)
+8. compare-and-branch fusion (`fuse_compare_branch`)
+9. folding constant index adds of bounded induction variables into displacements
+   (`fold_induction_offsets`)
+10. keeping a loop's FP constants in free lanes (`hoist_loop_fp_constants`)
+11. recognition of byte-copy loops as bulk memory operations
+    (`recognize_memmove`)
+12. store-to-load forwarding across a single-predecessor edge
+    (`forward_edge_stored_values`)
+13. dropping index zero-extensions already done by the defining instruction, or
+    by a narrower reload on x86_64 (`relax_index_extends`)
+14. loop rotation (`rotate_loops`)
+15. jump-table index bounds taken from the guarding branch
+    (`bound_jump_table_index`)
+
+The order matters; the comments in `optimize()` give the reasons.
+
+Last of all, `optimize_function()` removes the frame stores that no path reads
+(`eliminate_unread_frame_stores`). Forwarding leaves such stores behind when it
+hands a stored local to its loads through a register.
 
 ### Optimization: constant deduplication
 
@@ -849,11 +944,9 @@ Why it works so well:
 
 ### Optimization: copy propagation
 
-This pass removes transient-to-transient copies and rewrites later uses to the
-original register.
-
-It also folds single-use `move r <- Imm64(C)` into consumer operands as inline
-immediates when legal.
+This pass removes copies of transients and of cached locals into transients, and
+rewrites later uses to the original register. A copy stays when its source
+changes before the copy's last use.
 
 ### Optimization: instruction-selection fusion
 
@@ -862,6 +955,7 @@ immediates when legal.
 1. `ShrU + And(mask)` -> `BitfieldExtractU`
 2. `shift + binop` -> `IntBinaryShifted`
 3. `And(mask) + compare-with-zero` -> `TestBits`
+4. `i32 add #a + i32 add #b` -> one `i32 add #(a + b)`
 
 Simple example:
 
@@ -893,6 +987,28 @@ so 32-bit GP backends can emit one signed-long-multiply instruction
 This only fires on targets that carry the `Int64PairBinary` form — 64-bit
 GP targets skip it entirely.
 
+### Optimization: loop FP constants
+
+`hoist_loop_fp_constants()` finds the constant operands of FP arithmetic in a
+loop, materializes each once at loop entry, and carries it around the loop as a
+block parameter.
+
+Pattern:
+
+```text
+b1: f64.mul r12 <- r12, #3.0 ; jump b1 or exit
+```
+
+becomes:
+
+```text
+b0: r13 <- #3.0 ; jump b1 [r13]
+b1(r13): f64.mul r12 <- r12, r13 ; jump b1 [r13] or exit
+```
+
+It uses only volatile FP lanes that are free throughout the loop, so it adds no
+register save. A loop containing a call is left alone.
+
 ### Optimization: compare-and-branch fusion
 
 `fuse_compare_branch()` removes materialized boolean values when a compare feeds
@@ -911,10 +1027,10 @@ becomes:
 branch if (a < b)
 ```
 
-This is run last because it needs successor-block liveness checks. In shared
-MachineIR this fusion is intentionally limited to integer/test-bit conditions;
-float compares are not fused here because x86_64 needs extra NaN-handling
-steps that do not fit a single generic branch condition.
+This runs on the whole program because it needs successor-block liveness checks.
+In shared MachineIR this fusion is intentionally limited to integer/test-bit
+conditions; float compares are not fused here because x86_64 needs extra
+NaN-handling steps that do not fit a single generic branch condition.
 
 ## 5. Machine IR -> Native Code
 
@@ -1173,6 +1289,8 @@ Backends recognize target-specific immediate forms, among others:
 - logical immediates
 - shift immediates
 - multiply by powers of two as shift
+- on x86_64, division and remainder by a constant as a shift or a widening
+  multiply (`arch/x86_64/div_const.rs`)
 - compare-immediate forms
 
 Simple example:
@@ -1195,8 +1313,9 @@ The fused MachineIR ops created earlier now pay off:
 - `IndexedLoad` / `IndexedStore` -> native indexed addressing modes
 - `BitfieldExtractU` -> `UBFX` on ARM64/ARM32, or shift/mask sequences where
   the ISA lacks a dedicated bitfield extract
-- `IntBinaryShifted` -> barrel-shifter forms on ARM64/ARM32, or decomposed
-  shift+ALU forms elsewhere
+- `IntBinaryShifted` -> barrel-shifter forms on ARM64/ARM32, one `LEA` on
+  x86_64 for an add with a left shift of up to 3, or decomposed shift+ALU forms
+  elsewhere
 - `TestBits` -> `TEST`/`TST`
 - branch conditions reuse compare/test flags directly
 
@@ -1221,6 +1340,13 @@ Why it belongs here:
 
 - this is a pure encoding-level win
 - it depends on exact ISA store-pair constraints
+
+### Optimization: block layout
+
+`lay_out_blocks()` in `arch/common/core.rs` orders blocks so that likely
+successors fall through. A call is followed by its continuation, and a branch by
+its else successor, or by the then successor when only that one closes a loop. A
+jump or branch successor follows only if its edge needs no register moves.
 
 ### Optimization: edge stubs use parallel-move resolution
 

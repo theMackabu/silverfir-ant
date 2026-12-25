@@ -78,6 +78,10 @@ pub(crate) struct MachineAddr {
 pub(crate) enum MachineIndexExtend {
     /// No extension — index is a full-width register.
     None,
+    /// No extension either, but the index is an i32 that `relax_index_extends`
+    /// proved to have a zero upper half. Debug builds prove it again on the
+    /// final MachineIR.
+    ProvenClean,
     /// Zero-extend the index from 32-bit to 64-bit.
     /// ARM64: UXTW addressing. x86_64: use the 32-bit sub-register.
     ZeroExtend32,

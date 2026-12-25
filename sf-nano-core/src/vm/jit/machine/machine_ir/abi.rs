@@ -25,19 +25,35 @@ pub(crate) enum MachineParamLoc {
     },
     GpArg {
         param_index: u16,
+        slot: FrameSlot,
         lane: u8,
         ty: MachineStorageType,
     },
     GpArgPair {
         param_index: u16,
+        slot: FrameSlot,
         lo_lane: u8,
         hi_lane: u8,
     },
     FpArg {
         param_index: u16,
+        slot: FrameSlot,
         lane: u8,
         ty: MachineStorageType,
     },
+}
+
+impl MachineParamLoc {
+    /// The parameter's home in the frame of its function, also when it arrives
+    /// in a register.
+    pub(crate) fn slot(self) -> FrameSlot {
+        match self {
+            Self::Frame { slot, .. }
+            | Self::GpArg { slot, .. }
+            | Self::GpArgPair { slot, .. }
+            | Self::FpArg { slot, .. } => slot,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

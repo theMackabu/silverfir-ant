@@ -87,5 +87,7 @@ unsafe extern "system" fn veh(info: *mut ExceptionPointers) -> i32 {
 pub(in crate::vm::jit::runtime) unsafe fn install_platform_handler() {
     // First = 1 inserts the handler at the head of the VEH chain so we get
     // first crack at access violations before any user-installed handler.
-    let _ = unsafe { AddVectoredExceptionHandler(1, veh) };
+    // It only fails for lack of memory. Without a handler an access past the
+    // end of a memory ends the process instead of trapping.
+    unsafe { AddVectoredExceptionHandler(1, veh) };
 }

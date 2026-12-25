@@ -1,15 +1,37 @@
 //! Shared helper functions for peephole optimization passes.
 
+use core::ops::Range;
+
 use crate::collections;
 
 use crate::vm::jit::backend::BackendConfig;
 use crate::vm::jit::machine::machine_ir::{
-    is_fp_reg, is_gp_reg, MachineAddr, MachineArgSrc, MachineBranchCond, MachineCallArgs,
-    MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineEdge, MachineInst,
-    MachineInstKind, MachineIntUnaryOp, MachineMemWidth, MachineReg, MachineResultDst,
-    MachineResultSrc, MachineReturnValue, MachineStorageType, MachineTerminator, MachineValue,
-    MACHINE_CTX_REG, MACHINE_FP_REG,
+    is_fp_reg, is_gp_reg, MachineAddr, MachineArgSrc, MachineBlock, MachineBranchCond,
+    MachineCallArgs, MachineCallLaneArg, MachineCallResults, MachineCallTarget, MachineConvertOp,
+    MachineEdge, MachineInst, MachineInstKind, MachineIntUnaryOp, MachineMemWidth, MachineReg,
+    MachineResultDst, MachineResultSrc, MachineReturnValue, MachineStorageType, MachineTerminator,
+    MachineValue, MACHINE_CTX_REG, MACHINE_FP_REG,
 };
+
+// --- Instruction rewriting ---
+
+/// `Vec::retain_mut` limited to the instructions in `range`.
+pub(super) fn retain_mut_in(
+    ops: &mut collections::Vec<MachineInst>,
+    range: Range<usize>,
+    mut keep: impl FnMut(&mut MachineInst) -> bool,
+) {
+    let mut write = range.start;
+    for read in range.clone() {
+        if keep(&mut ops[read]) {
+            if write != read {
+                ops.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    ops.drain(write..range.end);
+}
 
 // --- Instruction analysis ---
 
@@ -46,6 +68,11 @@ pub(super) fn count_value_uses(kind: &MachineInstKind, reg: MachineReg) -> usize
     count
 }
 
+/// Visit every register an instruction reads.
+pub(crate) fn visit_inst_source_regs(kind: &MachineInstKind, mut f: impl FnMut(MachineReg)) {
+    visit_source_values(kind, |value| visit_value_source_reg(value, &mut f));
+}
+
 /// Visit all source (read) values in an instruction.
 pub(crate) fn visit_source_values(kind: &MachineInstKind, mut f: impl FnMut(&MachineValue)) {
     match kind {
@@ -53,10 +80,6 @@ pub(crate) fn visit_source_values(kind: &MachineInstKind, mut f: impl FnMut(&Mac
         MachineInstKind::FloatConst { .. } => {}
         #[cfg(sf_has_simd)]
         MachineInstKind::V128Const { .. } => {}
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128FromRaw { raw, .. } => f(raw),
-        #[cfg(sf_has_simd)]
-        MachineInstKind::V128ToRaw { src, .. } => f(src),
         MachineInstKind::Load { addr, .. } => {
             f(&MachineValue::Reg(addr.base));
         }
@@ -414,16 +437,70 @@ pub(super) fn value_is_reg(v: &MachineValue, reg: MachineReg) -> bool {
     matches!(v, MachineValue::Reg(r) if *r == reg)
 }
 
+/// Whether `kind` is known to leave alone every register it does not name and
+/// every address it does not access itself. Calls and operations backed by a
+/// runtime helper are not.
+pub(super) fn touches_only_operands(kind: &MachineInstKind) -> bool {
+    matches!(
+        kind,
+        MachineInstKind::Move { .. }
+            | MachineInstKind::Load { .. }
+            | MachineInstKind::Store { .. }
+            | MachineInstKind::IndexedLoad { .. }
+            | MachineInstKind::IndexedStore { .. }
+            | MachineInstKind::IntUnary { .. }
+            | MachineInstKind::IntBinary { .. }
+            | MachineInstKind::IntCompare { .. }
+            | MachineInstKind::IntBinaryShifted { .. }
+            | MachineInstKind::BitfieldExtractU { .. }
+            | MachineInstKind::TestBits { .. }
+            | MachineInstKind::Select { .. }
+            | MachineInstKind::TrapIf { .. }
+            | MachineInstKind::Convert {
+                op: MachineConvertOp::I64ExtendI32U
+                    | MachineConvertOp::I64ExtendI32S
+                    | MachineConvertOp::I32WrapI64,
+                ..
+            }
+    )
+}
+
+// --- Register masks ---
+
+/// The bit of `reg` in a register mask, or zero for a register past the 64th.
+pub(super) fn reg_bit(reg: MachineReg) -> u64 {
+    1u64.checked_shl(u32::from(reg.0)).unwrap_or(0)
+}
+
+/// Every register below 64 that `block` mentions, parameters included.
+pub(super) fn block_register_mask(block: &MachineBlock) -> u64 {
+    let mut mask = 0;
+    let mut note = |reg| mask |= reg_bit(reg);
+    for param in &block.params {
+        note(param.reg);
+    }
+    for inst in &block.ops {
+        inst.kind.for_each_defined_reg(&mut note);
+        visit_inst_source_regs(&inst.kind, &mut note);
+    }
+    visit_terminator_source_regs(&block.terminator, &mut note);
+    mask
+}
+
 // --- Liveness queries ---
 
-/// Check if `reg` is used by any instruction in `ops` or the terminator before
-/// being redefined.
+/// How many instructions [`reg_live_after`] looks at. Without a limit, a block
+/// of n instructions that each ask takes n * n steps.
+const LIVE_SEARCH_LIMIT: usize = 1024;
+
+/// Whether `reg` may be used by an instruction in `ops` or the terminator
+/// before being redefined. The answer is yes if the search ends undecided.
 pub(crate) fn reg_live_after(
     ops: &[MachineInst],
     term: &MachineTerminator,
     reg: MachineReg,
 ) -> bool {
-    for inst in ops {
+    for inst in ops.iter().take(LIVE_SEARCH_LIMIT) {
         if inst_uses_value(&inst.kind, reg) {
             return true;
         }
@@ -431,7 +508,7 @@ pub(crate) fn reg_live_after(
             return false;
         }
     }
-    terminator_uses_reg(term, reg)
+    ops.len() > LIVE_SEARCH_LIMIT || terminator_uses_reg(term, reg)
 }
 
 /// Check if a terminator reads from `reg`.
@@ -443,21 +520,14 @@ pub(crate) fn terminator_uses_reg(term: &MachineTerminator, reg: MachineReg) -> 
     found
 }
 
-/// Check whether a terminator reads `reg` independently of its CFG edge
-/// arguments.
+/// Visit every register a terminator reads outside its CFG edge arguments.
 ///
 /// Edge arguments carry values to successor parameters; they are dependencies
 /// rather than direct uses for dead-parameter propagation.
-pub(crate) fn terminator_non_edge_uses_reg(term: &MachineTerminator, reg: MachineReg) -> bool {
-    let mut found = false;
-    visit_terminator_non_edge_source_regs(term, |source| {
-        found |= source == reg;
-    });
-    found
-}
-
-/// Visit every register a terminator reads outside its CFG edge arguments.
-fn visit_terminator_non_edge_source_regs(term: &MachineTerminator, mut f: impl FnMut(MachineReg)) {
+pub(super) fn visit_terminator_non_edge_source_regs(
+    term: &MachineTerminator,
+    mut f: impl FnMut(MachineReg),
+) {
     match term {
         MachineTerminator::Jump(_) => {}
         MachineTerminator::Branch { cond, .. } => {
@@ -584,7 +654,7 @@ fn visit_result_source_reg(src: &MachineResultSrc, f: &mut impl FnMut(MachineReg
     }
 }
 
-pub(super) fn call_results_define_reg(results: &MachineCallResults, reg: MachineReg) -> bool {
+pub(crate) fn call_results_define_reg(results: &MachineCallResults, reg: MachineReg) -> bool {
     match results {
         MachineCallResults::None | MachineCallResults::FrameFallback { .. } => false,
         MachineCallResults::ScalarGp { dst, .. } | MachineCallResults::ScalarFp { dst, .. } => {
@@ -650,7 +720,7 @@ pub(super) fn addrs_overlap(
     lhs_addr: MachineAddr,
     lhs_width: MachineMemWidth,
     rhs_addr: MachineAddr,
-    rhs_width: MachineMemWidth,
+    rhs_bytes: u32,
 ) -> bool {
     if lhs_addr.base != rhs_addr.base {
         return false;
@@ -659,7 +729,7 @@ pub(super) fn addrs_overlap(
     let lhs_start = i64::from(lhs_addr.offset);
     let lhs_end = lhs_start + i64::from(lhs_width.bytes());
     let rhs_start = i64::from(rhs_addr.offset);
-    let rhs_end = rhs_start + i64::from(rhs_width.bytes());
+    let rhs_end = rhs_start + i64::from(rhs_bytes);
 
     lhs_start < rhs_end && rhs_start < lhs_end
 }
@@ -668,6 +738,140 @@ pub(super) fn addrs_overlap(
 /// (linear memory, table) can never write: the frame and the runtime context.
 fn is_runtime_owned_base(base: MachineReg) -> bool {
     base == MACHINE_FP_REG || base == MACHINE_CTX_REG
+}
+
+/// Memory an instruction may write, apart from the registers it defines.
+#[derive(Clone, Copy)]
+pub(super) enum WrittenMemory {
+    Nothing,
+    Range {
+        addr: MachineAddr,
+        bytes: u32,
+    },
+    /// Some address outside the frame and the runtime context.
+    Guest,
+    Anything,
+}
+
+impl WrittenMemory {
+    /// Whether the write may change the value at `addr`.
+    pub(super) fn may_change(self, addr: MachineAddr, width: MachineMemWidth) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Range {
+                addr: written,
+                bytes,
+            } => write_may_alias(addr, width, written, bytes),
+            Self::Guest => unknown_store_may_alias(addr.base),
+            Self::Anything => true,
+        }
+    }
+}
+
+/// What `kind` may write. There is no default arm: a new instruction has to be
+/// put in one of these groups before a pass keeps a value across it.
+pub(super) fn written_memory(kind: &MachineInstKind) -> WrittenMemory {
+    match kind {
+        MachineInstKind::Move { .. }
+        | MachineInstKind::FloatConst { .. }
+        | MachineInstKind::Load { .. }
+        | MachineInstKind::IndexedLoad { .. }
+        | MachineInstKind::IntUnary { .. }
+        | MachineInstKind::IntBinary { .. }
+        | MachineInstKind::Int64PairBinary { .. }
+        | MachineInstKind::Int64PairDivRem { .. }
+        | MachineInstKind::Int64PairUnary { .. }
+        | MachineInstKind::Int64PairShift { .. }
+        | MachineInstKind::Int64MulFromSignExt32 { .. }
+        | MachineInstKind::IntCompare { .. }
+        | MachineInstKind::BitfieldExtractU { .. }
+        | MachineInstKind::IntBinaryShifted { .. }
+        | MachineInstKind::TestBits { .. }
+        | MachineInstKind::Int64PairCompare { .. }
+        | MachineInstKind::ConvertI64PairToFloat { .. }
+        | MachineInstKind::ConvertFloatToI64Pair { .. }
+        | MachineInstKind::ReinterpretF64ToI64Pair { .. }
+        | MachineInstKind::ReinterpretI64PairToF64 { .. }
+        | MachineInstKind::FloatUnary { .. }
+        | MachineInstKind::FloatBinary { .. }
+        | MachineInstKind::FloatCompare { .. }
+        | MachineInstKind::Convert { .. }
+        | MachineInstKind::Select { .. }
+        | MachineInstKind::TrapIf { .. } => WrittenMemory::Nothing,
+        #[cfg(sf_has_simd)]
+        MachineInstKind::V128Const { .. }
+        | MachineInstKind::SimdUnary { .. }
+        | MachineInstKind::SimdBinary { .. }
+        | MachineInstKind::SimdTernary { .. }
+        | MachineInstKind::SimdShift { .. }
+        | MachineInstKind::SimdExtractLane { .. }
+        | MachineInstKind::SimdReplaceLane { .. }
+        | MachineInstKind::SimdShuffle { .. }
+        | MachineInstKind::SimdLoad { .. }
+        | MachineInstKind::SimdLoadLane { .. } => WrittenMemory::Nothing,
+        MachineInstKind::Store { addr, width, .. } => WrittenMemory::Range {
+            addr: *addr,
+            bytes: width.bytes(),
+        },
+        // A lane store writes less; its opcode would say how much.
+        #[cfg(sf_has_simd)]
+        MachineInstKind::SimdStore { addr, .. } | MachineInstKind::SimdStoreLane { addr, .. } => {
+            WrittenMemory::Range {
+                addr: *addr,
+                bytes: 16,
+            }
+        }
+        MachineInstKind::IndexedStore { .. }
+        | MachineInstKind::MemoryFill { .. }
+        | MachineInstKind::MemoryCopy { .. }
+        | MachineInstKind::MemoryInit { .. }
+        | MachineInstKind::TableFill { .. }
+        | MachineInstKind::TableCopy { .. }
+        | MachineInstKind::TableInit { .. } => WrittenMemory::Guest,
+        // Growing also moves a memory or table and rewrites the views of it
+        // that the runtime context holds.
+        MachineInstKind::CallRuntime(_)
+        | MachineInstKind::EhThrow { .. }
+        | MachineInstKind::EhThrowRef { .. }
+        | MachineInstKind::EhAllocExnRef { .. }
+        | MachineInstKind::MemoryGrow { .. }
+        | MachineInstKind::DataDrop { .. }
+        | MachineInstKind::TableGrow { .. }
+        | MachineInstKind::ElemDrop { .. }
+        | MachineInstKind::RefFunc { .. }
+        | MachineInstKind::RefAbsolutize { .. }
+        | MachineInstKind::RefAsNonNull { .. }
+        | MachineInstKind::RefEq { .. }
+        | MachineInstKind::RefI31 { .. }
+        | MachineInstKind::I31GetS { .. }
+        | MachineInstKind::I31GetU { .. }
+        | MachineInstKind::AnyConvertExtern { .. }
+        | MachineInstKind::ExternConvertAny { .. }
+        | MachineInstKind::RefTest { .. }
+        | MachineInstKind::RefCast { .. }
+        | MachineInstKind::StructNew { .. }
+        | MachineInstKind::StructNewDefault { .. }
+        | MachineInstKind::StructGet { .. }
+        | MachineInstKind::StructSet { .. }
+        | MachineInstKind::ArrayNew { .. }
+        | MachineInstKind::ArrayNewDefault { .. }
+        | MachineInstKind::ArrayNewFixed { .. }
+        | MachineInstKind::ArrayNewData { .. }
+        | MachineInstKind::ArrayNewElem { .. }
+        | MachineInstKind::ArrayGet { .. }
+        | MachineInstKind::ArraySet { .. }
+        | MachineInstKind::ArrayFill { .. }
+        | MachineInstKind::ArrayCopy { .. }
+        | MachineInstKind::ArrayInitData { .. }
+        | MachineInstKind::ArrayInitElem { .. }
+        | MachineInstKind::ArrayLen { .. } => WrittenMemory::Anything,
+    }
+}
+
+/// Whether nothing kept from before `kind` can be relied on after it, as for a
+/// runtime call.
+pub(super) fn may_write_anything(kind: &MachineInstKind) -> bool {
+    matches!(written_memory(kind), WrittenMemory::Anything)
 }
 
 /// Conservative may-alias between a tracked entry and a plain `Store`.
@@ -682,8 +886,17 @@ pub(super) fn store_may_alias(
     store_addr: MachineAddr,
     store_width: MachineMemWidth,
 ) -> bool {
+    write_may_alias(entry_addr, entry_width, store_addr, store_width.bytes())
+}
+
+fn write_may_alias(
+    entry_addr: MachineAddr,
+    entry_width: MachineMemWidth,
+    store_addr: MachineAddr,
+    store_bytes: u32,
+) -> bool {
     if entry_addr.base == store_addr.base {
-        return addrs_overlap(entry_addr, entry_width, store_addr, store_width);
+        return addrs_overlap(entry_addr, entry_width, store_addr, store_bytes);
     }
     !is_runtime_owned_base(entry_addr.base) && !is_runtime_owned_base(store_addr.base)
 }
@@ -743,6 +956,7 @@ mod tests {
                 target: MachineBlockId(1),
                 args: collections::vec![MachineValue::Reg(result), MachineValue::Reg(survivor)],
             },
+            on_throw: None,
         };
 
         let mut sources = collections::Vec::new();

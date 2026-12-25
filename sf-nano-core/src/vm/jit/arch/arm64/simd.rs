@@ -7,16 +7,11 @@ use super::{
 use crate::{
     error::WasmError,
     opcodes::OpcodeFD,
-    vm::{
-        jit::machine::machine_ir::{
-            MachineAddr, MachineFloatWidth, MachineInst, MachineInstKind, MachineReg,
-            MachineStorageType, MachineValue, MACHINE_CTX_REG,
-        },
-        jit::runtime::preserved::{io as preserved_io, op as preserved_op, preserved_entry},
+    vm::jit::machine::machine_ir::{
+        MachineAddr, MachineFloatWidth, MachineInst, MachineInstKind, MachineReg,
+        MachineStorageType, MachineValue,
     },
 };
-
-const V128_PREFIX_BYTES: u32 = 16;
 
 fn unsupported_simd_opcode(kind: &str, opcode: u32) -> WasmError {
     debug_assert!(
@@ -70,6 +65,14 @@ fn encode_q_imm(addr: MachineAddr) -> Option<u32> {
     Some(offset / 16)
 }
 
+/// The signed byte offset of the unscaled forms. Frame slots are aligned to 8
+/// bytes, and the scaled form of a vector takes multiples of 16.
+fn encode_unscaled_imm(offset: i32) -> Option<u32> {
+    (-256..256)
+        .contains(&offset)
+        .then_some(offset as u32 & 0x1ff)
+}
+
 fn encode_scaled_imm(offset: i32, unit_bytes: u32) -> Option<u32> {
     if offset < 0 {
         return None;
@@ -95,8 +98,6 @@ impl<'a> Arm64Backend<'a> {
                 ..
             } => self.lower_move_v128(*dst, *src),
             MachineInstKind::V128Const { dst, bytes } => self.lower_v128_const_native(*dst, *bytes),
-            MachineInstKind::V128FromRaw { dst, raw, .. } => self.lower_v128_from_raw(*dst, *raw),
-            MachineInstKind::V128ToRaw { dst, src } => self.lower_v128_to_raw(*dst, *src),
             MachineInstKind::SimdUnary {
                 opcode,
                 dst_ty,
@@ -144,9 +145,9 @@ impl<'a> Arm64Backend<'a> {
                 c,
                 ..
             } => self.lower_simd_ternary_native(*opcode, *dst, *a, *b, *c),
-            MachineInstKind::SimdLoad { opcode, dst, addr } => {
-                self.lower_simd_load_native(*opcode, *dst, *addr)
-            }
+            MachineInstKind::SimdLoad {
+                opcode, dst, addr, ..
+            } => self.lower_simd_load_native(*opcode, *dst, *addr),
             MachineInstKind::SimdLoadLane {
                 opcode,
                 lane,
@@ -260,92 +261,6 @@ impl<'a> Arm64Backend<'a> {
         self.emit_adjust_stack_up(16);
         self.gp_scratch.free_index(gp1_idx);
         self.gp_scratch.free_index(gp0_idx);
-    }
-
-    fn emit_preserved_call_for_v128_from_raw(
-        &mut self,
-        dst_fp: Arm64FpReg,
-    ) -> Result<(), WasmError> {
-        let call_scratch_idx = self.gp_scratch.alloc();
-        let call_scratch = self.gp_scratch.reg(call_scratch_idx);
-
-        // This is a storage-ABI bridge, not SIMD arithmetic lowering: live
-        // v128 values stay in FP regs, while frame/global slots still carry a
-        // 64-bit raw handle into the shared SIMD registry.
-        self.core.text.emit_u32(enc::mov_reg_64(
-            abi::C_ARG0,
-            abi::map_fixed_reg(MACHINE_CTX_REG),
-        ));
-        super::inst::materialize_u64_into(
-            &mut self.core.text,
-            abi::C_ARG1,
-            preserved_op::V128_FROM_RAW as u64,
-        );
-        self.core.text.emit_u32(enc::add_imm_64(
-            abi::C_ARG2,
-            abi::stack_reg(),
-            V128_PREFIX_BYTES,
-        ));
-        super::inst::materialize_addr_into(
-            &mut self.core.text,
-            call_scratch,
-            preserved_entry as *const () as usize as u64,
-        );
-        self.emit_body_returning_blr(call_scratch)?;
-
-        let error_path = self.core.new_label();
-        self.lower_cbnz(abi::C_RET0, error_path);
-        self.emit_restore_preserved_fp(V128_PREFIX_BYTES);
-        self.emit_restore_preserved_gp(V128_PREFIX_BYTES);
-        self.core
-            .text
-            .emit_u32(enc::ldr_q(dst_fp, abi::stack_reg(), 0));
-        self.emit_adjust_stack_up(abi::PRESERVED_HELPER_FRAME_SIZE + V128_PREFIX_BYTES);
-        let done = self.core.new_label();
-        self.lower_b(done);
-
-        self.core.bind_label(error_path);
-        self.emit_adjust_stack_up(abi::PRESERVED_HELPER_FRAME_SIZE + V128_PREFIX_BYTES);
-        let body_local_error_label = self.core.body_local_error_label;
-        self.lower_b(body_local_error_label);
-
-        self.core.bind_label(done);
-        self.gp_scratch.free_index(call_scratch_idx);
-        Ok(())
-    }
-
-    fn lower_v128_from_raw(&mut self, dst: MachineReg, raw: MachineValue) -> Result<(), WasmError> {
-        let dst_fp = self.map_fp_reg(dst)?;
-        self.emit_preserved_frame_open_with_prefix(V128_PREFIX_BYTES);
-        self.emit_io_store_value_at((V128_PREFIX_BYTES / 8) as usize, preserved_io::ARG0, raw)?;
-        self.emit_preserved_call_for_v128_from_raw(dst_fp)?;
-        Ok(())
-    }
-
-    fn lower_v128_to_raw(&mut self, dst: MachineReg, src: MachineValue) -> Result<(), WasmError> {
-        let src_fp = expect_v128_reg(
-            self,
-            src,
-            "arm64 v128->raw conversion needs a vector source",
-        )?;
-        let dst_gp = self.map_gp_reg(dst)?;
-        self.emit_preserved_frame_open_with_prefix(V128_PREFIX_BYTES);
-        self.core
-            .text
-            .emit_u32(enc::str_q(src_fp, abi::stack_reg(), 0));
-
-        let raw_idx = self.gp_scratch.alloc();
-        let raw_tmp = self.gp_scratch.reg(raw_idx);
-        self.emit_preserved_call_and_close_with_prefix(
-            preserved_op::V128_TO_RAW,
-            Some(raw_idx),
-            V128_PREFIX_BYTES,
-        )?;
-        if dst_gp != raw_tmp {
-            self.core.text.emit_u32(enc::mov_reg_64(dst_gp, raw_tmp));
-        }
-        self.gp_scratch.free_index(raw_idx);
-        Ok(())
     }
 
     fn lower_simd_unary_native(
@@ -2240,15 +2155,18 @@ impl<'a> Arm64Backend<'a> {
         let dst_fp = self.map_fp_reg(dst)?;
         match OpcodeFD::try_from(opcode)? {
             OpcodeFD::V128_LOAD => {
+                let base = self.map_gp_reg(addr.base)?;
+                let text = &mut self.core.text;
                 if let Some(imm12) = encode_q_imm(addr) {
-                    self.core
-                        .text
-                        .emit_u32(enc::ldr_q(dst_fp, self.map_gp_reg(addr.base)?, imm12));
-                    return Ok(());
+                    text.emit_u32(enc::ldr_q(dst_fp, base, imm12));
+                } else if let Some(imm9) = encode_unscaled_imm(addr.offset) {
+                    text.emit_u32(enc::ldur_q(dst_fp, base, imm9));
+                } else {
+                    let offset = self.gp_scratch.scoped_alloc();
+                    super::inst::materialize_u64_into(text, *offset, addr.offset as i64 as u64);
+                    text.emit_u32(enc::ldr_q_reg(dst_fp, base, *offset));
                 }
-                Err(WasmError::internal(
-                    "arm64 v128.load currently requires an immediate-offset address",
-                ))
+                Ok(())
             }
             OpcodeFD::V128_LOAD8X8_S | OpcodeFD::V128_LOAD8X8_U => {
                 let Some(imm12) = encode_scaled_imm(addr.offset, 8) else {
@@ -2396,15 +2314,18 @@ impl<'a> Arm64Backend<'a> {
         let src_fp = expect_v128_reg(self, src, "arm64 SIMD store needs a vector source")?;
         match OpcodeFD::try_from(opcode)? {
             OpcodeFD::V128_STORE => {
+                let base = self.map_gp_reg(addr.base)?;
+                let text = &mut self.core.text;
                 if let Some(imm12) = encode_q_imm(addr) {
-                    self.core
-                        .text
-                        .emit_u32(enc::str_q(src_fp, self.map_gp_reg(addr.base)?, imm12));
-                    return Ok(());
+                    text.emit_u32(enc::str_q(src_fp, base, imm12));
+                } else if let Some(imm9) = encode_unscaled_imm(addr.offset) {
+                    text.emit_u32(enc::stur_q(src_fp, base, imm9));
+                } else {
+                    let offset = self.gp_scratch.scoped_alloc();
+                    super::inst::materialize_u64_into(text, *offset, addr.offset as i64 as u64);
+                    text.emit_u32(enc::str_q_reg(src_fp, base, *offset));
                 }
-                Err(WasmError::internal(
-                    "arm64 v128.store currently requires an immediate-offset address",
-                ))
+                Ok(())
             }
             _ => Err(unsupported_simd_opcode("store", opcode)),
         }

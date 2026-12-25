@@ -1,6 +1,6 @@
-//! A value stored to memory and read back in the same block. The JIT may
-//! recompute it instead of loading it, if nothing in between can change either
-//! the memory or the value it recomputes from.
+//! A value stored to memory and read back in the same block. Only if nothing in
+//! between can change the memory does the load return what was stored, and only
+//! if nothing changed its inputs can it be computed again.
 
 use sf_nano_core::{Config, Engine, Instance, Value};
 

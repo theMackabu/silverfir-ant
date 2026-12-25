@@ -12,6 +12,8 @@ use crate::{
     vm::jit::{arch::common::text_emitter::TextEmitter, machine::machine_ir::MachineFloatWidth},
 };
 
+use tracked_alloc::collections::BTreeMap;
+
 use super::{enc, reg::Arm64FpReg};
 
 /// LDR (literal) encodes a signed 19-bit word offset: ±1 MiB.
@@ -22,6 +24,8 @@ pub(super) struct FpLiteralPool {
     /// Distinct 64-bit pool words in first-use order. An f32 constant
     /// occupies the low half of its own word (little-endian).
     words: collections::Vec<u64>,
+    /// Where `words` holds each word.
+    index: BTreeMap<u64, usize>,
     /// `(LDR offset, word index, width)` patched when the pool is placed.
     loads: collections::Vec<(usize, usize, MachineFloatWidth)>,
 }
@@ -43,13 +47,11 @@ impl FpLiteralPool {
             text.emit_u32(enc::movi_d_zero(dst));
             return;
         }
-        let index = match self.words.iter().position(|&existing| existing == word) {
-            Some(index) => index,
-            None => {
-                self.words.push(word);
-                self.words.len() - 1
-            }
-        };
+        let next = self.words.len();
+        let index = *self.index.entry(word).or_insert(next);
+        if index == next {
+            self.words.push(word);
+        }
         let offset = text.emit_u32(match width {
             MachineFloatWidth::F32 => enc::ldr_lit_s(dst, 0),
             MachineFloatWidth::F64 => enc::ldr_lit_d(dst, 0),
@@ -61,7 +63,6 @@ impl FpLiteralPool {
     /// patch every load. Leaves the pool empty for the next function.
     pub(super) fn flush(&mut self, text: &mut TextEmitter) -> Result<(), WasmError> {
         if self.loads.is_empty() {
-            self.words.clear();
             return Ok(());
         }
         while text.len() % 8 != 0 {
@@ -87,6 +88,7 @@ impl FpLiteralPool {
             );
         }
         self.words.clear();
+        self.index.clear();
         self.loads.clear();
         Ok(())
     }

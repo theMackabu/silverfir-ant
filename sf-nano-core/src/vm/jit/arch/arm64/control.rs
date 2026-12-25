@@ -13,8 +13,8 @@ use super::fusion::map_int_cond;
 use super::inst::{materialize_u64_into, prepare_gp};
 use super::reg::{Arm64FpReg, Arm64Reg};
 use super::{abi, enc};
-use crate::vm::jit::arch::common::helpers::is_fallthrough_edge;
 use crate::vm::jit::arch::common::helpers::trap_code;
+use crate::vm::jit::arch::common::helpers::{is_fallthrough_edge, is_identity_edge};
 use crate::vm::jit::arch::common::pipeline::emit_call_arg_lanes;
 use crate::vm::jit::arch::common::pipeline::emit_parallel_moves;
 use crate::vm::jit::arch::common::template::{
@@ -239,10 +239,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
                 ) {
                     return Ok(());
                 }
-                if !self
-                    .core
-                    .is_identity_edge(self.core.mir_blocks()?, edge.target, &edge.args)
-                {
+                if !is_identity_edge(self.core.mir_blocks()?, edge.target, &edge.args) {
                     return self.lower_inline_edge(edge, fallthrough);
                 }
                 let label = self.core.emit_edge(edge.target, &edge.args)?;
@@ -272,7 +269,16 @@ impl<'a> super::backend::Arm64Backend<'a> {
                 args,
                 results,
                 success,
-            } => self.lower_call(target, *frame_delta, args, results, success, fallthrough),
+                on_throw,
+            } => self.lower_call(
+                target,
+                *frame_delta,
+                args,
+                results,
+                success,
+                on_throw.as_deref(),
+                fallthrough,
+            ),
             MachineTerminator::TailCall { target, args } => self.lower_tail_call(target, args),
         }
     }
@@ -296,11 +302,7 @@ impl<'a> super::backend::Arm64Backend<'a> {
         // natural fallthrough. Sending a one- or two-move hot edge through the
         // function-wide tail stub adds a second taken branch and disrupts
         // I-cache locality in tight loops.
-        if else_fallthrough
-            && !self
-                .core
-                .is_identity_edge(blocks, then_edge.target, &then_edge.args)
-        {
+        if else_fallthrough && !is_identity_edge(blocks, then_edge.target, &then_edge.args) {
             let skip = self.core.new_label();
             self.lower_branch_on_false(cond, skip)?;
             self.lower_inline_edge(then_edge, None)?;
@@ -792,9 +794,10 @@ impl<'a> super::backend::Arm64Backend<'a> {
         args: &MachineCallArgs,
         results: &MachineCallResults,
         success: &MachineEdge,
+        on_throw: Option<&MachineEdge>,
         fallthrough: Option<MachineBlockId>,
     ) -> Result<(), WasmError> {
-        let body_local_error_label = self.core.body_local_error_label;
+        let failed_label = self.core.failed_call_label(on_throw);
         let continuation_label = self.core.block_label(success.target)?;
         let continuation_is_fallthrough = fallthrough == Some(success.target);
 
@@ -837,14 +840,14 @@ impl<'a> super::backend::Arm64Backend<'a> {
 
         // C_RET0 holds 0 (success) or trap kind (error). Status check
         // propagates to body_local_error_label.
-        self.lower_cbnz(abi::C_RET0, body_local_error_label);
+        self.lower_cbnz(abi::C_RET0, failed_label);
         self.lower_call_result_placement(frame_delta, results)?;
 
         // Continuation: branch only if the next emitted block is not the
         // continuation block. The block layout pass already prefers placing
         // the continuation immediately after the call (see
-        // `CompilerCore::extend_block_trace`), so adjacency is the common
-        // case and the explicit `b` is dead code we can elide.
+        // `lay_out_blocks` in `arch/common/core.rs`), so adjacency is the
+        // common case and the explicit `b` is dead code we can elide.
         if !continuation_is_fallthrough {
             self.lower_b(continuation_label);
         }
@@ -856,7 +859,6 @@ impl<'a> super::backend::Arm64Backend<'a> {
         target: &MachineCallTarget,
         args: &MachineCallArgs,
     ) -> Result<(), WasmError> {
-        let fp_reg = map_fixed_reg(MACHINE_FP_REG);
         let x29 = abi::host_fp_reg();
         let x30 = abi::host_lr_reg();
 
@@ -870,7 +872,6 @@ impl<'a> super::backend::Arm64Backend<'a> {
         }
         // Tail-call arguments have already been repacked to the current frame
         // prefix, so the callee reuses the current MACHINE_FP_REG value.
-        let _ = fp_reg;
 
         match target {
             MachineCallTarget::Direct(callee) => {
@@ -1804,6 +1805,7 @@ mod tests {
                     },
                 ],
             },
+            holds_no_refs: false,
             preserved_clobbers: collections::Vec::new(),
         };
 

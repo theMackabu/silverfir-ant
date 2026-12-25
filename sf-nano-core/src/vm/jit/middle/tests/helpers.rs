@@ -34,7 +34,7 @@ fn total_gp_budget_for_allocatable(allocatable_gp_budget: u8, gp_unit_bytes: u8)
 
 pub(super) struct PlannedPipeline {
     pub cfg: SemanticCfg,
-    pub planner: JointPlanner,
+    pub planner: JointPlanner<'static>,
 }
 
 #[inline]
@@ -89,6 +89,7 @@ pub(super) fn typed_program(
         results: result_types.len() as u16,
         local_count: local_types.len() as u16,
         max_stack_height,
+        has_vectors: false,
         ops,
         local_types,
         result_types,

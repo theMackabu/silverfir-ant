@@ -9,11 +9,8 @@ use crate::{
         jit::machine::machine_ir::MachineStorageType,
         jit::middle::{
             cell::CellId,
-            ssa_ir::{
-                ir::{
-                    EntryCacheRequirement, SsaBlock, SsaCallOp, SsaOp, SsaProgram, SsaTerminator,
-                },
-                target::SsaTarget,
+            ssa_ir::ir::{
+                EntryCacheRequirement, SsaBlock, SsaCallOp, SsaOp, SsaProgram, SsaTerminator,
             },
         },
     },
@@ -21,7 +18,9 @@ use crate::{
 
 use super::{
     block_lists::BlockLists,
-    lower_context::{CachedCell, EntryCacheParam, ValueRegs},
+    dominators::Dominators,
+    lower_cached_cells::{CachedCell, CachedCells},
+    lower_context::{EntryCacheParam, ValueRegs},
     lower_module::{preferred_fp_dynamic_reg, preferred_gp_dynamic_reg},
     lower_regalloc::MachineRegFile,
 };
@@ -32,21 +31,6 @@ use super::{
 /// and make the four dense block-by-cell matrices one byte per element.
 type Lane = u8;
 const LANE_UNASSIGNED: Lane = Lane::MAX;
-
-/// Dense local-cell to compact cached-cell index. Cell ids are `u16`, and a
-/// function can therefore have at most 65,535 valid local ids; 65,535 remains
-/// available as the missing sentinel.
-type CachedIndex = u16;
-const CACHED_INDEX_UNASSIGNED: CachedIndex = CachedIndex::MAX;
-
-#[inline]
-fn cached_index(index: &[CachedIndex], cell: CellId) -> Option<usize> {
-    index
-        .get(cell.0 as usize)
-        .copied()
-        .filter(|cached| *cached != CACHED_INDEX_UNASSIGNED)
-        .map(usize::from)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LayoutBank {
@@ -70,7 +54,7 @@ struct ParamPrefixUsage {
 pub(super) fn compute_block_entry_cache_params(
     regfile: &MachineRegFile,
     program: &SsaProgram,
-    cached_cells: &[CachedCell],
+    cached_cells: &CachedCells,
     gp_reg_width: u8,
     is_local_func: &[bool],
     table_dispatch_modes: &[TableDispatchMode],
@@ -80,19 +64,6 @@ pub(super) fn compute_block_entry_cache_params(
         return Ok(collections::vec![collections::Vec::new(); program.blocks.len()]);
     }
 
-    let cell_index_len = cached_cells
-        .iter()
-        .map(|cached| cached.cell.0 as usize + 1)
-        .max()
-        .unwrap_or(0)
-        .max(program.cell_types.len());
-    let mut cell_to_cached_index = collections::vec![CACHED_INDEX_UNASSIGNED; cell_index_len];
-    for (index, cached) in cached_cells.iter().enumerate() {
-        let compact = CachedIndex::try_from(index).map_err(|_| {
-            WasmError::internal("cached local index overflowed entry-cache metadata")
-        })?;
-        cell_to_cached_index[cached.cell.0 as usize] = compact;
-    }
     let cell_meta = cached_cells
         .iter()
         .map(|cached| CellLayoutMeta {
@@ -115,12 +86,12 @@ pub(super) fn compute_block_entry_cache_params(
     // through the plan).
     let call_preserve_preferences =
         preferred_preserved_for_cached(cached_cells, preferred_preserved);
-    let predecessors = compute_predecessors(program);
-    let rpo = compute_reverse_postorder(program);
-    let idom =
-        compute_immediate_dominators(program.blocks.len(), program.entry, &predecessors, &rpo);
-    let idom_children = build_idom_children(program.blocks.len(), program.entry.as_usize(), &idom);
-    let bank_cells = compute_block_bank_slots(program, &cell_to_cached_index, &cell_meta);
+    let (successors, predecessors) = compute_edges(program);
+    let entry_index = program.entry.as_usize();
+    let dominators = Dominators::compute(&successors, &predecessors, entry_index);
+    let idom_children =
+        build_idom_children(program.blocks.len(), entry_index, dominators.immediate());
+    let bank_cells = compute_block_bank_slots(program, cached_cells, &cell_meta);
 
     let lanes = cached_cells.len();
     let n_blocks = program.blocks.len();
@@ -143,7 +114,7 @@ pub(super) fn compute_block_entry_cache_params(
                 LayoutBank::Gp,
                 regfile.gp_allocatable_count(),
                 program,
-                &cell_to_cached_index,
+                cached_cells,
                 &idom_children,
                 &bank_cells,
                 &cell_meta,
@@ -164,7 +135,7 @@ pub(super) fn compute_block_entry_cache_params(
                 LayoutBank::Fp,
                 regfile.fp_dynamic_count(),
                 program,
-                &cell_to_cached_index,
+                cached_cells,
                 &idom_children,
                 &bank_cells,
                 &cell_meta,
@@ -190,7 +161,7 @@ pub(super) fn compute_block_entry_cache_params(
             LayoutBank::Gp,
             regfile.gp_allocatable_count(),
             program,
-            &cell_to_cached_index,
+            cached_cells,
             &idom_children,
             &bank_cells,
             &cell_meta,
@@ -214,7 +185,7 @@ pub(super) fn compute_block_entry_cache_params(
             LayoutBank::Fp,
             regfile.fp_dynamic_count(),
             program,
-            &cell_to_cached_index,
+            cached_cells,
             &idom_children,
             &bank_cells,
             &cell_meta,
@@ -234,7 +205,7 @@ pub(super) fn compute_block_entry_cache_params(
         improve_gp_layouts_for_incoming_edges(
             program,
             &predecessors,
-            &cell_to_cached_index,
+            cached_cells,
             &bank_cells,
             &cell_meta,
             &param_usage,
@@ -262,12 +233,12 @@ pub(super) fn compute_block_entry_cache_params(
             .map(|r| r.as_slice())
             .unwrap_or(&[]);
         // Upper bound: one entry per entry cell, minus any that miss
-        // cell_to_cached_index. Sizing tight avoids ~2x push-growth overallocation
+        // cached_cells. Sizing tight avoids ~2x push-growth overallocation
         // on the per-block Vec, which otherwise dominates mir_lower peak memory.
         let mut entries =
             collections::Vec::<(u16, u16, EntryCacheParam)>::with_capacity(entry_slots.len());
         for (position, &cell) in entry_slots.iter().enumerate() {
-            let Some(cached_index) = cached_index(&cell_to_cached_index, cell) else {
+            let Some(cached_index) = cached_cells.index_of(cell) else {
                 continue;
             };
             let cached_index_u16 = u16::try_from(cached_index).map_err(|_| {
@@ -375,109 +346,26 @@ pub(super) fn is_local_jit_call(
             table_dispatch_modes.get(*table_idx as usize).copied(),
             Some(TableDispatchMode::FixedLocalOnly { .. })
         ),
-        Some(SsaCallOp::CallRef { .. }) | None => false,
+        Some(SsaCallOp::CallRef { .. } | SsaCallOp::Exception(_)) | None => false,
     }
 }
 
-fn compute_predecessors(program: &SsaProgram) -> BlockLists {
+/// Each block's successors and predecessors.
+fn compute_edges(program: &SsaProgram) -> (BlockLists, BlockLists) {
     let block_count = program.blocks.len();
     let mut edges = collections::Vec::with_capacity(block_count * 2);
     for (block_index, block) in program.blocks.iter().enumerate() {
         for_each_block_successor(&block.terminator, |target| {
             if target < block_count {
-                edges.push((target, block_index));
+                edges.push((block_index, target));
             }
         });
     }
-    BlockLists::from_pairs(block_count, &edges)
-}
-
-fn compute_reverse_postorder(program: &SsaProgram) -> collections::Vec<usize> {
-    let mut seen = collections::vec![false; program.blocks.len()];
-    let mut order = collections::Vec::with_capacity(program.blocks.len());
-    let mut stack = collections::vec![(program.entry.as_usize(), false)];
-    while let Some((block_index, expanded)) = stack.pop() {
-        if block_index >= program.blocks.len() {
-            continue;
-        }
-        if expanded {
-            order.push(block_index);
-            continue;
-        }
-        if seen[block_index] {
-            continue;
-        }
-        seen[block_index] = true;
-        stack.push((block_index, true));
-        for_each_block_successor_reverse(&program.blocks[block_index].terminator, |succ_index| {
-            if succ_index < program.blocks.len() && !seen[succ_index] {
-                stack.push((succ_index, false));
-            }
-        });
+    let successors = BlockLists::from_pairs(block_count, &edges);
+    for (source, target) in &mut edges {
+        core::mem::swap(source, target);
     }
-    order.reverse();
-    order
-}
-
-fn compute_immediate_dominators(
-    block_count: usize,
-    entry: SsaTarget,
-    predecessors: &BlockLists,
-    rpo: &[usize],
-) -> collections::Vec<Option<usize>> {
-    let mut rpo_index = collections::vec![usize::MAX; block_count];
-    for (index, &block_index) in rpo.iter().enumerate() {
-        if block_index < block_count {
-            rpo_index[block_index] = index;
-        }
-    }
-
-    let entry_index = entry.as_usize();
-    let mut idom = collections::vec![None; block_count];
-    if entry_index >= block_count {
-        return idom;
-    }
-    idom[entry_index] = Some(entry_index);
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &block_index in rpo.iter().skip(1) {
-            let mut preds = predecessors[block_index]
-                .iter()
-                .copied()
-                .filter(|pred| idom[*pred].is_some());
-            let Some(mut new_idom) = preds.next() else {
-                continue;
-            };
-            for pred in preds {
-                new_idom = intersect_idom(&idom, &rpo_index, pred, new_idom);
-            }
-            if idom[block_index] != Some(new_idom) {
-                idom[block_index] = Some(new_idom);
-                changed = true;
-            }
-        }
-    }
-
-    idom
-}
-
-fn intersect_idom(
-    idom: &[Option<usize>],
-    rpo_index: &[usize],
-    mut lhs: usize,
-    mut rhs: usize,
-) -> usize {
-    while lhs != rhs {
-        while rpo_index[lhs] > rpo_index[rhs] {
-            lhs = idom[lhs].expect("reachable block must have idom");
-        }
-        while rpo_index[rhs] > rpo_index[lhs] {
-            rhs = idom[rhs].expect("reachable block must have idom");
-        }
-    }
-    lhs
+    (successors, BlockLists::from_pairs(block_count, &edges))
 }
 
 fn build_idom_children(
@@ -509,7 +397,7 @@ impl BankCells {
 
 fn compute_block_bank_slots(
     program: &SsaProgram,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     cell_meta: &[CellLayoutMeta],
 ) -> BankCells {
     let mut gp = collections::Vec::new();
@@ -521,7 +409,7 @@ fn compute_block_bank_slots(
             .map(|cells| cells.as_slice())
             .unwrap_or(&[]);
         for cell in cells {
-            let Some(cached_index) = cached_index(cell_to_cached_index, *cell) else {
+            let Some(cached_index) = cached_cells.index_of(*cell) else {
                 continue;
             };
             match cell_meta[cached_index].bank {
@@ -541,7 +429,7 @@ fn assign_bank_layouts_from_root(
     bank: LayoutBank,
     lane_count: usize,
     program: &SsaProgram,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     idom_children: &BlockLists,
     bank_cells: &BankCells,
     cell_meta: &[CellLayoutMeta],
@@ -591,7 +479,7 @@ fn assign_bank_layouts_from_root(
         simulate_block_exit_layout(
             &program.blocks[block_index],
             entry_row,
-            cell_to_cached_index,
+            cached_cells,
             cell_meta,
             bank,
             lane_count,
@@ -614,7 +502,7 @@ fn assign_bank_layouts_from_root(
 fn improve_gp_layouts_for_incoming_edges(
     program: &SsaProgram,
     predecessors: &BlockLists,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     bank_cells: &BankCells,
     cell_meta: &[CellLayoutMeta],
     param_usage: &[ParamPrefixUsage],
@@ -666,12 +554,21 @@ fn improve_gp_layouts_for_incoming_edges(
             if pred_layout_refs.is_empty() {
                 continue;
             }
-            let needs_value = entry_cache_needs_value(
-                program,
-                block_index,
-                cell_to_cached_index,
-                cell_meta.len(),
+            let needs_value =
+                entry_cache_needs_value(program, block_index, cached_cells, cell_meta.len());
+            let current_cost = incoming_edge_layout_cost(
+                cells,
+                current,
+                &pred_layout_refs,
+                &needs_value,
+                cell_meta,
+                call_preserve_preferences,
+                preserved_lanes,
             );
+            // Nothing can cost less than a layout that already suits every edge.
+            if current_cost == 0 {
+                continue;
+            }
             let Some(candidate) = edge_preferred_gp_layout(
                 cells,
                 current,
@@ -685,15 +582,6 @@ fn improve_gp_layouts_for_incoming_edges(
             ) else {
                 continue;
             };
-            let current_cost = incoming_edge_layout_cost(
-                cells,
-                current,
-                &pred_layout_refs,
-                &needs_value,
-                cell_meta,
-                call_preserve_preferences,
-                preserved_lanes,
-            );
             let candidate_cost = incoming_edge_layout_cost(
                 cells,
                 &candidate,
@@ -717,7 +605,7 @@ fn improve_gp_layouts_for_incoming_edges(
             simulate_block_exit_layout(
                 &program.blocks[block_index],
                 &layouts[row_base..row_base + lanes],
-                cell_to_cached_index,
+                cached_cells,
                 cell_meta,
                 LayoutBank::Gp,
                 lane_count,
@@ -770,7 +658,7 @@ fn improve_gp_layouts_for_incoming_edges(
 fn entry_cache_needs_value(
     program: &SsaProgram,
     block_index: usize,
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     cell_count: usize,
 ) -> collections::Vec<bool> {
     let mut needs = collections::vec![false; cell_count];
@@ -786,7 +674,7 @@ fn entry_cache_needs_value(
         if entry_requirements.get(position).copied() != Some(EntryCacheRequirement::Ensure) {
             continue;
         }
-        if let Some(cached_index) = cached_index(cell_to_cached_index, cell) {
+        if let Some(cached_index) = cached_cells.index_of(cell) {
             if let Some(bit) = needs.get_mut(cached_index) {
                 *bit = true;
             }
@@ -820,8 +708,7 @@ fn edge_preferred_gp_layout(
         // lane, which the survivable-call carry treats as a broken plan
         // contract. Within each preference class, wider cells still place
         // first so pairs seat before singletons fragment the run. On 64-bit
-        // targets every width is 1, so this order is identical to the old
-        // width-first key.
+        // targets every width is 1 and does not affect the order.
         (
             Reverse(
                 call_preserve_preferences
@@ -939,7 +826,7 @@ fn edge_slot_layout_cost(
 fn simulate_block_exit_layout(
     block: &SsaBlock,
     entry_layout: &[Lane],
-    cell_to_cached_index: &[CachedIndex],
+    cached_cells: &CachedCells,
     cell_meta: &[CellLayoutMeta],
     bank: LayoutBank,
     lane_count: usize,
@@ -952,35 +839,21 @@ fn simulate_block_exit_layout(
     exit_layout: &mut [Lane],
     mut occupied: &mut [bool],
 ) -> Result<(), WasmError> {
-    for (cell_index, meta) in cell_meta.iter().enumerate() {
-        if meta.bank == bank {
-            exit_layout[cell_index] = entry_layout[cell_index];
-        }
-    }
     let layout = exit_layout;
-    occupied.fill(false);
-    for lane in 0..prefix_occupied.min(lane_count) {
-        occupied[lane] = true;
-    }
-    for (cell_index, start) in layout.iter().copied().enumerate() {
-        if cell_meta.get(cell_index).map(|meta| meta.bank) != Some(bank) {
-            continue;
-        }
-        if start != LANE_UNASSIGNED {
-            occupy_segment(
-                &mut occupied,
-                start as usize,
-                cell_meta[cell_index].width,
-                true,
-            );
-        }
-    }
+    load_bank_layout(
+        entry_layout,
+        cell_meta,
+        bank,
+        prefix_occupied,
+        layout,
+        occupied,
+    );
 
     for inst in &block.ops {
         match inst.op {
-            SsaOp::CELL_ENSURE_CACHE => {
+            SsaOp::CELL_ENSURE_CACHE | SsaOp::CELL_RESERVE_CACHE | SsaOp::CELL_SET_CACHE => {
                 let cell = CellId(inst.meta);
-                let Some(cell_index) = cached_index(cell_to_cached_index, cell) else {
+                let Some(cell_index) = cached_cells.index_of(cell) else {
                     continue;
                 };
                 if cell_meta[cell_index].bank != bank {
@@ -1019,106 +892,16 @@ fn simulate_block_exit_layout(
                         call_preserve_preferences,
                         preserved_lanes,
                     )?;
-                    for (cached_index, meta) in cell_meta.iter().enumerate() {
-                        if meta.bank == bank {
-                            layout[cached_index] = exact[cached_index];
-                        }
-                    }
-                    occupied.fill(false);
-                    for lane in 0..prefix_occupied.min(lane_count) {
-                        occupied[lane] = true;
-                    }
-                    for (cached_index, start) in layout.iter().copied().enumerate() {
-                        if cell_meta.get(cached_index).map(|meta| meta.bank) != Some(bank) {
-                            continue;
-                        }
-                        if start != LANE_UNASSIGNED {
-                            occupy_segment(
-                                &mut occupied,
-                                start as usize,
-                                cell_meta[cached_index].width,
-                                true,
-                            );
-                        }
-                    }
+                    load_bank_layout(&exact, cell_meta, bank, prefix_occupied, layout, occupied);
                 } else {
                     return Err(WasmError::internal(
                         "FP cache exit layout unexpectedly failed without a feasible hole".into(),
                     ));
                 }
             }
-            SsaOp::CELL_RESERVE_CACHE | SsaOp::CELL_SET_CACHE => {
-                let cell = CellId(inst.meta);
-                let Some(cell_index) = cached_index(cell_to_cached_index, cell) else {
-                    continue;
-                };
-                if cell_meta[cell_index].bank != bank {
-                    continue;
-                }
-                if layout[cell_index] == LANE_UNASSIGNED {
-                    let width = cell_meta[cell_index].width;
-                    let prefer_preserved = call_preserve_preferences
-                        .get(cell_index)
-                        .copied()
-                        .unwrap_or(false);
-                    if let Some(start) =
-                        choose_hole_start(&occupied, width, preserved_lanes, prefer_preserved)
-                    {
-                        occupy_segment(&mut occupied, start, width, true);
-                        layout[cell_index] = start as Lane;
-                    } else if bank == LayoutBank::Gp {
-                        let preserve: collections::Vec<Lane> = layout.to_vec().into();
-                        let mut active = layout
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(cached_index, start)| {
-                                (cell_meta[cached_index].bank == bank && *start != LANE_UNASSIGNED)
-                                    .then_some(cached_index)
-                            })
-                            .collect::<collections::Vec<_>>();
-                        active.push(cell_index);
-                        let exact = exact_gp_layout(
-                            &active,
-                            Some(&preserve),
-                            cell_meta,
-                            lane_count,
-                            prefix_occupied,
-                            call_preserve_preferences,
-                            preserved_lanes,
-                        )?;
-                        for (cached_index, meta) in cell_meta.iter().enumerate() {
-                            if meta.bank == bank {
-                                layout[cached_index] = exact[cached_index];
-                            }
-                        }
-                        occupied.fill(false);
-                        for lane in 0..prefix_occupied.min(lane_count) {
-                            occupied[lane] = true;
-                        }
-                        for (cached_index, start) in layout.iter().copied().enumerate() {
-                            if cell_meta.get(cached_index).map(|meta| meta.bank) != Some(bank) {
-                                continue;
-                            }
-                            if start != LANE_UNASSIGNED {
-                                occupy_segment(
-                                    &mut occupied,
-                                    start as usize,
-                                    cell_meta[cached_index].width,
-                                    true,
-                                );
-                            }
-                        }
-                    } else {
-                        return Err(WasmError::internal(
-                            "FP cache exit layout unexpectedly failed without a feasible hole"
-                                .into(),
-                        ));
-                    }
-                }
-            }
             SsaOp::CELL_DROP_CACHE => {
                 let cell = CellId(inst.meta);
-                let Some(cell_index) = cached_index(cell_to_cached_index, cell) else {
+                let Some(cell_index) = cached_cells.index_of(cell) else {
                     continue;
                 };
                 if cell_meta[cell_index].bank != bank {
@@ -1173,6 +956,31 @@ fn simulate_block_exit_layout(
     }
 
     Ok(())
+}
+
+/// Copies one bank's lanes from `source` to `layout` and marks them, and the
+/// lanes of the block's parameters, as the occupied ones.
+fn load_bank_layout(
+    source: &[Lane],
+    cell_meta: &[CellLayoutMeta],
+    bank: LayoutBank,
+    prefix_occupied: usize,
+    layout: &mut [Lane],
+    occupied: &mut [bool],
+) {
+    let prefix = prefix_occupied.min(occupied.len());
+    occupied.fill(false);
+    occupied[..prefix].fill(true);
+    for (cell_index, meta) in cell_meta.iter().enumerate() {
+        if meta.bank != bank {
+            continue;
+        }
+        let start = source[cell_index];
+        layout[cell_index] = start;
+        if start != LANE_UNASSIGNED {
+            occupy_segment(occupied, start as usize, meta.width, true);
+        }
+    }
 }
 
 fn build_block_bank_layout(
@@ -1232,8 +1040,7 @@ fn build_block_bank_layout(
         // lane, which the survivable-call carry treats as a broken plan
         // contract. Within each preference class, wider cells still place
         // first so pairs seat before singletons fragment the run. On 64-bit
-        // targets every width is 1, so this order is identical to the old
-        // width-first key.
+        // targets every width is 1 and does not affect the order.
         (
             Reverse(
                 call_preserve_preferences
@@ -1596,33 +1403,6 @@ fn regs_for_segment(
     }
 }
 
-fn for_each_block_successor_reverse(terminator: &SsaTerminator, mut visit: impl FnMut(usize)) {
-    match terminator {
-        SsaTerminator::Goto(edge) => visit(edge.target.as_usize()),
-        SsaTerminator::Branch {
-            then_edge,
-            else_edge,
-            ..
-        } => {
-            visit(else_edge.target.as_usize());
-            visit(then_edge.target.as_usize());
-        }
-        SsaTerminator::BrTable { entries, .. } => {
-            for entry in entries.iter().rev() {
-                visit(entry.target.as_usize());
-            }
-        }
-        SsaTerminator::Return { .. }
-        | SsaTerminator::ReturnScalar { .. }
-        | SsaTerminator::TailCallDirect { .. }
-        | SsaTerminator::TailCallIndirect { .. }
-        | SsaTerminator::TailCallRef { .. }
-        | SsaTerminator::TrapUnreachable
-        | SsaTerminator::EhThrow { .. }
-        | SsaTerminator::EhThrowRef { .. } => {}
-    }
-}
-
 pub(super) fn for_each_block_successor(terminator: &SsaTerminator, mut visit: impl FnMut(usize)) {
     match terminator {
         SsaTerminator::Goto(edge) => visit(edge.target.as_usize()),
@@ -1633,6 +1413,10 @@ pub(super) fn for_each_block_successor(terminator: &SsaTerminator, mut visit: im
         } => {
             visit(then_edge.target.as_usize());
             visit(else_edge.target.as_usize());
+        }
+        SsaTerminator::OnThrow { next, handler } => {
+            visit(next.target.as_usize());
+            visit(handler.target.as_usize());
         }
         SsaTerminator::BrTable { entries, .. } => {
             for entry in entries {
@@ -1653,7 +1437,7 @@ pub(super) fn for_each_block_successor(terminator: &SsaTerminator, mut visit: im
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::jit::middle::ssa_ir::ir::SsaEdge;
+    use crate::vm::jit::middle::ssa_ir::{ir::SsaEdge, target::SsaTarget};
 
     fn long_linear_program(block_count: usize) -> SsaProgram {
         let blocks = (0..block_count)
@@ -1684,18 +1468,6 @@ mod tests {
     }
 
     #[test]
-    fn reverse_postorder_handles_long_linear_cfg_without_recursion() {
-        let block_count = 12_000;
-        let program = long_linear_program(block_count);
-
-        let rpo = compute_reverse_postorder(&program);
-
-        assert_eq!(rpo.len(), block_count);
-        assert_eq!(rpo.first().copied(), Some(0));
-        assert_eq!(rpo.last().copied(), Some(block_count - 1));
-    }
-
-    #[test]
     fn idom_layout_walk_handles_long_linear_tree_without_recursion() {
         let block_count = 12_000;
         let program = long_linear_program(block_count);
@@ -1707,7 +1479,7 @@ mod tests {
             gp: BlockLists::from_pairs(block_count, &[]),
             fp: BlockLists::from_pairs(block_count, &[]),
         };
-        let cell_to_cached_index = collections::Vec::new();
+        let cached_cells = CachedCells::default();
         let cell_meta = collections::Vec::new();
         let param_usage = collections::vec![ParamPrefixUsage::default(); block_count];
         let mut layouts = collections::Vec::new();
@@ -1719,7 +1491,7 @@ mod tests {
             LayoutBank::Gp,
             1,
             &program,
-            &cell_to_cached_index,
+            &cached_cells,
             &idom_children,
             &bank_cells,
             &cell_meta,

@@ -1057,7 +1057,7 @@ impl<'a> TemplateEmitter<'a> {
             }
             backend.emit_template_store(
                 param.ty,
-                self.frame_addr(param.param_index)?,
+                self.frame_addr(param.slot.0)?,
                 MachineMemWidth::U64,
                 MachineValue::Reg(param.lo),
             )?;

@@ -140,7 +140,11 @@ fn pack(ty: char, value: &str) -> String {
 
 /// A temporary with the value of a local, in a register the result may take.
 fn temporary(ty: char, name: &str) -> String {
-    let read = format!("(local.get {name})");
+    unchanged(ty, &format!("(local.get {name})"))
+}
+
+/// `read`, passed through an operation that changes nothing.
+fn unchanged(ty: char, read: &str) -> String {
     match ty {
         'i' => format!("(i32.xor {read} (global.get $zero32))"),
         'I' => format!("(i64.xor {read} (global.get $zero64))"),
@@ -186,6 +190,13 @@ fn module(op: &str, operands: &str, result: char) -> (Vec<u8>, usize, bool) {
             _ => format!("f{}", bodies.len() - 1),
         };
         bodies.push((name, format!("(local.set $r {}) {kept}", apply(&args))));
+        if temporaries != 0 {
+            // A local has a register of its own. A result that is used at once
+            // takes one that is free by then, such as that of a temporary.
+            let result = unchanged(result, &apply(&args));
+            let name = format!("f{}", bodies.len() - 1);
+            bodies.push((name, format!("(local.set $r {result}) {kept}")));
+        }
     }
     let plain: Vec<String> = all.iter().map(|&n| get(n)).collect();
     for n in all.iter().copied().filter(|&n| types[n] == result) {
