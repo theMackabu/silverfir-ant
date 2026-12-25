@@ -1,0 +1,169 @@
+//! Loading a module must end in an error or an instance, whatever the module
+//! holds. An abort takes the whole process of the embedder with it.
+use sf_nano_core::{Config, Engine, Instance, Tier, Value, WasmError};
+
+fn leb(mut value: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            bytes.push(byte);
+            return bytes;
+        }
+        bytes.push(byte | 0x80);
+    }
+}
+
+/// A type index in the place of a heap type, which is a signed number.
+fn heap_type(index: usize) -> Vec<u8> {
+    let mut bytes = leb(index);
+    if bytes.last().is_some_and(|last| last & 0x40 != 0) {
+        *bytes.last_mut().unwrap() |= 0x80;
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn module(sections: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    for (id, body) in sections {
+        wasm.push(*id);
+        wasm.extend(leb(body.len()));
+        wasm.extend(body);
+    }
+    wasm
+}
+
+/// Instantiates `wasm` and calls its export `run`, if it has one, with every
+/// engine of this build, on a thread with a small stack.
+fn load(wasm: &[u8]) -> Vec<Result<(), WasmError>> {
+    let tiers = [
+        #[cfg(sf_jit)]
+        Tier::Jit,
+        #[cfg(sf_interp)]
+        Tier::Interp,
+    ];
+    let load = |tier| {
+        let engine = Engine::new(Config::new().tier(tier).parallel_compilation(false)).unwrap();
+        let mut instance = Instance::new(&engine, wasm, &[])?;
+        match instance.invoke("run", &[Value::I32(1)]) {
+            Err(error) if format!("{error:?}").contains("not found") => Ok(()),
+            result => result.map(|_| ()),
+        }
+    };
+    std::thread::scope(|scope| {
+        tiers
+            .into_iter()
+            .map(|tier| {
+                std::thread::Builder::new()
+                    .stack_size(512 * 1024)
+                    .spawn_scoped(scope, move || load(tier))
+                    .unwrap()
+                    .join()
+                    .unwrap()
+            })
+            .collect()
+    })
+}
+
+fn assert_refused(name: &str, wasm: &[u8]) {
+    for result in load(wasm) {
+        assert!(result.is_err(), "{name} was accepted");
+    }
+}
+
+fn assert_accepted(name: &str, wasm: &[u8]) {
+    for result in load(wasm) {
+        result.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    }
+}
+
+const STRUCT: u8 = 0x5f;
+const SUB: u8 = 0x50;
+const FUNC: u8 = 0x60;
+const REF_NULL: u8 = 0x63;
+const I32: u8 = 0x7f;
+
+/// `(sub $supertype (struct (field i32)))`
+fn subtype(supertype: usize) -> Vec<u8> {
+    [vec![SUB, 1], leb(supertype), vec![STRUCT, 1, I32, 0]].concat()
+}
+
+#[test]
+fn chains_of_subtypes() {
+    let root = vec![SUB, 0, STRUCT, 1, I32, 0];
+    let chain = |depth: usize| {
+        let types = (0..depth).map(subtype);
+        let body = [
+            leb(depth + 1),
+            root.clone(),
+            types.collect::<Vec<_>>().concat(),
+        ]
+        .concat();
+        // A function that returns the last type as the first one.
+        let count = depth + 2;
+        let function = [
+            vec![FUNC, 1, REF_NULL],
+            heap_type(depth),
+            vec![1, REF_NULL],
+            heap_type(0),
+        ];
+        let body = [
+            leb(count),
+            body[leb(depth + 1).len()..].to_vec(),
+            function.concat(),
+        ]
+        .concat();
+        module(&[
+            (1, body),
+            (3, [vec![1], leb(depth + 1)].concat()),
+            (10, vec![1, 4, 0, 0x20, 0, 0x0b]),
+        ])
+    };
+    assert_accepted("depth 63", &chain(63));
+    assert_refused("depth 64", &chain(64));
+    assert_refused("depth 100000", &chain(100_000));
+}
+
+#[test]
+fn circles_of_supertypes() {
+    for length in 1..=3 {
+        // Each type extends the next one, and the last extends the first.
+        let types: Vec<u8> = (0..length)
+            .flat_map(|index| subtype((index + 1) % length))
+            .collect();
+        let wasm = module(&[(1, [vec![1, 0x4e, length as u8], types].concat())]);
+        assert_refused(&format!("a circle of {length}"), &wasm);
+    }
+}
+
+#[test]
+fn equal_chains_of_references() {
+    for (length, references) in [(100_000, 1), (100, 2), (20_000, 3)] {
+        // Two chains of structs that each refer to the one before. The end of
+        // one is returned as the end of the other, so they are compared.
+        let mut types = leb(2 * length + 1);
+        for start in [0, length] {
+            types.extend([STRUCT, 1, I32, 0]);
+            for index in 1..length {
+                types.extend([STRUCT, references]);
+                for _ in 0..references {
+                    types.push(REF_NULL);
+                    types.extend(heap_type(start + index - 1));
+                    types.push(0);
+                }
+            }
+        }
+        types.extend([FUNC, 1, REF_NULL]);
+        types.extend(heap_type(length - 1));
+        types.extend([1, REF_NULL]);
+        types.extend(heap_type(2 * length - 1));
+        let wasm = module(&[
+            (1, types),
+            (3, [vec![1], leb(2 * length)].concat()),
+            (10, vec![1, 4, 0, 0x20, 0, 0x0b]),
+        ]);
+        assert_accepted(&format!("{length} types, {references} references"), &wasm);
+    }
+}

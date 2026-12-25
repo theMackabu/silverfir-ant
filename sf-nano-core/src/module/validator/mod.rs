@@ -11,6 +11,8 @@
 
 use self::{expressions::ValidationContext, functions::FunctionValidator};
 use crate::{
+    collections,
+    constants::MAX_SUBTYPE_DEPTH,
     error::WasmError,
     module::{
         entities::ElementInit,
@@ -320,8 +322,18 @@ impl<'a> Validator<'a> {
     }
 
     fn validate_declared_subtypes(&self) -> Result<(), WasmError> {
+        let mut depths = collections::Vec::with_capacity(self.module.types().len());
         for def_type in self.module.types().as_slice() {
+            let mut depth = 0;
             for &super_idx in &def_type.supertypes {
+                // Not one that is defined later, or two types could be each
+                // other's supertype.
+                depth = 1 + depths
+                    .get(super_idx as usize)
+                    .ok_or_else(|| WasmError::invalid("unknown type"))?;
+                if depth > MAX_SUBTYPE_DEPTH {
+                    return Err(WasmError::invalid("subtype hierarchy is too deep"));
+                }
                 let super_type = self
                     .module
                     .types()
@@ -331,6 +343,7 @@ impl<'a> Validator<'a> {
                     return Err(WasmError::invalid("sub type"));
                 }
             }
+            depths.push(depth);
         }
 
         Ok(())

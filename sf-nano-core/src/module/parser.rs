@@ -557,10 +557,11 @@ fn parse_subtype(payload: &mut Payload, rec_group: Option<u32>) -> Result<Rc<Def
             let tag = payload.read_u8()?;
             let is_final = tag == 0x4F;
             let supertype_count = payload.read_leb128_u32()?;
-            let mut supertypes = collections::Vec::with_capacity(supertype_count as usize);
-            for _ in 0..supertype_count {
-                supertypes.push(payload.read_leb128_u32()?);
-            }
+            let supertypes = match supertype_count {
+                0 => collections::Vec::new(),
+                1 => collections::vec![payload.read_leb128_u32()?],
+                _ => return Err(WasmError::invalid("sub type")),
+            };
             parse_comptype(payload, supertypes, is_final, rec_group)
         }
         _ => parse_comptype(payload, collections::vec![], true, rec_group),

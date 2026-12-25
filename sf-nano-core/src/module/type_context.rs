@@ -4,22 +4,15 @@
 //! of nano work with resolved `FunctionType`s on functions.
 
 use crate::collections;
-use crate::module::type_defs::{CompositeType, DefType, FunctionType};
+use crate::module::type_defs::{CompositeType, DefType, FieldType, FunctionType, StorageType};
 use crate::value_type::{HeapType, ValueType};
-use tracked_alloc::rc::Rc;
+use tracked_alloc::{collections::BTreeSet, rc::Rc};
 
 #[derive(Clone, Copy)]
 pub(crate) struct TypeGroupInfo {
     start: u32,
     pub(crate) len: u32,
     pub(crate) offset: u32,
-}
-
-#[derive(Clone, Copy)]
-struct ActiveTypeGroup {
-    lhs_start: u32,
-    rhs_start: u32,
-    len: u32,
 }
 
 #[derive(Clone)]
@@ -55,220 +48,7 @@ impl TypeContext {
     }
 
     pub(crate) fn types_equivalent(&self, idx1: u32, idx2: u32) -> bool {
-        let mut visiting_groups = collections::Vec::new();
-        self.types_equivalent_inner(idx1, idx2, &mut visiting_groups)
-    }
-
-    fn types_equivalent_inner(
-        &self,
-        idx1: u32,
-        idx2: u32,
-        visiting_groups: &mut collections::Vec<(u32, u32)>,
-    ) -> bool {
-        if idx1 == idx2 {
-            return true;
-        }
-
-        let Some(group1) = self.group_info(idx1) else {
-            return false;
-        };
-        let Some(group2) = self.group_info(idx2) else {
-            return false;
-        };
-
-        if group1.len != group2.len || group1.offset != group2.offset {
-            return false;
-        }
-
-        self.groups_equivalent(group1, group2, visiting_groups)
-    }
-
-    fn groups_equivalent(
-        &self,
-        lhs: TypeGroupInfo,
-        rhs: TypeGroupInfo,
-        visiting_groups: &mut collections::Vec<(u32, u32)>,
-    ) -> bool {
-        let pair = if lhs.start < rhs.start {
-            (lhs.start, rhs.start)
-        } else {
-            (rhs.start, lhs.start)
-        };
-        if visiting_groups.contains(&pair) {
-            return true;
-        }
-
-        visiting_groups.push(pair);
-        let active_group = ActiveTypeGroup {
-            lhs_start: lhs.start,
-            rhs_start: rhs.start,
-            len: lhs.len,
-        };
-        let result = (0..lhs.len).all(|offset| {
-            self.def_types_equivalent(
-                lhs.start + offset,
-                rhs.start + offset,
-                Some(active_group),
-                visiting_groups,
-            )
-        });
-        if let Some(pos) = visiting_groups.iter().position(|entry| *entry == pair) {
-            visiting_groups.swap_remove(pos);
-        }
-        result
-    }
-
-    fn def_types_equivalent(
-        &self,
-        idx1: u32,
-        idx2: u32,
-        active_group: Option<ActiveTypeGroup>,
-        visiting_groups: &mut collections::Vec<(u32, u32)>,
-    ) -> bool {
-        let Some(type1) = self.get(idx1) else {
-            return false;
-        };
-        let Some(type2) = self.get(idx2) else {
-            return false;
-        };
-
-        if type1.is_final != type2.is_final || type1.supertypes.len() != type2.supertypes.len() {
-            return false;
-        }
-
-        for (&super1, &super2) in type1.supertypes.iter().zip(type2.supertypes.iter()) {
-            if !self.type_indices_equivalent(super1, super2, active_group, visiting_groups) {
-                return false;
-            }
-        }
-
-        match (&type1.composite, &type2.composite) {
-            (CompositeType::Func(f1), CompositeType::Func(f2)) => {
-                if f1.params().len() != f2.params().len()
-                    || f1.results().len() != f2.results().len()
-                {
-                    return false;
-                }
-
-                for (p1, p2) in f1.params().iter().zip(f2.params().iter()) {
-                    if !self.value_types_equivalent(p1, p2, active_group, visiting_groups) {
-                        return false;
-                    }
-                }
-                for (r1, r2) in f1.results().iter().zip(f2.results().iter()) {
-                    if !self.value_types_equivalent(r1, r2, active_group, visiting_groups) {
-                        return false;
-                    }
-                }
-                true
-            }
-            (CompositeType::Struct(s1), CompositeType::Struct(s2)) => {
-                if s1.fields.len() != s2.fields.len() {
-                    return false;
-                }
-
-                for (field1, field2) in s1.fields.iter().zip(s2.fields.iter()) {
-                    if field1.mutable != field2.mutable {
-                        return false;
-                    }
-                    if !self.storage_types_equivalent(
-                        &field1.storage,
-                        &field2.storage,
-                        active_group,
-                        visiting_groups,
-                    ) {
-                        return false;
-                    }
-                }
-
-                true
-            }
-            (CompositeType::Array(a1), CompositeType::Array(a2)) => {
-                a1.element.mutable == a2.element.mutable
-                    && self.storage_types_equivalent(
-                        &a1.element.storage,
-                        &a2.element.storage,
-                        active_group,
-                        visiting_groups,
-                    )
-            }
-            _ => false,
-        }
-    }
-
-    fn storage_types_equivalent(
-        &self,
-        s1: &crate::module::type_defs::StorageType,
-        s2: &crate::module::type_defs::StorageType,
-        active_group: Option<ActiveTypeGroup>,
-        visiting_groups: &mut collections::Vec<(u32, u32)>,
-    ) -> bool {
-        use crate::module::type_defs::{PackedType, StorageType};
-
-        match (s1, s2) {
-            (StorageType::Val(v1), StorageType::Val(v2)) => {
-                self.value_types_equivalent(v1, v2, active_group, visiting_groups)
-            }
-            (StorageType::Packed(PackedType::I8), StorageType::Packed(PackedType::I8)) => true,
-            (StorageType::Packed(PackedType::I16), StorageType::Packed(PackedType::I16)) => true,
-            _ => false,
-        }
-    }
-
-    fn value_types_equivalent(
-        &self,
-        v1: &ValueType,
-        v2: &ValueType,
-        active_group: Option<ActiveTypeGroup>,
-        visiting_groups: &mut collections::Vec<(u32, u32)>,
-    ) -> bool {
-        match (v1, v2) {
-            (ValueType::I32, ValueType::I32) => true,
-            (ValueType::I64, ValueType::I64) => true,
-            (ValueType::F32, ValueType::F32) => true,
-            (ValueType::F64, ValueType::F64) => true,
-            (ValueType::V128, ValueType::V128) => true,
-            (ValueType::Unknown, ValueType::Unknown) => true,
-            (ValueType::Ref(rt1), ValueType::Ref(rt2)) => {
-                if rt1.nullable != rt2.nullable {
-                    return false;
-                }
-
-                match (&rt1.heap_type, &rt2.heap_type) {
-                    (HeapType::Abstract(a1), HeapType::Abstract(a2)) => a1 == a2,
-                    (HeapType::Concrete(idx1), HeapType::Concrete(idx2)) => {
-                        self.type_indices_equivalent(*idx1, *idx2, active_group, visiting_groups)
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn type_indices_equivalent(
-        &self,
-        idx1: u32,
-        idx2: u32,
-        active_group: Option<ActiveTypeGroup>,
-        visiting_groups: &mut collections::Vec<(u32, u32)>,
-    ) -> bool {
-        if let Some(group) = active_group {
-            let lhs_local = idx1.checked_sub(group.lhs_start);
-            let rhs_local = idx2.checked_sub(group.rhs_start);
-            match (lhs_local, rhs_local) {
-                (Some(lhs_offset), Some(rhs_offset))
-                    if lhs_offset < group.len && rhs_offset < group.len =>
-                {
-                    return lhs_offset == rhs_offset;
-                }
-                (Some(lhs_offset), None) if lhs_offset < group.len => return false,
-                (None, Some(rhs_offset)) if rhs_offset < group.len => return false,
-                _ => {}
-            }
-        }
-
-        self.types_equivalent_inner(idx1, idx2, visiting_groups)
+        idx1 == idx2 || Comparison::new(self, self).holds(idx1, idx2)
     }
 
     pub(crate) fn group_info(&self, idx: u32) -> Option<TypeGroupInfo> {
@@ -373,14 +153,8 @@ pub(crate) fn concrete_type_matches_cross_context(
         }
         visited.push(current_idx);
 
-        let mut visiting_groups = collections::Vec::new();
-        if types_equivalent_cross_context_inner(
-            actual_type_ctx,
-            current_idx,
-            expected_type_ctx,
-            expected_type_idx,
-            &mut visiting_groups,
-        ) {
+        if Comparison::new(actual_type_ctx, expected_type_ctx).holds(current_idx, expected_type_idx)
+        {
             return true;
         }
 
@@ -427,253 +201,138 @@ pub(crate) fn value_types_equivalent_cross_module(
     }
 }
 
-fn types_equivalent_cross_context_inner(
-    lhs_ctx: &TypeContext,
-    lhs_idx: u32,
-    rhs_ctx: &TypeContext,
-    rhs_idx: u32,
-    visiting_groups: &mut collections::Vec<(u32, u32)>,
-) -> bool {
-    let Some(lhs_group) = lhs_ctx.group_info(lhs_idx) else {
-        return false;
-    };
-    let Some(rhs_group) = rhs_ctx.group_info(rhs_idx) else {
-        return false;
-    };
-
-    if lhs_group.len != rhs_group.len || lhs_group.offset != rhs_group.offset {
-        return false;
-    }
-
-    groups_equivalent_cross_context(lhs_ctx, lhs_group, rhs_ctx, rhs_group, visiting_groups)
+/// Compares types of two contexts, or of one with itself.
+///
+/// Two types are equal if their recursion groups are, member by member, where
+/// a reference into the own group counts by its position there. A reference to
+/// an earlier group makes the two groups it leads to another pair to compare.
+/// Each pair is compared once and assumed equal from then on. A recursive
+/// comparison instead overflows the native stack on a long chain of types, and
+/// takes 2^n steps for n types that each refer to the one before twice.
+struct Comparison<'a> {
+    lhs: &'a TypeContext,
+    rhs: &'a TypeContext,
+    seen: BTreeSet<(u32, u32)>,
+    pending: collections::Vec<GroupPair>,
 }
 
-fn groups_equivalent_cross_context(
-    lhs_ctx: &TypeContext,
-    lhs_group: TypeGroupInfo,
-    rhs_ctx: &TypeContext,
-    rhs_group: TypeGroupInfo,
-    visiting_groups: &mut collections::Vec<(u32, u32)>,
-) -> bool {
-    let pair = (lhs_group.start, rhs_group.start);
-    if visiting_groups.contains(&pair) {
-        return true;
-    }
-
-    visiting_groups.push(pair);
-    let active_group = ActiveTypeGroup {
-        lhs_start: lhs_group.start,
-        rhs_start: rhs_group.start,
-        len: lhs_group.len,
-    };
-    let result = (0..lhs_group.len).all(|offset| {
-        def_types_equivalent_cross_context(
-            lhs_ctx,
-            lhs_group.start + offset,
-            rhs_ctx,
-            rhs_group.start + offset,
-            Some(active_group),
-            visiting_groups,
-        )
-    });
-    if let Some(pos) = visiting_groups.iter().position(|entry| *entry == pair) {
-        visiting_groups.swap_remove(pos);
-    }
-    result
+/// Two recursion groups of the same length.
+#[derive(Clone, Copy)]
+struct GroupPair {
+    lhs_start: u32,
+    rhs_start: u32,
+    len: u32,
 }
 
-fn def_types_equivalent_cross_context(
-    lhs_ctx: &TypeContext,
-    lhs_idx: u32,
-    rhs_ctx: &TypeContext,
-    rhs_idx: u32,
-    active_group: Option<ActiveTypeGroup>,
-    visiting_groups: &mut collections::Vec<(u32, u32)>,
-) -> bool {
-    let Some(lhs) = lhs_ctx.get(lhs_idx) else {
-        return false;
-    };
-    let Some(rhs) = rhs_ctx.get(rhs_idx) else {
-        return false;
-    };
-
-    if lhs.is_final != rhs.is_final || lhs.supertypes.len() != rhs.supertypes.len() {
-        return false;
+impl<'a> Comparison<'a> {
+    fn new(lhs: &'a TypeContext, rhs: &'a TypeContext) -> Self {
+        Self {
+            lhs,
+            rhs,
+            seen: BTreeSet::new(),
+            pending: collections::Vec::new(),
+        }
     }
 
-    for (&lhs_super, &rhs_super) in lhs.supertypes.iter().zip(rhs.supertypes.iter()) {
-        if !type_indices_equivalent_cross_context(
-            lhs_ctx,
-            lhs_super,
-            rhs_ctx,
-            rhs_super,
-            active_group,
-            visiting_groups,
-        ) {
+    fn holds(mut self, lhs_idx: u32, rhs_idx: u32) -> bool {
+        if !self.require(lhs_idx, rhs_idx) {
             return false;
         }
-    }
-
-    match (&lhs.composite, &rhs.composite) {
-        (CompositeType::Func(lhs_func), CompositeType::Func(rhs_func)) => {
-            if lhs_func.params().len() != rhs_func.params().len()
-                || lhs_func.results().len() != rhs_func.results().len()
-            {
+        while let Some(group) = self.pending.pop() {
+            if !(0..group.len).all(|offset| self.members(group, offset)) {
                 return false;
             }
-
-            for (lhs_ty, rhs_ty) in lhs_func.params().iter().zip(rhs_func.params().iter()) {
-                if !value_types_equivalent_cross_context(
-                    lhs_ctx,
-                    lhs_ty,
-                    rhs_ctx,
-                    rhs_ty,
-                    active_group,
-                    visiting_groups,
-                ) {
-                    return false;
-                }
-            }
-            for (lhs_ty, rhs_ty) in lhs_func.results().iter().zip(rhs_func.results().iter()) {
-                if !value_types_equivalent_cross_context(
-                    lhs_ctx,
-                    lhs_ty,
-                    rhs_ctx,
-                    rhs_ty,
-                    active_group,
-                    visiting_groups,
-                ) {
-                    return false;
-                }
-            }
-            true
         }
-        (CompositeType::Struct(lhs_struct), CompositeType::Struct(rhs_struct)) => {
-            if lhs_struct.fields.len() != rhs_struct.fields.len() {
-                return false;
-            }
-
-            for (lhs_field, rhs_field) in lhs_struct.fields.iter().zip(rhs_struct.fields.iter()) {
-                if lhs_field.mutable != rhs_field.mutable
-                    || !storage_types_equivalent_cross_context(
-                        lhs_ctx,
-                        &lhs_field.storage,
-                        rhs_ctx,
-                        &rhs_field.storage,
-                        active_group,
-                        visiting_groups,
-                    )
-                {
-                    return false;
-                }
-            }
-
-            true
-        }
-        (CompositeType::Array(lhs_array), CompositeType::Array(rhs_array)) => {
-            lhs_array.element.mutable == rhs_array.element.mutable
-                && storage_types_equivalent_cross_context(
-                    lhs_ctx,
-                    &lhs_array.element.storage,
-                    rhs_ctx,
-                    &rhs_array.element.storage,
-                    active_group,
-                    visiting_groups,
-                )
-        }
-        _ => false,
+        true
     }
-}
 
-fn storage_types_equivalent_cross_context(
-    lhs_ctx: &TypeContext,
-    lhs: &crate::module::type_defs::StorageType,
-    rhs_ctx: &TypeContext,
-    rhs: &crate::module::type_defs::StorageType,
-    active_group: Option<ActiveTypeGroup>,
-    visiting_groups: &mut collections::Vec<(u32, u32)>,
-) -> bool {
-    use crate::module::type_defs::{PackedType, StorageType};
-
-    match (lhs, rhs) {
-        (StorageType::Val(lhs_ty), StorageType::Val(rhs_ty)) => {
-            value_types_equivalent_cross_context(
-                lhs_ctx,
-                lhs_ty,
-                rhs_ctx,
-                rhs_ty,
-                active_group,
-                visiting_groups,
-            )
+    /// Notes that these types have to be equal. False if they cannot be.
+    fn require(&mut self, lhs_idx: u32, rhs_idx: u32) -> bool {
+        let (Some(lhs), Some(rhs)) = (self.lhs.group_info(lhs_idx), self.rhs.group_info(rhs_idx))
+        else {
+            return false;
+        };
+        if lhs.len != rhs.len || lhs.offset != rhs.offset {
+            return false;
         }
-        (StorageType::Packed(PackedType::I8), StorageType::Packed(PackedType::I8)) => true,
-        (StorageType::Packed(PackedType::I16), StorageType::Packed(PackedType::I16)) => true,
-        _ => false,
+        let same_context = core::ptr::eq(self.lhs.as_ref(), self.rhs.as_ref());
+        if !(same_context && lhs.start == rhs.start) && self.seen.insert((lhs.start, rhs.start)) {
+            self.pending.push(GroupPair {
+                lhs_start: lhs.start,
+                rhs_start: rhs.start,
+                len: lhs.len,
+            });
+        }
+        true
     }
-}
 
-fn value_types_equivalent_cross_context(
-    lhs_ctx: &TypeContext,
-    lhs: &ValueType,
-    rhs_ctx: &TypeContext,
-    rhs: &ValueType,
-    active_group: Option<ActiveTypeGroup>,
-    visiting_groups: &mut collections::Vec<(u32, u32)>,
-) -> bool {
-    match (lhs, rhs) {
-        (ValueType::I32, ValueType::I32)
-        | (ValueType::I64, ValueType::I64)
-        | (ValueType::F32, ValueType::F32)
-        | (ValueType::F64, ValueType::F64)
-        | (ValueType::V128, ValueType::V128)
-        | (ValueType::Unknown, ValueType::Unknown) => true,
-        (ValueType::Ref(lhs_ref), ValueType::Ref(rhs_ref)) => {
-            lhs_ref.nullable == rhs_ref.nullable
-                && match (&lhs_ref.heap_type, &rhs_ref.heap_type) {
-                    (HeapType::Abstract(lhs_abs), HeapType::Abstract(rhs_abs)) => {
-                        lhs_abs == rhs_abs
-                    }
-                    (HeapType::Concrete(lhs_idx), HeapType::Concrete(rhs_idx)) => {
-                        type_indices_equivalent_cross_context(
-                            lhs_ctx,
-                            *lhs_idx,
-                            rhs_ctx,
-                            *rhs_idx,
-                            active_group,
-                            visiting_groups,
-                        )
-                    }
-                    _ => false,
+    fn members(&mut self, group: GroupPair, offset: u32) -> bool {
+        let (Some(lhs), Some(rhs)) = (
+            self.lhs.get(group.lhs_start + offset),
+            self.rhs.get(group.rhs_start + offset),
+        ) else {
+            return false;
+        };
+        lhs.is_final == rhs.is_final
+            && lhs.supertypes.len() == rhs.supertypes.len()
+            && (lhs.supertypes.iter().zip(&rhs.supertypes))
+                .all(|(&lhs, &rhs)| self.indices(group, lhs, rhs))
+            && match (&lhs.composite, &rhs.composite) {
+                (CompositeType::Func(lhs), CompositeType::Func(rhs)) => {
+                    self.value_types(group, lhs.params(), rhs.params())
+                        && self.value_types(group, lhs.results(), rhs.results())
                 }
-        }
-        _ => false,
+                (CompositeType::Struct(lhs), CompositeType::Struct(rhs)) => {
+                    lhs.fields.len() == rhs.fields.len()
+                        && (lhs.fields.iter().zip(&rhs.fields))
+                            .all(|(lhs, rhs)| self.fields(group, lhs, rhs))
+                }
+                (CompositeType::Array(lhs), CompositeType::Array(rhs)) => {
+                    self.fields(group, &lhs.element, &rhs.element)
+                }
+                _ => false,
+            }
     }
-}
 
-fn type_indices_equivalent_cross_context(
-    lhs_ctx: &TypeContext,
-    lhs_idx: u32,
-    rhs_ctx: &TypeContext,
-    rhs_idx: u32,
-    active_group: Option<ActiveTypeGroup>,
-    visiting_groups: &mut collections::Vec<(u32, u32)>,
-) -> bool {
-    if let Some(group) = active_group {
-        let lhs_local = lhs_idx.checked_sub(group.lhs_start);
-        let rhs_local = rhs_idx.checked_sub(group.rhs_start);
-        match (lhs_local, rhs_local) {
-            (Some(lhs_offset), Some(rhs_offset))
-                if lhs_offset < group.len && rhs_offset < group.len =>
+    fn fields(&mut self, group: GroupPair, lhs: &FieldType, rhs: &FieldType) -> bool {
+        lhs.mutable == rhs.mutable
+            && match (&lhs.storage, &rhs.storage) {
+                (StorageType::Val(lhs), StorageType::Val(rhs)) => self.value_type(group, lhs, rhs),
+                (StorageType::Packed(lhs), StorageType::Packed(rhs)) => lhs == rhs,
+                _ => false,
+            }
+    }
+
+    fn value_types(&mut self, group: GroupPair, lhs: &[ValueType], rhs: &[ValueType]) -> bool {
+        lhs.len() == rhs.len()
+            && (lhs.iter().zip(rhs)).all(|(lhs, rhs)| self.value_type(group, lhs, rhs))
+    }
+
+    fn value_type(&mut self, group: GroupPair, lhs: &ValueType, rhs: &ValueType) -> bool {
+        if let (ValueType::Ref(lhs), ValueType::Ref(rhs)) = (lhs, rhs) {
+            if let (HeapType::Concrete(lhs_idx), HeapType::Concrete(rhs_idx)) =
+                (lhs.heap_type, rhs.heap_type)
             {
-                return lhs_offset == rhs_offset;
+                return lhs.nullable == rhs.nullable && self.indices(group, lhs_idx, rhs_idx);
             }
-            (Some(lhs_offset), None) if lhs_offset < group.len => return false,
-            (None, Some(rhs_offset)) if rhs_offset < group.len => return false,
-            _ => {}
         }
+        lhs == rhs
     }
 
-    types_equivalent_cross_context_inner(lhs_ctx, lhs_idx, rhs_ctx, rhs_idx, visiting_groups)
+    fn indices(&mut self, group: GroupPair, lhs_idx: u32, rhs_idx: u32) -> bool {
+        let inside = |idx: u32, start: u32| {
+            idx.checked_sub(start)
+                .filter(|&position| position < group.len)
+        };
+        match (
+            inside(lhs_idx, group.lhs_start),
+            inside(rhs_idx, group.rhs_start),
+        ) {
+            (Some(lhs), Some(rhs)) => lhs == rhs,
+            (None, None) => self.require(lhs_idx, rhs_idx),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
