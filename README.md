@@ -152,9 +152,10 @@ machine code on the device itself, even on a Cortex-M.
 What makes that credible is not any one trick but the shape of the compiler:
 
 - **The pipeline is streamable end-to-end.** Each transform stage consumes
-  its input and produces its output incrementally, per function. A fully
-  materialized IR for the whole module is never held in memory — that is
-  what makes JIT-on-MCU possible at all.
+  its input and produces its output incrementally, per function.
+  Under a memory limit no function's IR outlives its own compilation — that
+  is what makes JIT-on-MCU possible at all; a host without one keeps about
+  4 MiB of decoded functions, to avoid decoding them twice.
 - **The middle-end allocator is designed for JIT budget *and* good
   codegen.** [`ALGORITHM4`](docs/ALGORITHM4.md) is a region-based
   cost-optimal cache residency allocator that runs per-function at JIT
