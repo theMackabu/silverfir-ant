@@ -132,49 +132,10 @@ impl HostCallback {
             + 'static,
     {
         Self::new(move |caller, params, results| {
-            let context = caller
-                .context
-                .ok_or_else(|| WasmError::internal("host callback has no context"))?;
-            let mut converted = crate::value::ValueBuffer::new(params.len(), crate::Value::Unknown);
-            for (dst, value) in converted.iter_mut().zip(params.iter().copied()) {
-                *dst = crate::Value::from_vm(value, context.world());
-            }
-            let mut returned = crate::value::ValueBuffer::new(results.len(), crate::Value::Unknown);
-            match callback(caller, &converted, &mut returned) {
-                Ok(()) => {
-                    for (dst, value) in results.iter_mut().zip(returned.iter().copied()) {
-                        *dst = context
-                            .import_value(value)
-                            .map_err(|error| WasmError::trap(error.message()))?;
-                    }
-                    Ok(())
-                }
-                Err(WasmError {
-                    repr: crate::error::ErrorRepr::HostThrowValues { tag, args },
-                }) => {
-                    let args = args
-                        .into_iter()
-                        .map(|value| context.import_value(value))
-                        .collect::<Result<collections::Vec<_>, _>>()
-                        .map_err(|error| WasmError::trap(error.message()))?;
-                    Err(WasmError {
-                        repr: crate::error::ErrorRepr::HostThrow { tag, args },
-                    })
-                }
-                Err(error) => {
-                    if let Some(exn) = error.exception() {
-                        context
-                            .import_value(crate::Value::Ref(
-                                exn,
-                                crate::value_type::RefType::exnref(),
-                            ))
-                            .map_err(|error| WasmError::trap(error.message()))?;
-                    }
-                    Err(error)
-                }
-            }
+            call_with_public_values(&callback, caller, params, results)
         })
     }
+
     pub(crate) fn new<F>(callback: F) -> Self
     where
         F: for<'a, 'b, 'c, 'd> Fn(
@@ -223,6 +184,58 @@ impl HostCallback {
         match self {
             Self::Values(callback) => callback(caller, params, results),
             Self::Slots(slots) => slots.call_with_values(params, results),
+        }
+    }
+}
+
+type PublicHostFn =
+    dyn Fn(&mut Caller<'_>, &[crate::Value], &mut [crate::Value]) -> Result<(), WasmError>;
+
+/// Call a host function that takes the values of the public API. This is not
+/// generic, because an embedder may have many host functions, and each would get
+/// a copy of all this.
+fn call_with_public_values(
+    callback: &PublicHostFn,
+    caller: &mut Caller<'_>,
+    params: &[Value],
+    results: &mut [Value],
+) -> Result<(), WasmError> {
+    let context = caller
+        .context
+        .ok_or_else(|| WasmError::internal("host callback has no context"))?;
+    let mut converted = crate::value::ValueBuffer::new(params.len(), crate::Value::Unknown);
+    for (dst, value) in converted.iter_mut().zip(params.iter().copied()) {
+        *dst = crate::Value::from_vm(value, context.world());
+    }
+    let mut returned = crate::value::ValueBuffer::new(results.len(), crate::Value::Unknown);
+    match callback(caller, &converted, &mut returned) {
+        Ok(()) => {
+            for (dst, value) in results.iter_mut().zip(returned.iter().copied()) {
+                *dst = context
+                    .import_value(value)
+                    .map_err(|error| WasmError::trap(error.message()))?;
+            }
+            Ok(())
+        }
+        Err(WasmError {
+            repr: crate::error::ErrorRepr::HostThrowValues { tag, args },
+        }) => {
+            let args = args
+                .into_iter()
+                .map(|value| context.import_value(value))
+                .collect::<Result<collections::Vec<_>, _>>()
+                .map_err(|error| WasmError::trap(error.message()))?;
+            Err(WasmError {
+                repr: crate::error::ErrorRepr::HostThrow { tag, args },
+            })
+        }
+        Err(error) => {
+            if let Some(exn) = error.exception() {
+                context
+                    .import_value(crate::Value::Ref(exn, crate::value_type::RefType::exnref()))
+                    .map_err(|error| WasmError::trap(error.message()))?;
+            }
+            Err(error)
         }
     }
 }

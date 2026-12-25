@@ -6,7 +6,7 @@
 use crate::collections;
 
 use crate::value_type::ValueType;
-use crate::{FunctionType, WasmError};
+use crate::{Caller, FunctionType, Value, WasmError};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -180,75 +180,101 @@ impl WasiCtx {
 // WASI Import generation
 // ---------------------------------------------------------------------------
 
-/// Generate WASI imports for a given module namespace.
-fn wasi_imports_for(module: &str, context: &Rc<RefCell<WasiCtx>>) -> collections::Vec<Import> {
-    macro_rules! wasi {
-        ($f:ident, [$($param:ident),*], [$($result:ident),*]) => {{
-            let context = Rc::clone(context);
-            Import::func_typed(module, stringify!($f), move |caller, args, results| {
-                let mut context = context
-                    .try_borrow_mut()
-                    .map_err(|_| WasmError::trap("WASI context is already in use"))?;
-                context.$f(caller, args, results)
-            }, FunctionType::new(
-                collections::vec![$(ValueType::$param),*],
-                collections::vec![$(ValueType::$result),*],
-            ))
-        }};
-    }
+type WasiFunction =
+    fn(&mut WasiCtx, &mut Caller<'_>, &[Value], &mut [Value]) -> Result<(), WasmError>;
 
-    collections::vec![
-        wasi!(args_sizes_get, [I32, I32], [I32]),
-        wasi!(args_get, [I32, I32], [I32]),
-        wasi!(environ_sizes_get, [I32, I32], [I32]),
-        wasi!(environ_get, [I32, I32], [I32]),
-        wasi!(fd_write, [I32, I32, I32, I32], [I32]),
-        wasi!(fd_read, [I32, I32, I32, I32], [I32]),
-        wasi!(fd_close, [I32], [I32]),
-        wasi!(fd_seek, [I32, I64, I32, I32], [I32]),
-        wasi!(fd_tell, [I32, I32], [I32]),
-        wasi!(fd_fdstat_get, [I32, I32], [I32]),
-        wasi!(fd_fdstat_set_flags, [I32, I32], [I32]),
-        wasi!(fd_fdstat_set_rights, [I32, I64, I64], [I32]),
-        wasi!(fd_prestat_get, [I32, I32], [I32]),
-        wasi!(fd_prestat_dir_name, [I32, I32, I32], [I32]),
-        wasi!(fd_filestat_get, [I32, I32], [I32]),
-        wasi!(fd_filestat_set_size, [I32, I64], [I32]),
-        wasi!(fd_filestat_set_times, [I32, I64, I64, I32], [I32]),
-        wasi!(fd_sync, [I32], [I32]),
-        wasi!(fd_datasync, [I32], [I32]),
-        wasi!(fd_renumber, [I32, I32], [I32]),
-        wasi!(fd_readdir, [I32, I32, I32, I64, I32], [I32]),
-        wasi!(fd_pread, [I32, I32, I32, I64, I32], [I32]),
-        wasi!(fd_pwrite, [I32, I32, I32, I64, I32], [I32]),
-        wasi!(fd_allocate, [I32, I64, I64], [I32]),
-        wasi!(fd_advise, [I32, I64, I64, I32], [I32]),
-        wasi!(clock_time_get, [I32, I64, I32], [I32]),
-        wasi!(clock_res_get, [I32, I32], [I32]),
-        wasi!(random_get, [I32, I32], [I32]),
-        wasi!(proc_exit, [I32], []),
-        wasi!(sched_yield, [], [I32]),
-        wasi!(sock_shutdown, [I32, I32], [I32]),
-        wasi!(poll_oneoff, [I32, I32, I32, I32], [I32]),
-        wasi!(path_create_directory, [I32, I32, I32], [I32]),
-        wasi!(path_filestat_get, [I32, I32, I32, I32, I32], [I32]),
-        wasi!(
-            path_filestat_set_times,
-            [I32, I32, I32, I32, I64, I64, I32],
-            [I32]
-        ),
-        wasi!(
-            path_open,
-            [I32, I32, I32, I32, I32, I64, I64, I32, I32],
-            [I32]
-        ),
-        wasi!(path_readlink, [I32, I32, I32, I32, I32, I32], [I32]),
-        wasi!(path_remove_directory, [I32, I32, I32], [I32]),
-        wasi!(path_unlink_file, [I32, I32, I32], [I32]),
-        wasi!(path_rename, [I32, I32, I32, I32, I32, I32], [I32]),
-        wasi!(path_link, [I32, I32, I32, I32, I32, I32, I32], [I32]),
-        wasi!(path_symlink, [I32, I32, I32, I32, I32], [I32]),
-    ]
+struct WasiFunctionEntry {
+    name: &'static str,
+    function: WasiFunction,
+    params: &'static [ValueType],
+    results: &'static [ValueType],
+}
+
+macro_rules! wasi {
+    ($f:ident, [$($param:ident),*], [$($result:ident),*]) => {
+        WasiFunctionEntry {
+            name: stringify!($f),
+            function: WasiCtx::$f,
+            params: &[$(ValueType::$param),*],
+            results: &[$(ValueType::$result),*],
+        }
+    };
+}
+
+static WASI_FUNCTIONS: &[WasiFunctionEntry] = &[
+    wasi!(args_sizes_get, [I32, I32], [I32]),
+    wasi!(args_get, [I32, I32], [I32]),
+    wasi!(environ_sizes_get, [I32, I32], [I32]),
+    wasi!(environ_get, [I32, I32], [I32]),
+    wasi!(fd_write, [I32, I32, I32, I32], [I32]),
+    wasi!(fd_read, [I32, I32, I32, I32], [I32]),
+    wasi!(fd_close, [I32], [I32]),
+    wasi!(fd_seek, [I32, I64, I32, I32], [I32]),
+    wasi!(fd_tell, [I32, I32], [I32]),
+    wasi!(fd_fdstat_get, [I32, I32], [I32]),
+    wasi!(fd_fdstat_set_flags, [I32, I32], [I32]),
+    wasi!(fd_fdstat_set_rights, [I32, I64, I64], [I32]),
+    wasi!(fd_prestat_get, [I32, I32], [I32]),
+    wasi!(fd_prestat_dir_name, [I32, I32, I32], [I32]),
+    wasi!(fd_filestat_get, [I32, I32], [I32]),
+    wasi!(fd_filestat_set_size, [I32, I64], [I32]),
+    wasi!(fd_filestat_set_times, [I32, I64, I64, I32], [I32]),
+    wasi!(fd_sync, [I32], [I32]),
+    wasi!(fd_datasync, [I32], [I32]),
+    wasi!(fd_renumber, [I32, I32], [I32]),
+    wasi!(fd_readdir, [I32, I32, I32, I64, I32], [I32]),
+    wasi!(fd_pread, [I32, I32, I32, I64, I32], [I32]),
+    wasi!(fd_pwrite, [I32, I32, I32, I64, I32], [I32]),
+    wasi!(fd_allocate, [I32, I64, I64], [I32]),
+    wasi!(fd_advise, [I32, I64, I64, I32], [I32]),
+    wasi!(clock_time_get, [I32, I64, I32], [I32]),
+    wasi!(clock_res_get, [I32, I32], [I32]),
+    wasi!(random_get, [I32, I32], [I32]),
+    wasi!(proc_exit, [I32], []),
+    wasi!(sched_yield, [], [I32]),
+    wasi!(sock_shutdown, [I32, I32], [I32]),
+    wasi!(poll_oneoff, [I32, I32, I32, I32], [I32]),
+    wasi!(path_create_directory, [I32, I32, I32], [I32]),
+    wasi!(path_filestat_get, [I32, I32, I32, I32, I32], [I32]),
+    wasi!(
+        path_filestat_set_times,
+        [I32, I32, I32, I32, I64, I64, I32],
+        [I32]
+    ),
+    wasi!(
+        path_open,
+        [I32, I32, I32, I32, I32, I64, I64, I32, I32],
+        [I32]
+    ),
+    wasi!(path_readlink, [I32, I32, I32, I32, I32, I32], [I32]),
+    wasi!(path_remove_directory, [I32, I32, I32], [I32]),
+    wasi!(path_unlink_file, [I32, I32, I32], [I32]),
+    wasi!(path_rename, [I32, I32, I32, I32, I32, I32], [I32]),
+    wasi!(path_link, [I32, I32, I32, I32, I32, I32, I32], [I32]),
+    wasi!(path_symlink, [I32, I32, I32, I32, I32], [I32]),
+];
+
+/// Generate WASI imports for a given module namespace. They come from a table,
+/// so that all of them share one callback type and the code that goes with it.
+fn wasi_imports_for(module: &str, context: &Rc<RefCell<WasiCtx>>) -> collections::Vec<Import> {
+    WASI_FUNCTIONS
+        .iter()
+        .map(|entry| {
+            let context = Rc::clone(context);
+            let function = entry.function;
+            Import::func_typed(
+                module,
+                entry.name,
+                move |caller, args, results| {
+                    let mut context = context
+                        .try_borrow_mut()
+                        .map_err(|_| WasmError::trap("WASI context is already in use"))?;
+                    function(&mut context, caller, args, results)
+                },
+                FunctionType::new(entry.params.to_vec(), entry.results.to_vec()),
+            )
+        })
+        .collect()
 }
 
 /// Bind preview1 and legacy WASI imports to an owned context.
