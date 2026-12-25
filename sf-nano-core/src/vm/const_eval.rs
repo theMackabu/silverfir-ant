@@ -81,7 +81,7 @@ pub(crate) fn eval_const_expr(
                     OpcodeFD::V128_CONST => {
                         #[cfg(not(sf_has_simd))]
                         {
-                            return Err(WasmError::invalid("SIMD is not supported on this CPU"));
+                            return Err(WasmError::invalid("SIMD is not supported in this build"));
                         }
                         #[cfg(sf_has_simd)]
                         {

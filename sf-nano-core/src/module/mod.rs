@@ -100,7 +100,7 @@ impl Module {
     pub(crate) fn ensure_simd_supported(&self) -> Result<(), WasmError> {
         #[cfg(not(sf_has_simd))]
         if self.requires_simd() {
-            return Err(WasmError::invalid("SIMD is not supported on this CPU"));
+            return Err(WasmError::invalid("SIMD is not supported in this build"));
         }
         Ok(())
     }
@@ -341,7 +341,7 @@ mod tests {
                 .expect_err("non-SIMD builds should reject v128 value types");
             assert_eq!(
                 err,
-                crate::WasmError::invalid("SIMD is not supported on this CPU")
+                crate::WasmError::invalid("SIMD is not supported in this build")
             );
         }
 

@@ -12,7 +12,7 @@ use crate::{
 #[cfg(not(sf_has_simd))]
 #[inline]
 fn simd_unsupported_target_error() -> WasmError {
-    WasmError::invalid("SIMD is not supported on this CPU")
+    WasmError::invalid("SIMD is not supported in this build")
 }
 
 #[cfg(not(sf_has_simd))]
