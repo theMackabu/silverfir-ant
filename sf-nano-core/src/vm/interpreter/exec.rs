@@ -1543,10 +1543,8 @@ impl InterpInstance {
                 (Some(inst), _) => TableEntries::Shared(inst.clone()),
                 (None, true) => {
                     let inst = TableInst::new(limits.clone(), t.value_type());
-                    inst.elements_mut().resize(
-                        limits.min(),
-                        machine_raw_to_ref(init_slot, SLOT_GP_UNIT_BYTES),
-                    );
+                    inst.elements_mut()
+                        .fill(machine_raw_to_ref(init_slot, SLOT_GP_UNIT_BYTES));
                     TableEntries::Shared(inst)
                 }
                 (None, false) => TableEntries::Private(vec![init_slot; limits.min() as usize]),

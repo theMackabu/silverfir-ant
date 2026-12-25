@@ -233,3 +233,56 @@ fn indirect_calls_accept_subtypes() {
         }
     }
 }
+
+#[test]
+fn an_exported_table_starts_with_its_initial_value() {
+    let owner = r#"(module
+        (type $unary (func (param i32) (result i32)))
+        (func $double (type $unary) local.get 0 i32.const 2 i32.mul)
+        (func $square (type $unary) local.get 0 local.get 0 i32.mul)
+        (table $required (export "required") 3 (ref func) (ref.func $double))
+        (table $nullable (export "nullable") 3 funcref (ref.func $square))
+        (elem (table $nullable) (i32.const 1) func $double)
+        (func (export "call_required") (param i32 i32) (result i32)
+            local.get 1 local.get 0 call_indirect $required (type $unary))
+        (func (export "call_nullable") (param i32 i32) (result i32)
+            local.get 1 local.get 0 call_indirect $nullable (type $unary)))"#;
+    let peer = r#"(module
+        (type $unary (func (param i32) (result i32)))
+        (import "owner" "required" (table $required 3 (ref func)))
+        (import "owner" "nullable" (table $nullable 3 funcref))
+        (func (export "call_required") (param i32 i32) (result i32)
+            local.get 1 local.get 0 call_indirect $required (type $unary))
+        (func (export "call_nullable") (param i32 i32) (result i32)
+            local.get 1 local.get 0 call_indirect $nullable (type $unary)))"#;
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut world = RuntimeWorld::new();
+        let owner = Module::new("owner", &wat::parse_str(owner).unwrap()).unwrap();
+        let owner = world.instantiate(&engine, owner, &[]).unwrap();
+        let imports: Vec<_> = world
+            .instance(owner)
+            .unwrap()
+            .exports()
+            .unwrap()
+            .into_iter()
+            .map(|(name, value)| Import::new("owner", &name, value))
+            .collect();
+        let peer = Module::new("peer", &wat::parse_str(peer).unwrap()).unwrap();
+        let peer = world.instantiate(&engine, peer, &imports).unwrap();
+        for (who, instance) in [("owner", owner), ("peer", peer)] {
+            for (export, results) in [
+                ("call_required", [14, 14, 14]),
+                ("call_nullable", [49, 14, 49]),
+            ] {
+                for (slot, expected) in (0..).zip(results) {
+                    let case = format!("{tier:?} {who} {export} {slot}");
+                    let result = world
+                        .invoke(instance, export, &[Value::I32(slot), Value::I32(7)])
+                        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    assert_eq!(i32s(result), [expected], "{case}");
+                }
+            }
+        }
+    }
+}
