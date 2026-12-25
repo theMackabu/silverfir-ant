@@ -846,10 +846,6 @@ fn parse_export_section(
             .map_err(|_| WasmError::malformed("Invalid export kind"))?;
         let index = payload.read_leb128_u32()? as usize;
 
-        // Validate unique export name
-        if export_names.iter().any(|(n, _, _)| n == &name) {
-            return Err(WasmError::invalid("duplicate export name"));
-        }
         export_names.push((name.clone(), kind as u8, index));
 
         match kind {
