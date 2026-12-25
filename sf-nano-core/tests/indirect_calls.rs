@@ -168,3 +168,68 @@ fn indirect_call_traps_carry_the_spec_message_in_every_dispatch_shape() {
         );
     }
 }
+
+/// Functions of a type, a subtype of it, a subtype of that one, and another
+/// subtype of the first, in this order in the table.
+const SUBTYPES: &str = r#"
+        (type $top (sub (func (param i32) (result i32))))
+        (type $middle (sub $top (func (param i32) (result i32))))
+        (type $bottom (sub final $middle (func (param i32) (result i32))))
+        (type $side (sub final $top (func (param i32) (result i32))))
+        (func (export "as_top") (param i32) (result i32)
+            local.get 0 local.get 0 call_indirect (type $top))
+        (func (export "as_middle") (param i32) (result i32)
+            local.get 0 local.get 0 call_indirect (type $middle))
+        (func (export "tail_as_top") (param i32) (result i32)
+            local.get 0 local.get 0 return_call_indirect (type $top))
+        (func (export "tail_as_middle") (param i32) (result i32)
+            local.get 0 local.get 0 return_call_indirect (type $middle))"#;
+
+#[test]
+fn indirect_calls_accept_subtypes() {
+    let owner = format!(
+        r#"(module
+        (table (export "table") 4 funcref)
+        (elem (i32.const 0) $f0 $f1 $f2 $f3)
+        {SUBTYPES}
+        (func $f0 (type $top) local.get 0 i32.const 10 i32.add)
+        (func $f1 (type $middle) local.get 0 i32.const 20 i32.add)
+        (func $f2 (type $bottom) local.get 0 i32.const 30 i32.add)
+        (func $f3 (type $side) local.get 0 i32.const 40 i32.add))"#
+    );
+    let peer = format!(r#"(module (import "owner" "table" (table 4 funcref)) {SUBTYPES})"#);
+    for &tier in Tier::ALL {
+        let engine = Engine::new(Config::new().tier(tier)).unwrap();
+        let mut world = RuntimeWorld::new();
+        let owner = Module::new("owner", &wat::parse_str(&owner).unwrap()).unwrap();
+        let owner = world.instantiate(&engine, owner, &[]).unwrap();
+        let table = world.instance(owner).unwrap().exports().unwrap();
+        let imports: Vec<_> = table
+            .into_iter()
+            .map(|(name, value)| Import::new("owner", &name, value))
+            .collect();
+        let peer = Module::new("peer", &wat::parse_str(&peer).unwrap()).unwrap();
+        let peer = world.instantiate(&engine, peer, &imports).unwrap();
+
+        for (who, instance) in [("owner", owner), ("peer", peer)] {
+            for (export, accepted) in [
+                ("as_top", [true, true, true, true]),
+                ("as_middle", [false, true, true, false]),
+                ("tail_as_top", [true, true, true, true]),
+                ("tail_as_middle", [false, true, true, false]),
+            ] {
+                for (slot, accepted) in (0..).zip(accepted) {
+                    let result = world.invoke(instance, export, &[Value::I32(slot)]);
+                    let case = format!("{tier:?} {who} {export} {slot}");
+                    if accepted {
+                        let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                        assert_eq!(i32s(result), [slot * 11 + 10], "{case}");
+                    } else {
+                        let error = result.expect_err(&case);
+                        assert_eq!(error.message(), "indirect call type mismatch", "{case}");
+                    }
+                }
+            }
+        }
+    }
+}

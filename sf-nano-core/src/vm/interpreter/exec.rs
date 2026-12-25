@@ -3541,7 +3541,9 @@ impl InterpInstance {
             .get(fi as usize)
             .ok_or(WasmError::trap("undefined element"))?
             .type_index();
-        if !self.module.types().types_equivalent(expected, actual) {
+        if !HeapType::Concrete(actual)
+            .is_subtype_of(&HeapType::Concrete(expected), self.module.types())
+        {
             return Err(WasmError::trap("indirect call type mismatch"));
         }
         Ok(if tail {
