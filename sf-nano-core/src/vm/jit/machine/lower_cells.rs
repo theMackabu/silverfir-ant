@@ -115,6 +115,23 @@ impl<'a> BlockLowerContext<'a> {
         Ok(at_call)
     }
 
+    /// Frees one GP lane before a direct call by saving a cache that the call
+    /// drops anyway.
+    pub(super) fn drop_cell_the_call_discards(&mut self) -> Result<(), WasmError> {
+        for index in 0..self.cached_cells().len() {
+            let Some(cached) = self.bound_cached_cell(index) else {
+                continue;
+            };
+            if self.is_cache_live(index)
+                && !self.is_fp_reg(cached.reg)
+                && !self.plan_carries_cached_cell_across_local_call(index, &cached)
+            {
+                return self.emit_drop_cached_cell(index);
+            }
+        }
+        Ok(())
+    }
+
     /// Loads the caches a call dropped although the plan keeps them resident.
     pub(super) fn reload_cached_cells(&mut self, indices: &[usize]) -> Result<(), WasmError> {
         for &index in indices {

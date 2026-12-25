@@ -19,6 +19,7 @@ use crate::{
             cfg::SemanticCfg,
             discipline::{self, StructuralAction},
             frame::FrameLayoutPlan,
+            scratch_lanes::{borrowed_gp_lanes, Operands, MAX_BORROWED_GP_LANES},
         },
         jit::wasm::{
             primitive_op,
@@ -42,13 +43,24 @@ pub(crate) fn build_plan(
     config: BackendConfig,
     is_local_func: &[bool],
 ) -> Result<FunctionPlan, WasmError> {
-    let gp_dynamic_budget = config.allocatable_gp_dynamic_budget();
-    let fp_dynamic_budget = config.fp_dynamic_budget;
-
     // The lightweight pass is the only pass that needs to simulate every
     // semantic op boundary. It keeps full EntryState only at CFG block entries,
     // not at every semantic op.
-    let mut lightweight = compute_lightweight_plan(semantic, cfg, config.gp_unit_bytes);
+    let mut lightweight = compute_lightweight_plan(
+        semantic,
+        cfg,
+        config.gp_unit_bytes,
+        config.gp_internal_scratch,
+    );
+    // Moving a vector to or from the frame borrows a lane, and that can happen
+    // at any point of a function that has one.
+    let config = if lightweight.has_vectors && config.gp_internal_scratch == 0 {
+        config.with_reserved_gp_lane()
+    } else {
+        config
+    };
+    let gp_dynamic_budget = config.allocatable_gp_dynamic_budget();
+    let fp_dynamic_budget = config.fp_dynamic_budget;
     // Lift entry-block peak pressure to cover incoming-param register
     // occupancy. The stack-pressure simulation above tracks the operand
     // stack only; function params arrive in caller-set GP/FP arg lanes and
@@ -80,6 +92,7 @@ pub(crate) fn build_plan(
         policy,
     );
     let LightweightPlanOutput {
+        has_vectors: _,
         peak_gp: _,
         peak_fp: _,
         block_entries,
@@ -562,12 +575,32 @@ fn apply_stack_effect_typed(state: &mut PrepareState, pop: u16, push: u16, resul
     }
 }
 
+/// An op's operands as the pressure pass sees them.
+struct CountedOperands {
+    last: Option<ValueType>,
+}
+
+impl Operands for CountedOperands {
+    fn last(&self) -> Option<ValueType> {
+        self.last
+    }
+
+    /// The pass counts every operand as a lane of its own. An address that is
+    /// really in a local's register leaves that lane for the op to borrow.
+    fn address_stays(&self) -> bool {
+        false
+    }
+}
+
 /// Lightweight stack simulation result.
 ///
 /// Computes peak transient pressure per block and compact per-op entry points
 /// in a single pass, without storing full `EntryState` snapshots per op.
 pub(crate) struct LightweightPlanOutput {
-    /// Per-block peak GP transient pressure in budget units.
+    /// Whether the function ever holds a v128.
+    pub has_vectors: bool,
+    /// Per-block peak GP transient pressure in budget units, with the lanes ops
+    /// borrow beyond the reserve.
     pub peak_gp: collections::Vec<usize>,
     /// Per-block peak FP transient pressure in budget units.
     pub peak_fp: collections::Vec<usize>,
@@ -633,6 +666,7 @@ pub(crate) fn compute_lightweight_plan(
     semantic: &SemanticProgram,
     cfg: &SemanticCfg,
     gp_unit_bytes: u8,
+    gp_scratch_reserve: u8,
 ) -> LightweightPlanOutput {
     let mut state = PrepareState::new(
         semantic.results,
@@ -641,6 +675,7 @@ pub(crate) fn compute_lightweight_plan(
         0, // no cache slots
     );
 
+    let mut has_vectors = semantic.local_types.contains(&ValueType::V128);
     let mut peak_gp = collections::vec![0usize; cfg.blocks.len()];
     let mut peak_fp = collections::vec![0usize; cfg.blocks.len()];
     let mut block_entries = collections::vec![EntryState::default(); cfg.blocks.len()];
@@ -699,6 +734,8 @@ pub(crate) fn compute_lightweight_plan(
         }
         peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
         peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
+        let gp_before = live_units.0;
+        let last = state.type_stack.last().copied();
 
         // Apply semantic effect (stack height + type changes).
         apply_semantic_effect(semantic_op, op_index, &semantic.op_result_types, &mut state);
@@ -707,9 +744,23 @@ pub(crate) fn compute_lightweight_plan(
         live_units = state.live_budget_units(gp_unit_bytes);
         peak_gp[block_index] = peak_gp[block_index].max(live_units.0);
         peak_fp[block_index] = peak_fp[block_index].max(live_units.1);
+
+        // A vector is on top of the stack before anything uses it up.
+        has_vectors |= state.type_stack.last() == Some(&ValueType::V128);
+
+        // Lanes the op borrows add to the pressure while it runs.
+        let gp_live = gp_before.max(live_units.0);
+        if let SemanticOpKind::Primitive(kind) = &semantic_op.kind {
+            if gp_live + MAX_BORROWED_GP_LANES > peak_gp[block_index] {
+                let borrowed = borrowed_gp_lanes(kind, &CountedOperands { last })
+                    .saturating_sub(usize::from(gp_scratch_reserve));
+                peak_gp[block_index] = peak_gp[block_index].max(gp_live + borrowed);
+            }
+        }
     }
 
     LightweightPlanOutput {
+        has_vectors,
         peak_gp,
         peak_fp,
         block_entries,

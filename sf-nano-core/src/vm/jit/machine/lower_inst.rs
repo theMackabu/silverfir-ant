@@ -17,6 +17,7 @@ use crate::{
         jit::middle::{
             cell::CellId,
             frame::FrameSlot,
+            scratch_lanes::MAX_BORROWED_GP_LANES,
             ssa_ir::ir::{
                 DecodedOperand, SsaEdge, SsaInst, SsaInstView, SsaOp, SsaOperand,
                 SsaScalarResultLoc, SsaTerminator, SsaValue,
@@ -195,6 +196,9 @@ impl<'a> BlockLowerContext<'a> {
                 self.publish_value_to_frame_slot(*value, FrameSlot(0))?;
             }
             SsaScalarResultLoc::Stack { slot, ty } if *slot != FrameSlot(0) => {
+                // No local outlives the return, so every register is free.
+                self.clear_cache_live();
+                self.set_borrow_limit(MAX_BORROWED_GP_LANES);
                 let storage = crate::vm::jit::machine::lower_regalloc::value_type_storage_type(*ty);
                 if storage == MachineStorageType::GpI64 && self.gp_reg_width() == 4 {
                     let regs = self.borrow_free_gp_dynamic_regs(2)?;

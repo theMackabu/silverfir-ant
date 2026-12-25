@@ -194,6 +194,14 @@ impl BackendConfig {
             .saturating_add(self.fp_preserved_dynamic)
     }
 
+    /// The same registers with one volatile GP lane moved to the reserve.
+    #[inline]
+    pub(crate) const fn with_reserved_gp_lane(mut self) -> Self {
+        self.gp_volatile_dynamic -= 1;
+        self.gp_internal_scratch += 1;
+        self
+    }
+
     // ── Register layout helpers ──────────────────────────────────────────
     //
     // Layout: [fixed(4) | gp_dynamic | fp_dynamic]

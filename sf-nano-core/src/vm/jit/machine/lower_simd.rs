@@ -48,6 +48,16 @@ impl<'a> BlockLowerContext<'a> {
         });
     }
 
+    /// A free GP lane for the handle of a vector on its way to or from the
+    /// frame. The planner keeps one in every function that has vectors, on top
+    /// of what the op being lowered may borrow.
+    #[cfg(sf_has_simd)]
+    fn vector_handle_reg(&mut self) -> Result<MachineReg, WasmError> {
+        let regs = self.borrow_gp_dynamic_regs_if_free(1)?;
+        regs.map(|regs| regs[0])
+            .ok_or_else(|| WasmError::internal("vector spill found no free GP register"))
+    }
+
     #[cfg(sf_has_simd)]
     pub(super) fn emit_load_frame_v128(
         &mut self,
@@ -56,7 +66,7 @@ impl<'a> BlockLowerContext<'a> {
         owner: MachineRegOwner,
     ) -> Result<(), WasmError> {
         self.ensure_v128_raw_abi()?;
-        let raw = self.borrow_free_gp_dynamic_regs(1)?[0];
+        let raw = self.vector_handle_reg()?;
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::Load {
                 owner: MachineRegOwner::LinearValue,
@@ -68,7 +78,6 @@ impl<'a> BlockLowerContext<'a> {
             },
         });
         self.emit_v128_from_raw_reg(dst, raw, owner);
-        self.end_borrow(1);
         Ok(())
     }
 
@@ -79,7 +88,7 @@ impl<'a> BlockLowerContext<'a> {
         src: MachineReg,
     ) -> Result<(), WasmError> {
         self.ensure_v128_raw_abi()?;
-        let raw = self.borrow_free_gp_dynamic_regs(1)?[0];
+        let raw = self.vector_handle_reg()?;
         self.emit_v128_to_raw_reg(raw, src);
         self.emit_machine_inst(MachineInst {
             kind: MachineInstKind::Store {
@@ -89,7 +98,6 @@ impl<'a> BlockLowerContext<'a> {
                 src: MachineValue::Reg(raw),
             },
         });
-        self.end_borrow(1);
         Ok(())
     }
 }

@@ -23,7 +23,7 @@ use crate::{
             budget::{count_live_bank_budget_units, gp_value_budget_units},
             cell::{CellId, CellSet},
             frame::{FrameLayoutPlan, FrameSlot},
-            scratch_lanes::{borrowed_gp_lanes, MAX_BORROWED_GP_LANES},
+            scratch_lanes::{borrowed_gp_lanes, Operands, MAX_BORROWED_GP_LANES},
             ssa_ir::ir::SsaValue,
         },
         jit::wasm::{
@@ -638,10 +638,12 @@ impl Window {
                     if gp_used + MAX_BORROWED_GP_LANES
                         > gp_reserve + usize::from(budget.gp_live_budget) =>
                 {
-                    borrowed_gp_lanes(op, || {
-                        self.type_at_stack_index(self.stack_height.checked_sub(1)?)
-                    })
-                    .saturating_sub(gp_reserve)
+                    let operands = WindowOperands {
+                        window: self,
+                        resident,
+                        first: self.stack_height.saturating_sub(operand_count),
+                    };
+                    borrowed_gp_lanes(op, &operands).saturating_sub(gp_reserve)
                 }
                 _ => 0,
             };
@@ -690,6 +692,27 @@ impl Window {
             }
         }
         (gp, fp)
+    }
+}
+
+/// The operands of the next op, the first at stack position `first`.
+struct WindowOperands<'a> {
+    window: &'a Window,
+    resident: &'a CellSet,
+    first: u16,
+}
+
+impl Operands for WindowOperands<'_> {
+    fn last(&self) -> Option<ValueType> {
+        self.window
+            .type_at_stack_index(self.window.stack_height.checked_sub(1)?)
+    }
+
+    fn address_stays(&self) -> bool {
+        self.window
+            .live_position(self.first)
+            .and_then(|position| self.window.live_aliases[position])
+            .is_some_and(|cell| self.resident.contains(&cell))
     }
 }
 

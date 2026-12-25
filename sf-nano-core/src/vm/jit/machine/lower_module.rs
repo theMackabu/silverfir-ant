@@ -24,11 +24,11 @@ use crate::{
         },
         jit::middle::{
             frame::{FrameLayoutPlan, FrameSlot, FrameSpan},
-            scratch_lanes::borrowed_gp_lanes,
+            scratch_lanes::{borrowed_gp_lanes, Operands},
             ssa_ir::{
                 ir::{
-                    SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaInstView, SsaOperand,
-                    SsaProgram, SsaTerminator, SsaValue,
+                    SsaArgs, SsaBlock, SsaCallArgs, SsaCallLiveArg, SsaCallOp, SsaInstView,
+                    SsaOperand, SsaProgram, SsaTerminator, SsaValue,
                 },
                 target::SsaTarget,
                 validate::validate_program,
@@ -524,7 +524,7 @@ fn lower_function(
         for inst_idx in 0..block.ops.len() {
             let inst = block.ops[inst_idx];
             if cfg!(debug_assertions) {
-                lower.set_borrow_limit(op_borrow_limit(&block, inst_idx, &input.ssa));
+                lower.set_borrow_limit(op_borrow_limit(&lower, inst_idx));
             }
             match block.view(inst_idx, &input.ssa) {
                 SsaInstView::Value { op, result, args } => {
@@ -1016,13 +1016,36 @@ fn lower_function(
     })
 }
 
+/// The operands of an op about to be lowered.
+struct LoweredOperands<'a, 'b> {
+    lower: &'a BlockLowerContext<'b>,
+    args: SsaArgs<'a>,
+}
+
+impl Operands for LoweredOperands<'_, '_> {
+    fn last(&self) -> Option<ValueType> {
+        let value = self.args.iter().last()?.as_value()?;
+        let types = &self.lower.program().value_types;
+        types.get(value.0 as usize).copied()
+    }
+
+    fn address_stays(&self) -> bool {
+        self.args
+            .get(0)
+            .and_then(SsaOperand::as_value)
+            .and_then(|value| self.lower.try_value_reg(value))
+            .is_some_and(|reg| !self.lower.is_linear_value_reg(reg))
+    }
+}
+
 /// The GP lanes the planner left for one op to borrow.
-fn op_borrow_limit(block: &SsaBlock, inst_idx: usize, program: &SsaProgram) -> usize {
-    let SsaInstView::Value { op, args, .. } = block.view(inst_idx, program) else {
-        return 0;
-    };
-    let operand = args.iter().last().and_then(SsaOperand::as_value);
-    borrowed_gp_lanes(op, || program.value_types.get(operand?.0 as usize).copied())
+fn op_borrow_limit(lower: &BlockLowerContext<'_>, inst_idx: usize) -> usize {
+    match lower.block().view(inst_idx, lower.program()) {
+        SsaInstView::Value { op, args, .. } => {
+            borrowed_gp_lanes(op, &LoweredOperands { lower, args })
+        }
+        _ => 0,
+    }
 }
 
 /// Turns a register-only direct self tail call into a CFG backedge.

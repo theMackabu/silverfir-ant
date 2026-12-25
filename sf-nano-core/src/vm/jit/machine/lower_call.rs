@@ -12,6 +12,7 @@ use crate::{
         },
         jit::middle::{
             frame::{FrameSlot, FrameSpan},
+            scratch_lanes::MAX_BORROWED_GP_LANES,
             ssa_ir::ir::{SsaCallArgs, SsaCallOperandLoc, SsaValue},
         },
         jit::runtime::runtime_call::{
@@ -94,7 +95,10 @@ impl<'a> BlockLowerContext<'a> {
                         "prepared SSA-IR call fallback reached native lowering with live linear SSA values; values must be published before the call",
                     )?;
                     load_args_from_frame = true;
-                    self.borrow_free_gp_dynamic_regs(1)?
+                    self.drop_cell_the_call_discards()?;
+                    self.borrow_gp_dynamic_regs_if_free(1)?.ok_or_else(|| {
+                        WasmError::internal("no GP register is free before a call")
+                    })?
                 }
             };
             let stack_limit = call_regs[0];
@@ -215,6 +219,9 @@ impl<'a> BlockLowerContext<'a> {
         &mut self,
         args: FrameSpan,
     ) -> Result<(), WasmError> {
+        // The arguments are in the frame and nothing else outlives a tail
+        // call, so every register is free.
+        self.set_borrow_limit(MAX_BORROWED_GP_LANES);
         if args.start == FrameSlot(0) {
             return Ok(());
         }
