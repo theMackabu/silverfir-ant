@@ -31,7 +31,7 @@ use crate::module::Module;
 use crate::utils::limits::{Limitable, Limits};
 use crate::value_type::{AbstractHeapType, HeapType, RefType, ValueType};
 use crate::vm::engine::Engine;
-use crate::vm::entities::{table_elements, Caller, GlobalInst, MemInst, TableInst};
+use crate::vm::entities::{segment_range, table_elements, Caller, GlobalInst, MemInst, TableInst};
 use crate::vm::imports::{Import, ImportValue, ImportedFunction, ImportedGlobal};
 use crate::vm::link::{
     ref_type_matches, FuncEntry, InstanceBackref, InstanceId, InstanceLease, InstanceToken,
@@ -1646,16 +1646,14 @@ impl InterpInstance {
                 .get(table_index)
                 .ok_or(WasmError::invalid("interp: element table out of range"))?
                 .entries
-                .len() as u64;
-            // The offset is guest-controlled, and that of a 64-bit table can be
-            // any u64, so the sum may overflow.
+                .len();
             let n = match &init {
                 ElementInit::FunctionIndexes(indices) => indices.len(),
                 ElementInit::InitExprs { exprs, .. } => exprs.len(),
-            } as u64;
-            if off.checked_add(n).is_none_or(|end| end > len) {
-                return Err(WasmError::trap("out of bounds table access"));
-            }
+            };
+            let start = segment_range(off, n, len)
+                .ok_or(WasmError::trap("out of bounds table access"))?
+                .start;
             match &init {
                 ElementInit::FunctionIndexes(idxs) => {
                     for (k, &fi) in idxs.iter().enumerate() {
@@ -1668,9 +1666,7 @@ impl InterpInstance {
                             table_index,
                             ref_to_machine_raw(handle, SLOT_GP_UNIT_BYTES),
                         );
-                        self.tables[table_index]
-                            .entries
-                            .set(off as usize + k, slot)?;
+                        self.tables[table_index].entries.set(start + k, slot)?;
                     }
                 }
                 ElementInit::InitExprs { exprs, .. } => {
@@ -1679,7 +1675,7 @@ impl InterpInstance {
                             table_index,
                             eval_const(&self.module, &self.function_handles, expr, &self.globals)?,
                         );
-                        self.tables[table_index].entries.set(off as usize + k, v)?;
+                        self.tables[table_index].entries.set(start + k, v)?;
                     }
                 }
             }
@@ -1716,15 +1712,9 @@ impl InterpInstance {
                 .memories
                 .get_mut(memory_index)
                 .ok_or(WasmError::trap("out of bounds memory access"))?;
-            // It may overflow, as for the element segments.
-            if off
-                .checked_add(init.len() as u64)
-                .is_none_or(|end| end > mem.len() as u64)
-            {
-                return Err(WasmError::trap("out of bounds memory access"));
-            }
-            let off = off as usize;
-            mem.bytes_mut()[off..off + init.len()].copy_from_slice(&init);
+            let range = segment_range(off, init.len(), mem.len())
+                .ok_or(WasmError::trap("out of bounds memory access"))?;
+            mem.bytes_mut()[range].copy_from_slice(&init);
             self.dropped_data[i] = true; // active segments drop after use
         }
         Ok(())

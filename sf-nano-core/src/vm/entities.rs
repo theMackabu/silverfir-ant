@@ -6,6 +6,7 @@ use crate::constants::MAX_TABLE_ELEMENTS;
 
 use alloc::rc::Rc as AllocRc;
 use core::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
+use core::ops::Range;
 use tracked_alloc::rc::Rc;
 
 use crate::error::WasmError;
@@ -16,6 +17,15 @@ use crate::value_type::ValueType;
 use crate::vm::jit::runtime::guard_pages::GuardPageMemory;
 use crate::vm::tag::TagIdentity;
 use crate::vm::value::{RefValue, Value};
+
+/// Where an active segment of `len` items goes in a table or memory of `size`,
+/// if it fits. The offset is the guest's and can be any number, so its sum with
+/// the length may overflow.
+pub(crate) fn segment_range(offset: u64, len: usize, size: usize) -> Option<Range<usize>> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(len)?;
+    (end <= size).then_some(start..end)
+}
 
 /// A non-capturing host function pointer.
 ///

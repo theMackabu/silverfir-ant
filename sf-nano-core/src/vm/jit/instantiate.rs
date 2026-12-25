@@ -26,7 +26,7 @@ use crate::opcodes::{Opcode, OpcodeFC, WasmOpcode};
 use crate::utils::limits::Limitable;
 use crate::value_type::{HeapType, ValueType};
 use crate::vm::engine::Engine;
-use crate::vm::entities::{GlobalInst, MemInst, TableInst};
+use crate::vm::entities::{segment_range, GlobalInst, MemInst, TableInst};
 use crate::vm::imports::*;
 use crate::vm::instance::InstanceInstantiationError;
 use crate::vm::jit::entities::TableDispatchMode;
@@ -941,11 +941,9 @@ impl JitInstanceLease {
 
                             let table = store.table_mut(*table_index);
                             let mut elements = table.elements_mut();
-                            offset
-                                .checked_add(refs.len())
-                                .and_then(|end| elements.get_mut(offset..end))
-                                .ok_or(WasmError::unlinkable("out of bounds table access"))?
-                                .copy_from_slice(&refs);
+                            let range = segment_range(offset, refs.len(), elements.len())
+                                .ok_or(WasmError::unlinkable("out of bounds table access"))?;
+                            elements[range].copy_from_slice(&refs);
                             drop(elements);
                             store.module_mut().elements[i].drop_segment();
                         }
@@ -977,16 +975,11 @@ impl JitInstanceLease {
                         } => {
                             let offset = eval_offset(offset_expr, store.module())?;
                             let mem = store.memory_mut(*memory_index);
-                            let mem_len = mem.memory_len();
-                            if offset
-                                .checked_add(init.len())
-                                .is_none_or(|end| end > mem_len)
-                            {
-                                return Err(WasmError::unlinkable("out of bounds memory access"));
-                            }
+                            let range = segment_range(offset, init.len(), mem.memory_len())
+                                .ok_or(WasmError::unlinkable("out of bounds memory access"))?;
                             let dst = unsafe {
                                 core::slice::from_raw_parts_mut(
-                                    mem.memory_ptr().add(offset),
+                                    mem.memory_ptr().add(range.start),
                                     init.len(),
                                 )
                             };
@@ -1297,7 +1290,8 @@ impl JitInstanceLease {
     }
 }
 
-fn eval_offset(expr: &ConstExpr, module: &ModuleInst) -> Result<usize, WasmError> {
+/// The offset of an active segment. It is unsigned, whatever its type.
+fn eval_offset(expr: &ConstExpr, module: &ModuleInst) -> Result<u64, WasmError> {
     use crate::opcodes::Opcode;
     use crate::utils::payload::Payload;
 
@@ -1395,10 +1389,8 @@ fn eval_offset(expr: &ConstExpr, module: &ModuleInst) -> Result<usize, WasmError
         .pop()
         .ok_or_else(|| WasmError::invalid("empty offset const expression"))?;
     match value {
-        // Offsets are unsigned. One that no host address can hold is beyond the
-        // end of any memory or table, and `usize::MAX` is so, too.
-        Value::I32(v) => Ok(v as u32 as usize),
-        Value::I64(v) => Ok(usize::try_from(v as u64).unwrap_or(usize::MAX)),
+        Value::I32(v) => Ok(u64::from(v as u32)),
+        Value::I64(v) => Ok(v as u64),
         _ => Err(WasmError::invalid("offset must be i32 or i64")),
     }
 }
