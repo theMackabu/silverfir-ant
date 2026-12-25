@@ -285,7 +285,6 @@ pub const INTERPRETER_EXCLUDED: &[(&str, &str)] = &[
     ("regalloc_scratch_saturation", "GC"),
     ("runtime_world_gc_funcref", "GC"),
     ("struct", "GC"),
-    ("type-subtyping", "GC"),
 ];
 
 /// The reason this file is out of scope for the interpreter, if it is.
