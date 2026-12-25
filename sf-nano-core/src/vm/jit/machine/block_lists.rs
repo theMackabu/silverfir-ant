@@ -50,7 +50,9 @@ impl BlockLists {
     }
 
     /// Every block's list, in block order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &[usize]> + '_ {
+    pub(crate) fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &[usize]> + ExactSizeIterator + '_ {
         (0..self.len()).map(|block| &self[block])
     }
 }

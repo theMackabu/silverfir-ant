@@ -13,10 +13,18 @@ use super::helpers::{inst_defines, inst_uses_value, terminator_uses_reg};
 pub(super) struct LoopGraph {
     pub predecessors: BlockLists,
     pub latches_by_header: BlockLists,
-    /// Every natural loop, by ascending header, except one headed by the
-    /// function entry: entry values arrive outside the explicit CFG.
+    /// The natural loops, by ascending header, except one headed by the
+    /// function entry: entry values arrive outside the explicit CFG. Outer
+    /// loops are missing if the lists would get longer than
+    /// [`MAX_LISTED_BLOCKS`] allows, so passes may use this to improve a loop,
+    /// but not to conclude that there is none.
     pub loops: collections::Vec<NaturalLoop>,
 }
+
+/// The most blocks that all loops together may list, per block of the function.
+/// A block is listed once for each loop around it, so for n nested loops the
+/// lists hold n * n blocks: 25,000 loops, a module of 350 KB, took 5 GB.
+const MAX_LISTED_BLOCKS: usize = 64;
 
 pub(super) struct NaturalLoop {
     pub header: usize,
@@ -77,15 +85,20 @@ pub(super) fn analyze_loop_graph(blocks: &[MachineBlock], entry: MachineBlockId)
         .collect::<collections::Vec<_>>();
 
     let latches_by_header = BlockLists::from_pairs(blocks.len(), &latches);
-    let loops = latches_by_header
-        .iter()
-        .enumerate()
-        .filter(|&(header, latches)| !latches.is_empty() && Some(header) != entry_index)
-        .map(|(header, latches)| NaturalLoop {
-            header,
-            nodes: natural_loop_nodes(header, latches, &predecessors),
-        })
-        .collect();
+    // Inner loops matter most, and their headers come later.
+    let mut room = blocks.len().saturating_mul(MAX_LISTED_BLOCKS);
+    let mut loops = collections::Vec::new();
+    for (header, latches) in latches_by_header.iter().enumerate().rev() {
+        if latches.is_empty() || Some(header) == entry_index {
+            continue;
+        }
+        let Some(nodes) = natural_loop_nodes(header, latches, &predecessors, room) else {
+            break;
+        };
+        room -= nodes.len();
+        loops.push(NaturalLoop { header, nodes });
+    }
+    loops.reverse();
 
     LoopGraph {
         predecessors,
@@ -94,13 +107,15 @@ pub(super) fn analyze_loop_graph(blocks: &[MachineBlock], entry: MachineBlockId)
     }
 }
 
+/// The loop's blocks, or `None` if there are more than `limit`.
 fn natural_loop_nodes(
     header: usize,
     latches: &[usize],
     predecessors: &BlockLists,
-) -> collections::Vec<usize> {
+    limit: usize,
+) -> Option<collections::Vec<usize>> {
     if latches.iter().all(|&latch| latch == header) {
-        return collections::vec![header];
+        return (limit > 0).then(|| collections::vec![header]);
     }
     // Most loops occupy a small fraction of a function. Keep compact visited
     // bits and collect discovered nodes directly instead of scanning every
@@ -118,6 +133,9 @@ fn natural_loop_nodes(
         }
     }
     while let Some(block) = pending.pop() {
+        if nodes.len() > limit {
+            return None;
+        }
         if block == header {
             continue;
         }
@@ -131,7 +149,7 @@ fn natural_loop_nodes(
         }
     }
     nodes.sort_unstable();
-    nodes
+    (nodes.len() <= limit).then_some(nodes)
 }
 
 /// The blocks entering the loop, or `None` unless each one does so by a plain
@@ -294,16 +312,20 @@ mod tests {
             ],
         );
         assert_eq!(
-            natural_loop_nodes(64, &[130, 65, 130, 193, 64], &predecessors),
-            collections::vec![64, 65, 129, 130, 193],
+            natural_loop_nodes(64, &[130, 65, 130, 193, 64], &predecessors, 5),
+            Some(collections::vec![64, 65, 129, 130, 193]),
         );
         assert_eq!(
-            natural_loop_nodes(64, &[64, 64], &predecessors),
-            collections::vec![64]
+            natural_loop_nodes(64, &[130, 65, 130, 193, 64], &predecessors, 4),
+            None
         );
         assert_eq!(
-            natural_loop_nodes(64, &[], &predecessors),
-            collections::vec![64]
+            natural_loop_nodes(64, &[64, 64], &predecessors, 1),
+            Some(collections::vec![64])
+        );
+        assert_eq!(
+            natural_loop_nodes(64, &[], &predecessors, 1),
+            Some(collections::vec![64])
         );
     }
 
