@@ -12,7 +12,7 @@ use crate::{
         jit::backend::BackendConfig,
         jit::entities::TableDispatchMode,
         jit::machine::machine_ir::{
-            MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBlock, MachineBlockId,
+            InitLocal, MachineAddr, MachineArgSrc, MachineArgSrcPair, MachineBlock, MachineBlockId,
             MachineBlockParam, MachineBranchCond, MachineCallArgs, MachineCallLaneArg,
             MachineCallTarget, MachineCompareKind, MachineConstId, MachineConvertOp, MachineEdge,
             MachineFloatWidth, MachineFrameRegion, MachineFuncId, MachineFunction,
@@ -260,7 +260,12 @@ fn lower_function_runtime(
         .zip(&input.ssa.cell_types)
         .zip(&input.ssa.cell_homes)
         .filter(|((info, _), _)| !info.is_param && info.reads_before_write)
-        .flat_map(|((_, ty), home)| (0..value_slots(*ty)).map(|slot| home.advance(slot).0))
+        .flat_map(|((_, ty), home)| {
+            (0..value_slots(*ty)).map(|slot| InitLocal {
+                slot: home.advance(slot).0,
+                is_ref: ty.is_ref(),
+            })
+        })
         .collect();
 
     Ok(MachineFunctionAbi {
@@ -528,15 +533,14 @@ fn lower_function(
             if let Some(params) = self_tail_entry_params.as_deref() {
                 append_entry_cache_params(&mut current_params, params, &explicit_cache);
             }
-            // Entry block: zero-init non-param locals that may be read before
-            // being written. The caller no longer pre-zeros the callee frame;
-            // each function is responsible for satisfying the wasm zero-init
-            // contract for its own locals at function entry.
+            // Entry block: set the non-param locals that may be read before
+            // being written to their defaults. The caller does not touch the
+            // callee's frame; each function does this for its own locals.
             let init_locals = runtime
                 .get(input.id.0 as usize)
                 .map(|abi| abi.init_locals.clone())
                 .unwrap_or_default();
-            lower.emit_zero_init_locals(&init_locals)?;
+            lower.emit_init_locals(&init_locals)?;
         }
         let handler = match &block.terminator {
             SsaTerminator::OnThrow { handler, .. } => Some(MachineBlockId(handler.target.0)),

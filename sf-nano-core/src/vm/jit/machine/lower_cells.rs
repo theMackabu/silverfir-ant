@@ -4,8 +4,9 @@ use crate::{
     error::WasmError,
     vm::{
         jit::machine::machine_ir::{
-            MachineAddr, MachineBlockParam, MachineInst, MachineInstKind, MachineLoadExtension,
-            MachineMemWidth, MachineRegOwner, MachineStorageType, MachineValue,
+            InitLocal, MachineAddr, MachineBlockParam, MachineInst, MachineInstKind,
+            MachineLoadExtension, MachineMemWidth, MachineRegOwner, MachineStorageType,
+            MachineValue,
         },
         jit::middle::frame::FrameSlot,
     },
@@ -185,19 +186,23 @@ impl<'a> BlockLowerContext<'a> {
         Ok(())
     }
 
-    /// Emit zero stores for the listed local slots into the function's own
-    /// frame. Used at the entry block to satisfy the wasm zero-init contract
-    /// for non-param locals that may be read before being written. Locals not
-    /// in `slots` are guaranteed to be written before any read, so they need
+    /// Store the default of the listed locals into the function's own frame.
+    /// Used at the entry block to satisfy the wasm contract for non-param
+    /// locals that may be read before being written. Locals not in `locals`
+    /// are guaranteed to be written before any read, so they need
     /// no explicit init store.
-    pub(super) fn emit_zero_init_locals(&mut self, slots: &[u16]) -> Result<(), WasmError> {
-        if slots.is_empty() {
+    pub(super) fn emit_init_locals(&mut self, locals: &[InitLocal]) -> Result<(), WasmError> {
+        if locals.is_empty() {
             return Ok(());
         }
         let base = self.frame_base_reg();
         let gp_reg_width = self.gp_reg_width();
-        for &slot_idx in slots {
-            let slot = FrameSlot(slot_idx);
+        for local in locals {
+            let slot = FrameSlot(local.slot);
+            let default = match local.is_ref {
+                true => MachineValue::Imm64(self.gp_word_max_imm()),
+                false => MachineValue::Imm64(0),
+            };
             let base_offset = slot_offset_bytes(slot)?;
             if gp_reg_width == 4 {
                 // 32-bit target: two 4-byte stores per i64-sized slot.
@@ -209,7 +214,7 @@ impl<'a> BlockLowerContext<'a> {
                             offset: base_offset,
                         },
                         width: MachineMemWidth::U32,
-                        src: MachineValue::Imm64(0),
+                        src: default,
                     },
                 });
                 let hi_offset = base_offset
@@ -235,7 +240,7 @@ impl<'a> BlockLowerContext<'a> {
                             offset: base_offset,
                         },
                         width: MachineMemWidth::U64,
-                        src: MachineValue::Imm64(0),
+                        src: default,
                     },
                 });
             }

@@ -572,6 +572,7 @@ fn predecode_function_into(
             force_canonical_loop_homes: false,
             side_scratch,
         };
+        p.init_reference_locals(n_params, spec.locals());
         let mut decoder = Decoder::new(spec.code());
         decoder.add_handler(&mut p);
         decoder.decode_function()?;
@@ -2529,6 +2530,19 @@ impl<'m, 'code> Predecoder<'m, 'code> {
             self.last_call_region = self.region;
         }
         Ok(())
+    }
+
+    /// Sets the reference locals to null in the first cells of the function,
+    /// where every way into it passes, a self tail call included. An activation
+    /// only fills in zeroes, and zero is a valid reference: function 0 or the
+    /// first object of the host.
+    fn init_reference_locals(&mut self, n_params: u32, fresh: &[ValueType]) {
+        let null = ref_to_machine_raw(RefValue::null(), SLOT_GP_UNIT_BYTES);
+        for (local, ty) in (n_params..).zip(fresh) {
+            if ty.is_ref() {
+                self.emit(Op::MovConst, FLAG_A_CONST, null, 0, u64::from(local));
+            }
+        }
     }
 
     /// Lower a direct self tail call to a loop backedge.

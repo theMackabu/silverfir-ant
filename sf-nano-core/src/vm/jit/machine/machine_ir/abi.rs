@@ -178,6 +178,16 @@ impl Default for MachineReturnAbi {
     }
 }
 
+/// A local that a function sets to its default on entry, because something may
+/// read it before it is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct InitLocal {
+    pub slot: u16,
+    /// The default of a reference is null, and that of everything else zero.
+    /// Zero is a valid reference: function 0 or the first object of the host.
+    pub is_ref: bool,
+}
+
 /// One per-function ABI record derived from the shared frame plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct MachineFunctionAbi {
@@ -192,11 +202,10 @@ pub(crate) struct MachineFunctionAbi {
     pub helper_scratch: Option<MachineFrameRegion>,
     pub return_results: Option<MachineFrameRegion>,
     pub return_abi: MachineReturnAbi,
-    /// Non-param local slot indices that may be read before being written.
-    /// These slots must be zero-initialized by the callee at function entry.
-    /// Locals not listed here are guaranteed to be written before any read,
-    /// so the wasm zero-init contract is satisfied without an explicit store.
-    pub init_locals: collections::Vec<u16>,
+    /// The non-param locals that may be read before being written. The callee
+    /// sets them to their defaults at function entry. Locals not listed here
+    /// are guaranteed to be written before any read, so they need no store.
+    pub init_locals: collections::Vec<InitLocal>,
 }
 
 /// Module-wide ABI metadata carried alongside MachineIR.
