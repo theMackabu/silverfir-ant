@@ -360,9 +360,11 @@ What it optimizes:
 
 ### Optimization: selective slot publication at control-flow boundaries
 
-`maybe_publish_live_window_for_targets()` and
-`publish_taken_branch_payload_at()` only spill the portion of the live window
-that the successor actually requires in canonical slots.
+`maybe_publish_live_window_for_targets()` only spills the portion of the live
+window that the successor actually requires in canonical slots.
+`publish_payload_prefix()` does the same for the values a taken branch carries:
+the lowest ones go to the slots its target reads, the rest arrive as block
+parameters.
 
 Simple example:
 

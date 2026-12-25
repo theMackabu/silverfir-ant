@@ -134,7 +134,7 @@ backends:
 - `MachineReg(2)` = cached `mem0` base pointer
 - `MachineReg(3)` = cached `mem0` size
 
-These are defined in [`regs.rs`](sf-nano-core/src/vm/native/ir/machine/regs.rs).
+These are defined in `sf-nano-core/src/vm/jit/machine/machine_ir/regs.rs`.
 
 All remaining machine registers are dynamically allocated by lowering.
 
@@ -144,7 +144,7 @@ The logical regfile layout is:
 [fixed | gp_volatile | gp_preserved | gp_internal_scratch | fp_volatile | fp_preserved]
 ```
 
-This layout is defined by [`lower_regalloc.rs`](sf-nano-core/src/vm/machine/lower_regalloc.rs).
+This layout is defined by `sf-nano-core/src/vm/jit/machine/lower_regalloc.rs`.
 
 Implications:
 
@@ -351,20 +351,26 @@ callee-saved/preserved registers; the fallback is an explicit save/restore in
 the helper-boundary wrapper. Shared cache publication does **not** preserve
 fixed regs for the backend.
 
-The shared model is:
+A runtime call (`CallRuntime`) may change every dynamic register. Lowering
+emits, in `BlockLowerContext::emit_call_runtime`:
 
-1. publish all cached locals to their canonical frame slots
-2. issue `CallRuntime`
-3. refresh any fixed cached views whose semantic contents may have changed
-   across the helper (for example `mem0` base/size after helper side effects)
-4. reload cached locals from their frame slots
+1. stores of the parameters that are still only in the registers they arrived in
+2. stores of the cached locals written since their last store
+   (`emit_save_dirty_cached_cells`)
+3. `CallRuntime`
+4. loads of the fixed cached views whose contents may have changed across the
+   call: the `mem0` base and size
 
-In the current code, this is implemented by:
+Cached locals are not loaded again here. Where one is used after the call, the
+SSA-IR says so.
 
-- [`emit_save_all_cached_locals`](sf-nano-core/src/vm/native/lower/context.rs)
-- [`emit_reload_mem0_cache_regs`](sf-nano-core/src/vm/native/lower/context.rs)
-- [`emit_reload_cached_locals`](sf-nano-core/src/vm/native/lower/context.rs)
-- helper boundary lowering in [`boundary.rs`](sf-nano-core/src/vm/native/lower/boundary.rs)
+Other helpers are part of one MachineIR operation, for example `memory.copy`,
+`table.set` or `ref.func`. MachineIR treats every register they do not define as
+unchanged, so the backend saves each dynamic register that a C callee may change
+and that may still be read, including one that holds a parameter no instruction
+of the body wrote. Each backend lists those registers and checks the list
+against its register plan at compile time. The link register belongs in it if it
+is a dynamic register: the call itself writes it.
 
 This means:
 
