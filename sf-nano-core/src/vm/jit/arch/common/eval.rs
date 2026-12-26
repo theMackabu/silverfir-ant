@@ -221,18 +221,20 @@ fn take_failure(ctx: &mut NativeContext) -> WasmError {
 
 /// A call over plain slots that needs none of the preparations of [`eval`],
 /// because the same code was entered before and nothing has changed since.
-pub(crate) struct ReadyCall {
+pub(crate) struct ReadyCall<'a> {
     ctx: *mut NativeContext,
     frame: *mut u64,
     entry: NativeRootEntry,
     /// The code must outlive the call even if the instance lets go of it.
     code: Rc<CompiledNativeModule>,
+    /// Until the call is over, each holds the bits to keep of its result, since
+    /// the slot of a 32-bit result may hold more.
+    results: &'a mut [u64],
 }
 
-impl ReadyCall {
+impl<'a> ReadyCall<'a> {
     /// `None` if the call has to go through [`eval`], which also reports what
-    /// is wrong with it. Otherwise each of `results` holds the bits that `run`
-    /// has to keep of it, since the slot of a 32-bit result may hold more.
+    /// is wrong with it.
     #[inline]
     #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
     pub(crate) fn prepare(
@@ -240,7 +242,7 @@ impl ReadyCall {
         func_type: &FunctionType,
         code: &NativeCode,
         args: &[u64],
-        results: &mut [u64],
+        results: &'a mut [u64],
     ) -> Option<Self> {
         let (params, returned) = (func_type.params(), func_type.results());
         if args.len() != params.len() || results.len() != returned.len() {
@@ -266,18 +268,20 @@ impl ReadyCall {
             frame,
             entry,
             code: Rc::clone(compiled),
+            results,
         })
     }
 
-    /// `results` are the ones that `prepare` was given.
+    /// Writes the results to where `prepare` was told to put them.
     #[inline]
     #[cfg_attr(sf_has_optimize_attribute, optimize(speed))]
-    pub(crate) fn run(self, results: &mut [u64]) -> Result<(), WasmError> {
+    pub(crate) fn run(self) -> Result<(), WasmError> {
         let Self {
             ctx,
             frame,
             entry,
             code: _code,
+            results,
         } = self;
         #[cfg(sf_has_guard_pages)]
         trap_signal::reset_debug_state();

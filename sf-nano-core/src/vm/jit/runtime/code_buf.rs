@@ -140,7 +140,7 @@ impl CodeBuffer {
             return offset;
         }
         unsafe {
-            (self.base.add(offset) as *mut u32).write(inst);
+            (self.base.add(offset) as *mut u32).write_unaligned(inst);
         }
         self.offset += 4;
         offset
@@ -155,7 +155,7 @@ impl CodeBuffer {
             return offset;
         }
         unsafe {
-            (self.base.add(offset) as *mut u64).write(value);
+            (self.base.add(offset) as *mut u64).write_unaligned(value);
         }
         self.offset += 8;
         offset
@@ -182,7 +182,7 @@ impl CodeBuffer {
         }
         assert!(offset + 4 <= self.offset, "patch beyond written region");
         unsafe {
-            (self.base.add(offset) as *mut u32).write(inst);
+            (self.base.add(offset) as *mut u32).write_unaligned(inst);
         }
     }
 
@@ -194,7 +194,7 @@ impl CodeBuffer {
         }
         assert!(offset + 8 <= self.offset, "patch beyond written region");
         unsafe {
-            (self.base.add(offset) as *mut u64).write(value);
+            (self.base.add(offset) as *mut u64).write_unaligned(value);
         }
     }
 
@@ -309,6 +309,26 @@ mod tests {
         buf.finish_write(start, 4);
         assert_eq!(start, 0);
         assert_eq!(buf.len(), 4);
+    }
+
+    #[test]
+    fn words_go_to_any_offset() {
+        for lead in 0..8 {
+            let mut buf = CodeBuffer::with_capacity(64).expect("mmap failed");
+            buf.begin_write();
+            buf.emit_bytes(&[0xEE; 8][..lead]);
+            let word = buf.emit_u32(0);
+            buf.patch_u32(word, 0x0403_0201);
+            #[cfg(any(sf_backend_arm64, sf_backend_x64, sf_backend_riscv64))]
+            {
+                let wide = buf.emit_u64(0);
+                buf.patch_u64(wide, 0x0C0B_0A09_0807_0605);
+            }
+            buf.finish_write(0, buf.len());
+            let written: std::vec::Vec<u8> = (lead..buf.len()).map(|at| buf.byte(at)).collect();
+            let expected: std::vec::Vec<u8> = (1..=written.len() as u8).collect();
+            assert_eq!(written, expected, "{lead}");
+        }
     }
 
     #[test]

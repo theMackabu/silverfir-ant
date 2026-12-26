@@ -116,6 +116,7 @@ impl FpLiteralPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vm::jit::runtime::code_buf::CodeBuffer;
 
     fn word(bytes: &[u8], offset: usize) -> u32 {
         u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
@@ -172,6 +173,23 @@ mod tests {
         assert_eq!(word(&bytes, 20), 0x1400_0002); // b +8
         assert_eq!(word(&bytes, 24), 0x3DCC_CCCD);
         assert_eq!(bytes.len(), 28);
+    }
+
+    #[test]
+    fn inline_words_need_no_alignment_in_executable_memory() {
+        const BITS: u64 = 0x3EB0_C6F7_A0B5_ED8D;
+        let mut buf = CodeBuffer::with_capacity(64).expect("mmap failed");
+        buf.begin_write();
+        let mut text = TextEmitter::new_in_code_buffer(&mut buf);
+        let mut pool = FpLiteralPool::default();
+        pool.place_inline();
+        let d3 = Arm64FpReg::from_raw(3);
+        text.emit_u32(enc::movi_d_zero(d3));
+        pool.emit_load(&mut text, MachineFloatWidth::F64, BITS, d3);
+        assert_eq!(text.len(), 20);
+        assert_eq!(text.read_u32(12), BITS as u32);
+        assert_eq!(text.read_u32(16), (BITS >> 32) as u32);
+        buf.finish_write(0, 20);
     }
 
     #[test]

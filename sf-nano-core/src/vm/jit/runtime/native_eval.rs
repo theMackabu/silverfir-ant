@@ -59,8 +59,8 @@ pub(super) fn eval_slots(
     ensure_memory_is_free(access)?;
 
     /// What a slot call finds out about its function.
-    enum SlotTarget {
-        Ready(ReadyCall),
+    enum SlotTarget<'a> {
+        Ready(ReadyCall<'a>),
         Other(Rc<FunctionType>, Option<NativeCode>),
     }
 
@@ -97,7 +97,7 @@ pub(super) fn eval_slots(
         })
     })??;
     let (func_type, code) = match target {
-        SlotTarget::Ready(ready) => return ready.run(results),
+        SlotTarget::Ready(ready) => return ready.run(),
         SlotTarget::Other(func_type, code) => (func_type, code),
     };
 

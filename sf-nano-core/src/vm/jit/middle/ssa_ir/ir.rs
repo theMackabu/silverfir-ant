@@ -67,6 +67,10 @@ impl SsaValue {
 /// - bit 31 = 1 — `Const` operand; low 31 bits are an index into
 ///   `SsaProgram.const_pool`
 ///
+/// The first operand of a Call instruction is the exception: it is tagged as a
+/// `Const`, but its low 31 bits are an index into `call_ops`, not into the
+/// pool. [`SsaInst::call_index`] reads it.
+///
 /// Use [`SsaOperand::value`] / [`SsaOperand::const_idx`] to construct and
 /// [`SsaOperand::decode`] / [`SsaOperand::as_value`] to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,7 +82,8 @@ pub(crate) struct SsaOperand(u32);
 pub(crate) enum DecodedOperand {
     None,
     Value(SsaValue),
-    /// Index into `SsaProgram.const_pool`.
+    /// Index into `SsaProgram.const_pool`, except in a Call instruction (see
+    /// [`SsaOperand`]).
     Const(u32),
 }
 
@@ -328,8 +333,8 @@ impl SsaInst {
 
     /// The entry of `call_ops` that a Call instruction stands for. A function
     /// can hold more calls than `meta` can count, so the index is in the first
-    /// operand slot, tagged as a constant: what looks for the values that an
-    /// instruction reads passes over it.
+    /// operand slot. The tag of a constant makes whatever looks for the values
+    /// that an instruction reads pass over it.
     #[inline]
     pub(crate) fn call_index(&self) -> usize {
         debug_assert!(self.op == SsaOp::CALL, "only calls have a call index");

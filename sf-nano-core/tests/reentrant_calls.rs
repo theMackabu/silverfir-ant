@@ -278,6 +278,9 @@ fn nested_calls_and_exceptions_leave_waiting_frames_alone() {
     )"#,
     )
     .unwrap();
+    /// Without std the interpreter counts nested calls, and a small operand
+    /// stack leaves it few.
+    const DEEPEST: i32 = if cfg!(sf_has_std) { 200 } else { 12 };
     fn step(depth: i32, seed: i32) -> i32 {
         let a = seed.wrapping_mul(7);
         if depth == 0 {
@@ -307,6 +310,7 @@ fn nested_calls_and_exceptions_leave_waiting_frames_alone() {
             }
             let first = ids.borrow()[0];
             for depth in [0, 1, 2, 3, 4, 9, 50, 200] {
+                let depth = depth.min(DEEPEST);
                 let args = [Value::I32(depth), Value::I32(3)];
                 let result = world.handle().invoke(first, STEP, &args).unwrap();
                 assert_eq!(result[0], Value::I32(step(depth, 3)), "{tier:?} {depth}");
@@ -315,9 +319,10 @@ fn nested_calls_and_exceptions_leave_waiting_frames_alone() {
             let endless = [Value::I32(1_000_000), Value::I32(3)];
             assert!(world.handle().invoke(first, STEP, &endless).is_err());
             for id in ids.borrow().iter() {
-                let args = [Value::I32(20), Value::I32(5)];
+                let depth = DEEPEST.min(20);
+                let args = [Value::I32(depth), Value::I32(5)];
                 let result = world.handle().invoke(*id, STEP, &args).unwrap();
-                assert_eq!(result[0], Value::I32(step(20, 5)), "{tier:?} afterwards");
+                assert_eq!(result[0], Value::I32(step(depth, 5)), "{tier:?} afterwards");
             }
         }
     });

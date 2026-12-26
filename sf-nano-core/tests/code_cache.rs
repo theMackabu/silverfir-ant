@@ -218,7 +218,9 @@ fn an_image_of_another_format_is_ignored() {
 }
 
 /// Reloaded code is held to the same share of the thread's stack. Without it
-/// this does not fail but crash.
+/// this does not fail but crash, as it does without std, where the end of the
+/// stack is unknown.
+#[cfg(sf_has_std)]
 #[test]
 fn endless_recursion_in_a_reloaded_image_traps_on_a_small_thread() {
     let run = || {
